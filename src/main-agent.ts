@@ -21,6 +21,8 @@ import { FabricInterruptNotAuthorizedError, FabricInterruptRateLimitedError, typ
 import { assertMainInboxOpen, type MainDrainAdmission } from "./main-drain/gate.js";
 
 const MAIN_AGENT_ALIAS = "main";
+// Disabling stall reports must not disable recovery of Pi's stranded native queue.
+const NATIVE_PROMPT_STALL_FALLBACK_MS = 1_000;
 // Pi can report idle while a prompt's preflight still runs. Sending a followUp then puts it
 // in Pi's native queue, behind later followUps flushed as steers by this drain (#754).
 // Older hosts do not expose this optional capability.
@@ -2022,13 +2024,35 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (isCompactionCancelled(this.#operation?.signal) &&
       (this.#operation?.kind === "tree" || this.#context?.isIdle())) this.#stopOperation();
     const operation = this.#operation;
+    let idlePendingSince: number | undefined;
     this.#preflightWake = setInterval(() => {
       if (this.#contextRetired()) return;
       if (isCompactionCancelled(operation?.signal)) { this.#stopWake(); return; }
       const ctx = this.#context;
       // A no-run preflight may also leave an async compaction handler finishing. Busy
       // alone is not proof of agent_start; that event explicitly cancels this waiter.
-      if (ctx && (promptPending(ctx) || !ctx.isIdle())) return;
+      if (ctx && !ctx.isIdle()) { idlePendingSince = undefined; return; }
+      if (ctx && promptPending(ctx)) {
+        // A late handoff can enter Pi's native followUp queue after its loop has ended
+        // (#21672). No further event clears promptPending: start a DISTINCT turn, never
+        // resend the payload. Pi then drains the original queue at the end of that loop.
+        idlePendingSince ??= Date.now();
+        const boundMs = this.#stallS > 0 ? this.#stallS * 1000 : NATIVE_PROMPT_STALL_FALLBACK_MS;
+        if (Date.now() - idlePendingSince < boundMs) return;
+        if (this.#halted || ctx.signal?.aborted || this.#reloading || this.#suspended ||
+          this.#runRecoverySuppressed || this.#providerHeld() || this.#providerAttemptInFlight ||
+          (this.#inboxFence && !this.#inboxFence.active())) return;
+        this.#stopWake(); // One attempt; agent_start and normal boundaries own delivery now.
+        try {
+          // Pi 1.1.0 extensions.md:88 points to this public sendMessage contract;
+          // agent-session.js:1775-1780 documents triggerTurn while not streaming.
+          sendFabricMessage(this.pi, {
+            customType: "pi-fabric-followup-wake", display: false,
+            content: "Continue to process the queued follow-up messages. Fabric detected an idle session whose native prompt queue did not drain.",
+          }, { deliverAs: "followUp", triggerTurn: true });
+        } catch { this.#wakeAfterPreflight(); }
+        return;
+      }
       if (ctx) this.#release(true); // #send retains owner/provider vetoes.
       else this.#stopWake();
       this.#armProviderDeadTimer();                        // the preflight's idle edge; no-op unless pending
@@ -2601,6 +2625,11 @@ export class MainAgentController implements FabricMainAgentTarget {
         this.#providerStateDirty = true;
         this.#trySave(true);
       }
+    }
+    // Observe a busy handoff even if no later delivery or settle event arrives to arm
+    // the waiter. The queued payload itself remains exclusively in Pi's custody.
+    if (this.#bindingsLive && triggerTurn && deliverAs === "followUp" && triggered === false && this.#context && promptPending(this.#context)) {
+      this.#wakeAfterPreflight();
     }
     return triggered;
   }

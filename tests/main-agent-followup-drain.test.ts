@@ -84,6 +84,78 @@ describe("Main followUp drain (unit)", () => {
     expect(sent[0]!.message.details).toMatchObject({ id: result.messageId, delivery: "followUp", sentAt: "2026-09-27T20:00:00.000Z" });
   });
 
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21672
+  it.each([1, 0].flatMap(stallSeconds => [true, false].map(held => ({ stallSeconds, held }))))(
+    "starts a turn for a stranded native followUp without resending it (stallSeconds=$stallSeconds, held=$held)", ({ stallSeconds, held }) => {
+    const { main, pi, sent, ctx, state, emit } = setup(120_000, false, stallSeconds);
+    let pending = false;
+    let nativeTurns = 0;
+    const nativeQueue: unknown[] = [];
+    const processed: unknown[] = [];
+    Object.assign(ctx, { isPromptPending: () => pending });
+    vi.mocked(pi.sendMessage).mockImplementation((message, options) => {
+      sent.push({ message: message as never, options: options as never });
+      if (!state.idle) { nativeQueue.push(message); pending = true; }
+      else if (options?.triggerTurn) {
+        nativeTurns++;
+        state.idle = false;
+        pending = false;
+        processed.push(...nativeQueue.splice(0));
+        emit("agent_start", {}, ctx);
+      }
+    });
+    const first = main.deliverAgent({ from: from("lane"), message: "original queued work", delivery: "followUp" });
+    // Pi is still busy with later completion handlers when Fabric hands the item over.
+    emit("agent_settled", { outcome: "completed" }, ctx);
+    expect(nativeQueue).toHaveLength(1);
+    expect(sent[0]!.message.details.id).toBe(first.messageId);
+    expect(nativeTurns).toBe(0);
+    state.idle = true; // No further native event; isPromptPending remains true for the queue.
+    if (held) main.deliverAgent({ from: from("next"), message: "held behind native queue", delivery: "followUp" });
+    const boundMs = (stallSeconds || 1) * 1000;
+    vi.advanceTimersByTime(boundMs - 1);
+    expect(nativeTurns).toBe(0);
+    vi.advanceTimersByTime(51);
+    const later = main.deliverAgent({ from: from("later"), message: "must not report stalled", delivery: "followUp" });
+    expect({ nativeTurns, stalled: later.stalled ?? false }).toEqual({ nativeTurns: 1, stalled: false });
+    expect(processed).toEqual([sent[0]!.message]);
+    expect(sent.filter(entry => entry.message.details?.id === first.messageId)).toHaveLength(1);
+    vi.advanceTimersByTime(10_000);
+    expect(nativeTurns).toBe(1);
+    main.closeFollowUpDrain();
+  });
+
+  it.each(["halt", "signal", "reload", "provider-backoff", "busy"])("does not wake a stranded native followUp through %s", (veto) => {
+    const { main, pi, sent, ctx, state, emit } = setup(120_000, false, 1);
+    let pending = false;
+    Object.assign(ctx, { isPromptPending: () => pending });
+    vi.mocked(pi.sendMessage).mockImplementation((message, options) => {
+      sent.push({ message: message as never, options: options as never });
+      pending = true;
+    });
+    main.deliverAgent({ from: from("lane"), message: "native queue owns this", delivery: "followUp" });
+    emit("agent_settled", { outcome: "completed" }, ctx);
+    expect(sent).toHaveLength(1);
+    state.idle = true;
+    vi.advanceTimersByTime(500);
+    if (veto === "halt") main.halt();
+    if (veto === "signal") state.aborted = true;
+    if (veto === "reload") main.prepareReload();
+    if (veto === "provider-backoff") emit("turn_end", { message: { stopReason: "error" } }, ctx);
+    if (veto === "busy") state.idle = false;
+    vi.advanceTimersByTime(10_000);
+    expect(sent).toHaveLength(1); // Neither a duplicate payload nor a turn-starting marker.
+    if (veto === "busy") {
+      state.idle = true;
+      vi.advanceTimersByTime(1_000);
+      expect(sent).toHaveLength(1); // Busy time does not count toward the idle stall bound.
+      vi.advanceTimersByTime(25);
+      expect(sent).toHaveLength(2);
+    }
+    main.closeFollowUpDrain();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps a HANDOFF arriving during an idle prompt preflight ahead of its busy correction (#754)", () => {
     const { main, sent, ctx, state, emit } = setup(120_000, true);
     let preflight = true;

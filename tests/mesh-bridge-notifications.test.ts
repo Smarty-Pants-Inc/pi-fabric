@@ -534,13 +534,17 @@ describe("notification-driven bridge (smarty-dev#7299 A5)", () => {
     expect(live.failure()).toBeUndefined();
   });
 
-  it("reconciles finite source expiry once, then becomes timer-free instead of renewing every 5 s", async () => {
-    const f = fixture();
-    const lane = await native(f.far, "short-lane", 200);
+  it.each([undefined, "sqlite"] as const)("reconciles finite source expiry with no source write, then becomes timer-free (%s)", async stateBackend => {
+    const f = fixture(true, stateBackend);
+    const lane = await native(f.far, "short-lane", 600);
     const live = await launch(f.bridge);
+    const revision = f.far.stateRevision();
+    const sourcePresence = vi.spyOn(f.agent, "presence");
     expect(f.hub.get(lane.entry.key)).toBeDefined();
     await until(() => f.hub.get(lane.entry.key) === undefined);
     expect(readHostLeases(f.hub.root).has(lane.id)).toBe(false);
+    expect(f.far.stateRevision()).toBe(revision); // Expiry was time passing, not a source commit.
+    expect(sourcePresence).toHaveBeenCalled(); // MeshBridge's existing expiry timer re-reads directly.
     await settle();
     const mirrors = vi.spyOn(f.local, "mirror");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

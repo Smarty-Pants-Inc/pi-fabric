@@ -5561,22 +5561,22 @@ export class MeshBridge {
     this.#notificationMode = true;
     const changed = (kind: BridgeChange, sourceDirection: Direction): void => {
       if (kind === "events") {
-        // A log hint says nothing about the opposite log or topology. Inbound
-        // work needs a leading edge: delaying its held publication's initial FIFO
-        // admission lets later local publishers get ahead of it. Coalesce further
-        // hints into one trailing wake, without sliding the window or polling idle.
-        // Outbound discard traffic keeps its fixed window and cheap page prefilter.
+        // A log hint says nothing about the opposite log or topology. Both directions
+        // wake on the leading edge: a delayed first wake lets later local publishers
+        // get ahead of a held ingress publication, and stacks with the store
+        // observer's own window against the directional stall watchdog. Further hints
+        // in the window coalesce into one trailing wake, never sliding or polling idle;
+        // un-addressed pages stay cheap through the prefilter.
         if (eventBursts[sourceDirection] !== undefined) {
           trailingEvents.add(sourceDirection);
           return;
         }
-        if (sourceDirection === "toRemote") trailingEvents.add(sourceDirection);
         eventBursts[sourceDirection] = setTimeout(() => {
           delete eventBursts[sourceDirection];
           if (!running() || !trailingEvents.delete(sourceDirection)) return;
           wakeDirections(false, sourceDirection);
         }, BRIDGE_NOTIFICATION_WINDOW_MS);
-        if (sourceDirection === "toLocal") wakeDirections(false, sourceDirection);
+        wakeDirections(false, sourceDirection);
         return;
       }
       if (kind === "lease") {

@@ -2027,7 +2027,9 @@ export class MainAgentController implements FabricMainAgentTarget {
     let idlePendingSince: number | undefined;
     this.#preflightWake = setInterval(() => {
       if (this.#contextRetired()) return;
-      if (isCompactionCancelled(operation?.signal)) { this.#stopWake(); return; }
+      // Read the LIVE operation too: a /tree or compaction that starts after this waiter armed
+      // and is then cancelled emits no completion; its followUps wait for the next run.
+      if (isCompactionCancelled(operation?.signal) || isCompactionCancelled(this.#operation?.signal)) { this.#stopWake(); return; }
       const ctx = this.#context;
       // A no-run preflight may also leave an async compaction handler finishing. Busy
       // alone is not proof of agent_start; that event explicitly cancels this waiter.
@@ -2039,7 +2041,8 @@ export class MainAgentController implements FabricMainAgentTarget {
         idlePendingSince ??= Date.now();
         const boundMs = this.#stallS > 0 ? this.#stallS * 1000 : NATIVE_PROMPT_STALL_FALLBACK_MS;
         if (Date.now() - idlePendingSince < boundMs) return;
-        if (this.#halted || ctx.signal?.aborted || this.#reloading || this.#suspended ||
+        // A newer operation owns this idle edge: its completion (session_tree / compact) wakes Main.
+        if (this.#halted || this.#operation !== operation || ctx.signal?.aborted || this.#reloading || this.#suspended ||
           this.#runRecoverySuppressed || this.#providerHeld() || this.#providerAttemptInFlight ||
           (this.#inboxFence && !this.#inboxFence.active())) return;
         this.#stopWake(); // One attempt; agent_start and normal boundaries own delivery now.

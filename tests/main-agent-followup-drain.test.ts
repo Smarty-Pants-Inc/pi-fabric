@@ -125,7 +125,7 @@ describe("Main followUp drain (unit)", () => {
     main.closeFollowUpDrain();
   });
 
-  it.each(["halt", "signal", "reload", "provider-backoff", "busy"])("does not wake a stranded native followUp through %s", (veto) => {
+  it.each(["halt", "signal", "reload", "provider-backoff", "busy", "cancelled-tree"])("does not wake a stranded native followUp through %s", (veto) => {
     const { main, pi, sent, ctx, state, emit } = setup(120_000, false, 1);
     let pending = false;
     Object.assign(ctx, { isPromptPending: () => pending });
@@ -143,6 +143,13 @@ describe("Main followUp drain (unit)", () => {
     if (veto === "reload") main.prepareReload();
     if (veto === "provider-backoff") emit("turn_end", { message: { stopReason: "error" } }, ctx);
     if (veto === "busy") state.idle = false;
+    if (veto === "cancelled-tree") {
+      // review/astra on pi-fabric#2037: a /tree started AFTER the waiter armed, then cancelled.
+      // A cancelled /tree emits no session_tree; its followUps wait for the next run.
+      const tree = new AbortController();
+      emit("session_before_tree", { signal: tree.signal }, ctx);
+      tree.abort();
+    }
     vi.advanceTimersByTime(10_000);
     expect(sent).toHaveLength(1); // Neither a duplicate payload nor a turn-starting marker.
     if (veto === "busy") {

@@ -99,10 +99,24 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   never forwarded again.
 - Per direction the cursor records the last handled source sequence plus a generation-tagged
   byte offset. Change notifications trigger tails from that offset without depending on shared
-  sequence-read hints. An empty notification-capable bridge has no recurring timer, event read
-  or checkpoint write.
+  sequence-read hints. Event notifications retain their source: a local append wakes only
+  `toRemote`, a remote append only `toLocal`. Each source has one fixed 100 ms burst window;
+  later hints join it without sliding the deadline. Presence/lease changes release retained
+  membership work, not idle log readers; verified reconnects still wake both directions.
+  An empty notification-capable bridge has no recurring timer, event read or checkpoint write.
+  Before resolving page membership, the bridge excludes impossible topics/recipients and outbound
+  canonical recipients whose current host row reserves them natively or on another link. Any handoff
+  record disables that reservation shortcut. Unknown canonical addresses, lapsed mirrors, inbound
+  factory routes, ACK returns and cross-spoke controls retain their existing full authority path;
+  neither a negative cache nor peer claims authorize delivery.
   Offsets checkpoint only a fully handled page; each forwarded event still checkpoints
-  its source sequence and destination mark. On restart the bridge skips ids already bridged after
+  its source sequence and destination mark. Notification-driven discard-only pages share one
+  pending, non-sliding one-second checkpoint flush instead of writing once per append; long
+  discard pages still save their consumed prefix every 64 events or one elapsed second.
+  Another receipt/progress checkpoint also flushes that prefix and cancels the pending timer.
+  A crash or stop before the pending flush can reread the unsaved discard-only suffix on restart;
+  it cannot skip an unread event or remove a forwarded event's synchronous receipt checkpoint.
+  Explicit manual `step()` calls keep their immediate durable page checkpoint. On restart the bridge skips ids already bridged after
   that mark, so a crash does not forward an event twice. Old sequence-only cursor files migrate
   on first use; explicit manual `step()` calls can still read old v1 agents without tail support.
   Continuous `run()` negotiates change notifications. A new-to-new pair does not poll; when a

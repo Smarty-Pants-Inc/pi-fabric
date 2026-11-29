@@ -185,7 +185,11 @@ describe("bridge per-event fan-out (#21667)", () => {
     expect(rename.mock.calls.filter(([, destination]) => String(destination) === f.cursorPath)).toHaveLength(4);
   }, 60_000);
 
-  it("coalesces one notification burst into one tail pass", async () => {
+  // Contract (pi-fabric#2040 review): both directions wake on the LEADING edge, so the
+  // first hint reads at once (a fixed outbound delay stacked with the store observer's
+  // window against the 150 ms directional watchdog on 2-CPU CI runners). A burst of 20
+  // hints is still bounded: one leading pass, then at most one trailing pass, never 20.
+  it("coalesces one notification burst into a leading pass and at most one trailing pass", async () => {
     const f = await fixture();
     const live = await f.launch();
     const local = vi.spyOn(f.local, "tail");
@@ -195,10 +199,14 @@ describe("bridge per-event fan-out (#21667)", () => {
       f.notices.local?.("events");
       await vi.advanceTimersByTimeAsync(1);
     }
-    expect(local).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(80);
-    await until(() => local.mock.calls.length >= 2);
-    expect(local.mock.calls.length).toBe(2); // page + caught-up read
+    await until(() => local.mock.calls.length >= 2); // leading pass: page + caught-up read
+    await vi.advanceTimersByTimeAsync(80);           // the window ends: one trailing pass
+    await vi.advanceTimersByTimeAsync(500);
+    const calls = local.mock.calls.length;
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(calls).toBeLessThanOrEqual(4);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(local.mock.calls.length).toBe(calls); // nothing recurring after the burst
     expect(live.failure()).toBeUndefined();
   }, 60_000);
 
@@ -226,8 +234,7 @@ describe("bridge per-event fan-out (#21667)", () => {
     const sampledAt = Date.now(), monotonicAt = performance.now();
     vi.spyOn(performance, "now").mockImplementation(() => monotonicAt + Date.now() - sampledAt);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    f.notices.local?.("events");
-    await vi.advanceTimersByTimeAsync(100); // fixed source-notification window
+    f.notices.local?.("events"); // leading-edge wake: the page is read at once
     await until(() => tail.mock.calls.length >= 2);
     await vi.advanceTimersByTimeAsync(999);
     expect(fs.readFileSync(f.cursorPath, "utf8")).toBe(saved);

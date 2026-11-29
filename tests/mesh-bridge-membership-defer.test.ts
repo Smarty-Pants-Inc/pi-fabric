@@ -188,6 +188,7 @@ const retainedRun = async () => {
         operation: "followUp", destinationRemoteHost: "hub", message: "retained source body" } });
     gateNextRead = true;
     notices.remote!("events");
+    await vi.advanceTimersByTimeAsync(100); // consume the fixed event-burst window before the gated read
     await readEntered.promise;
     // Let the main loop consume the event-only wake and return to its timer-free wait
     // BEFORE the direction starts its late membership sample. Otherwise its normal

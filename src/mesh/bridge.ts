@@ -5525,7 +5525,7 @@ export class MeshBridge {
   }
 
   /** Follow notifications until stop() or failure. No timer is armed for empty idle.
-   * Timer inventory: fixed 100 ms event bursts and a pending discard-only 1 s flush;
+   * Timer inventory: bounded 100 ms event bursts and a pending discard-only 1 s flush;
    * source/held-mirror expiry and pending half-lease flush (one shot);
    * retained stale-membership safety net (1 s..30 s backoff), plus exact persisted relay grace;
    * outbound misses (one trailing sample per 15 s, shared by both directions);
@@ -5547,6 +5547,7 @@ export class MeshBridge {
     let ended = false;
     const running = (): boolean => !this.#stopped && !ended;
     const eventBursts: Partial<Record<Direction, ReturnType<typeof setTimeout>>> = {};
+    const trailingEvents = new Set<Direction>();
     const wakeDirections = (retainedOnly = false, sourceDirection?: Direction): void => {
       for (const direction of ["toRemote", "toLocal"] as const) {
         if (sourceDirection !== undefined && direction !== sourceDirection) continue;
@@ -5560,14 +5561,22 @@ export class MeshBridge {
     this.#notificationMode = true;
     const changed = (kind: BridgeChange, sourceDirection: Direction): void => {
       if (kind === "events") {
-        // A log hint says nothing about the opposite log or topology. One fixed
-        // window per source coalesces separate fs/RPC callbacks without sliding
-        // the deadline; hints arriving during a drain retain one trailing wake.
-        eventBursts[sourceDirection] ??= setTimeout(() => {
+        // A log hint says nothing about the opposite log or topology. Inbound
+        // work needs a leading edge: delaying its held publication's initial FIFO
+        // admission lets later local publishers get ahead of it. Coalesce further
+        // hints into one trailing wake, without sliding the window or polling idle.
+        // Outbound discard traffic keeps its fixed window and cheap page prefilter.
+        if (eventBursts[sourceDirection] !== undefined) {
+          trailingEvents.add(sourceDirection);
+          return;
+        }
+        if (sourceDirection === "toRemote") trailingEvents.add(sourceDirection);
+        eventBursts[sourceDirection] = setTimeout(() => {
           delete eventBursts[sourceDirection];
-          if (!running()) return;
+          if (!running() || !trailingEvents.delete(sourceDirection)) return;
           wakeDirections(false, sourceDirection);
         }, BRIDGE_NOTIFICATION_WINDOW_MS);
+        if (sourceDirection === "toLocal") wakeDirections(false, sourceDirection);
         return;
       }
       if (kind === "lease") {

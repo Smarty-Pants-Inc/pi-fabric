@@ -147,7 +147,7 @@
     "url": "https://github.com/fabric-runtime/pi-fabric/issues"
   },
   "engines": {
-    "node": ">=24"
+    "node": "^24"
   },
   "pi": {
     "extensions": [

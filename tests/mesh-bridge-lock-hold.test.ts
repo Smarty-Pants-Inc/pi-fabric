@@ -253,10 +253,11 @@ describe("bridge catch-up SQLite write-lock holds (smarty-dev#10391), real store
   // Batching gains nothing: each distinct host has only one renewal per pass.
   // Keep Linux/macOS at 60 s; Windows alone gets 120 s until smarty-dev#16547's cheaper
   // Windows lock removes this 120 s bound. Production is guarded separately below.
-  // GitHub-hosted quarantine through 2026-11-28; auto-expires after that UTC date.
+  // GitHub-hosted quarantine through 2026-12-05; auto-expires after that UTC date. Extended 7 days by
+  // runners-lead's ruling 2026-11-29 20:05Z (stopgap); the class moves to Boat runners and this line goes.
   // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
   it.skipIf(
-    process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-11-29T00:00:00Z")
+    process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-06T00:00:00Z")
   ).each(["toLocal", "toRemote"] as const)(`${EVENTS} events %s: no topology scan inside a write transaction, batches of ${BATCH_MAX_EVENTS} at most`,
     async direction => { await catchUp(direction); }, process.platform === "win32" ? 120000 : 60000);
 
@@ -266,10 +267,11 @@ describe("bridge catch-up SQLite write-lock holds (smarty-dev#10391), real store
   // platforms: 2x model headroom while retaining 20 s of margin inside the old 60 s bound.
   // Same 500-event toLocal drain, topology/participant load, real stores and default presence
   // period as the stress case; no Windows skip.
-  // GitHub-hosted quarantine through 2026-11-28; auto-expires after that UTC date.
+  // GitHub-hosted quarantine through 2026-12-05; auto-expires after that UTC date. Extended 7 days by
+  // runners-lead's ruling 2026-11-29 20:05Z (stopgap); the class moves to Boat runners and this line goes.
   // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
   it.skipIf(
-    process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-11-29T00:00:00Z")
+    process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-06T00:00:00Z")
   )(`${EVENTS} events toLocal with 320 fleet hosts: drains inside 40 s`, async () => {
     expect(await catchUp("toLocal", 320, 10)).toBeLessThan(40000);
   }, 60000);

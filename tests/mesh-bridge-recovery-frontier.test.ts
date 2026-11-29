@@ -705,10 +705,11 @@ afterEach(() => {
 }, 300_000);
 
 for (const topicCount of [100_000, 3_321]) {
-// GitHub-hosted quarantine through 2026-11-28; auto-expires after that UTC date.
+// GitHub-hosted quarantine through 2026-12-05; auto-expires after that UTC date. Extended 7 days by
+// runners-lead's ruling 2026-11-29 20:05Z (stopgap); the class moves to Boat runners and this line goes.
 // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
 it.skipIf(topicCount === 100_000 && (
-  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-11-29T00:00:00Z")
+  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-06T00:00:00Z")
 ))(`measures native recovery over a ${topicCount}-topic one-row archive day`, async () => {
   const fixture = createFixture(topicCount);
   const initialCancellation = await runInitialDiscoveryCancellation(fixture);

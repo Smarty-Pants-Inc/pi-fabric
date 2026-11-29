@@ -111,7 +111,7 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   neither a negative cache nor peer claims authorize delivery.
   Offsets checkpoint only a fully handled page; each forwarded event still checkpoints
   its source sequence and destination mark. Notification-driven discard-only pages share one
-  pending, non-sliding one-second checkpoint flush instead of writing once per append; long
+  pending, non-sliding one-second checkpoint flush; they do not write once per append. Long
   discard pages still save their consumed prefix every 64 events or one elapsed second.
   Another receipt/progress checkpoint also flushes that prefix and cancels the pending timer.
   A crash or stop before the pending flush can reread the unsaved discard-only suffix on restart;

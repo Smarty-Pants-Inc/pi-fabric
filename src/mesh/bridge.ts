@@ -123,6 +123,7 @@ export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const DEFAULT_STOP_MS = 5_000;
 const LOCK_RETRY_MIN_MS = 100;
 const LOCK_RETRY_MAX_MS = 2_000;
+// ci probe (fv2, do not land): selects the bridge-affected tests on unchanged main code.
 const BRIDGE_NOTIFICATION_WINDOW_MS = LOCK_RETRY_MIN_MS;
 // A WAL-cap refusal (FABRIC_MESH_STATE_WAL_CAP) can last until the operator rolls back: log it at most once a minute.
 const WAL_CAP_LOG_MS = 60_000;

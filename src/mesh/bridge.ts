@@ -479,6 +479,9 @@ export interface BridgeSide {
   publishBatchWithReceipt?(events: Array<{ event: BridgePublish; held?: string[] }>): Promise<BridgePublishReceipt[]>;
   /** Whether this link holds a live mirror answering to the id (the hub side only). */
   holds?(id: string, identity?: MeshIdentity): boolean;
+  /** A current canonical host row reserves this recipient outside the link. Negative
+   * prefilter only; false says nothing about routing authority or membership absence. */
+  excludesRecipient?(id: string): boolean;
   /** Whether this link has a mirror record for the id, even if its lease lapsed (hub only). */
   mirrored?(id: string): boolean;
   /**
@@ -1618,6 +1621,18 @@ export class StoreBridgeSide implements BridgeSide {
       if (!participant || participant.ownerHostId !== id || participant.ownerIdentityId !== id) return 0;
     }
     return this.#reservedNow().has(id) ? 0 : until;
+  }
+
+  excludesRecipient(id: string): boolean {
+    // A handoff may waive a dead native's reservation. Leave every such case to
+    // the full handoff/ownership resolver; this fast negative must never guess.
+    // Both reads use one fresh committed generation: never combine an old
+    // no-handoff observation with a newer host row (or the other way around).
+    const snapshot = this.store.stateToken({ fresh: true });
+    if (this.store.list(BRIDGE_HANDOFF_PREFIX, 1, { snapshot }).length > 0) return false;
+    const entry = this.store.get(keyFor(HOST_PREFIX, id), { snapshot });
+    const host = entry && hostOf(entry.key, entry.value);
+    return host?.id === id && mirrorLinkOf(entry!.value) !== this.peer;
   }
 
   mirrored(id: string): boolean {
@@ -3703,6 +3718,8 @@ export class MeshBridge {
   #factoryRetryAt = Number.NEGATIVE_INFINITY;
   #factoryDeferrals = 0;
   #factoryLoggedAt = Number.NEGATIVE_INFINITY;
+  /** One pending discard-only flush, never an idle/recurring checkpoint timer. */
+  #discardCheckpointTimer: ReturnType<typeof setTimeout> | undefined;
   #lastCursorAfter: Partial<Record<Direction, number>> = {};
   #directionHeads: Partial<Record<Direction, number>> = {};
   #quiescent = new Set<Direction>();
@@ -3916,7 +3933,8 @@ export class MeshBridge {
         this.#unaddressed.suppressedMissSamples = Math.min(Number.MAX_SAFE_INTEGER, this.#unaddressed.suppressedMissSamples + 1);
       } else {
         const to = typeof event.to === "string" ? event.to : "(none)";
-        const local = direction === "toRemote" && rules.reservedRecipients?.has(to) && !rules.relayOrigins?.has(to);
+        const local = direction === "toRemote" && (rules.reservedRecipients?.has(to) ||
+          this.options.local.excludesRecipient?.(to)) && !rules.relayOrigins?.has(to);
         const held = direction === "toRemote" ? this.options.local.holds?.(to) : rules.recipients.has(to);
         const classification = local ? "local" : stale ? "stale" : held ? "held"
           : this.options.local.mirrored?.(to) || this.options.diagnosticTargetAdmitted?.(to, direction) ? "stale" : "not-admitted";
@@ -4132,6 +4150,8 @@ export class MeshBridge {
   }
 
   #save(): void {
+    if (this.#discardCheckpointTimer !== undefined) clearTimeout(this.#discardCheckpointTimer);
+    this.#discardCheckpointTimer = undefined;
     // Only a drained direction can exclude destination events from restart dedupe. Reuse the
     // opposite drain/watchdog's observed head; never add head RPCs to an otherwise idle bridge.
     if (this.#cursor) for (const direction of this.#quiescent) {
@@ -4148,6 +4168,19 @@ export class MeshBridge {
       this.#lastCursorAfter[direction] = after;
       if (previous === undefined || after > previous) this.#noteDirectionSuccess(direction, now, monotonicClock.now());
     }
+  }
+
+  #deferDiscardCheckpoint(): void {
+    if (this.#discardCheckpointTimer !== undefined || this.#stopped) return;
+    this.#discardCheckpointTimer = setTimeout(() => {
+      this.#discardCheckpointTimer = undefined;
+      if (this.#stopped) return;
+      try { this.#save(); }
+      catch (error) {
+        this.#notificationError ??= error instanceof Error ? error : new Error(String(error));
+        this.#wake?.();
+      }
+    }, 1_000);
   }
 
   #noteDirectionSuccess(direction: Direction, at: number, monotonicAt: number): void {
@@ -4818,9 +4851,15 @@ export class MeshBridge {
   ): Promise<{ forwarded: number; dropped: number }> {
     // Accounting stays in the existing continuations: never wrap a drain await in a promise.
     const phase = (name: BridgeDrainPhase) => this.#deliveryAge.drainPhase(direction, name);
+    let discardedSinceCheckpoint = 0;
+    let discardCheckpointAt = monotonicClock.now();
     const checkpoint = () => {
       const end = this.#deliveryAge.drainPhase(direction, "checkpointMs");
-      try { this.#save(); } finally { end(); }
+      try {
+        this.#save();
+        discardedSinceCheckpoint = 0;
+        discardCheckpointAt = monotonicClock.now();
+      } finally { end(); }
     };
     const cursor = this.#cursor![direction];
     const seen = this.#seen[direction];
@@ -4896,7 +4935,18 @@ export class MeshBridge {
       delete this.#tailRetryAt[direction];
       delete this.#tailSafetyDelay[direction];
       this.#directionHeads[direction] = Math.max(this.#directionHeads[direction] ?? 0, page.through);
-      const hasControlEvents = page.events.some(event => event.topic === "fabric.control.command" || event.topic === "fabric.control.ack");
+      // Structural impossibility is not a membership miss. Do this before the expensive
+      // canonical presence/owned/relay reads; unknown canonical recipients still take the
+      // existing refresh/retention path, never a cached negative membership shortcut.
+      let needsAuthority = false, hasControlEvents = false;
+      for (const event of page.events) {
+        const control = event.topic === "fabric.control.command" || event.topic === "fabric.control.ack";
+        if ((!needsAuthority || (control && !hasControlEvents)) && this.#earlyRefusal(event, direction) === undefined) {
+          needsAuthority = true;
+          hasControlEvents ||= control;
+        }
+        if (needsAuthority && hasControlEvents) break;
+      }
       let sourceHead = page.through;
       if (hasControlEvents) {
         const end = phase("readMs");
@@ -4912,15 +4962,15 @@ export class MeshBridge {
         passRefreshed = true;
       }
       // Reuse only this retained boundary's completed sample; real changes and later pages
-      // still refresh normally. Canonical owned()/holds() checks are never skipped.
-      let rules: BridgeRules = page.events.length ? await authority(!retainedRefresh) : { recipients: new Set<string>() };
+      // still refresh normally. Eligible events retain canonical owned()/holds() checks.
+      let rules: BridgeRules = needsAuthority ? await authority(!retainedRefresh) : { recipients: new Set<string>() };
+      let rulesResolved = needsAuthority;
+      const forwardedBeforePage = forwarded;
       for (const skip of Array.isArray(page.skipped) ? page.skipped : []) {
         dropped += 1;
         this.#log(`${direction}: skipped ${skip.topic} ${skip.id} (sequence ${skip.sequence}): ${skip.bytes} bytes pass the ${BRIDGE_PAGE_BYTES}-byte frame budget`);
       }
       let fallbackBatchThrough = cursor.after;
-      let discardedSinceCheckpoint = 0;
-      let discardCheckpointAt = monotonicClock.now();
       for (let index = 0; index < page.events.length; index++) {
         const event = page.events[index]!;
         if (event.sequence <= cursor.after) continue;
@@ -4932,8 +4982,18 @@ export class MeshBridge {
         }
         // Keep receipt-backed controls in their own batches: a command conflict can leave a
         // committed prefix only when every prefix event has its own destination receipt.
+        // Earlier publications yield. Recheck a negative against the current host
+        // row, not the page's earlier sample: a handoff/ownership change may now
+        // require full authority, even on a page that initially needed none.
+        // A page's already-admitted recipient stays on the original full refusal
+        // and commit-fence path, without adding per-event negative-probe I/O.
+        const earlyReason = rulesResolved && rules.recipients.has(event.to!) ? undefined : this.#earlyRefusal(event, direction);
+        if (!earlyReason && !rulesResolved) {
+          rules = await authority(!retainedRefresh);
+          rulesResolved = true;
+        }
         const batchUsesReceipt = event.topic === "fabric.control.command" || event.topic === "fabric.control.ack";
-        if (target.publishBatch && candidateLimit > 1 && event.sequence > fallbackBatchThrough &&
+        if (!earlyReason && target.publishBatch && candidateLimit > 1 && event.sequence > fallbackBatchThrough &&
           page.events.length - index > 1 && !seen.has(event.id) &&
           !isRelayReceipt(event) && !this.#isRelayCommand(event, rules, direction)) {
           if (!this.#deferPreemptivePresence() && this.#presenceDue()) {
@@ -5027,11 +5087,11 @@ export class MeshBridge {
           // At most the pre-existing pass plus one new snapshot; then canonical authority.
           rules = await authority(false);
         };
-        let reason = this.#refusal(event, rules, direction);
+        let reason = earlyReason ?? this.#refusal(event, rules, direction);
         const lapsedId = reason === "sender is not a live participant of the remote" ? event.from.id
           : reason === "ack target is not bound to this link" && isObject(event.data) && typeof event.data.targetId === "string" ? event.data.targetId
           : reason === "not addressed across" && direction === "toRemote" ? event.to : undefined;
-        if (reason === "not addressed across" && direction === "toRemote" &&
+        if (!earlyReason && reason === "not addressed across" && direction === "toRemote" &&
           typeof event.to === "string" && CANONICAL_ID.test(event.to) && rules.reservedRecipients?.has(event.to)) {
           // A page reservation can predate a handoff whose notification is still queued.
           // This is a local authority read, not a remote membership sample.
@@ -5040,7 +5100,7 @@ export class MeshBridge {
         }
         // Known mirrors keep #2761's immediate lapsed-recipient refresh. Only unknown
         // recipients share the trailing sample; a coalesced hold must not delay renewal.
-        const coalesced = direction === "toRemote" && reason === "not addressed across" &&
+        const coalesced = !earlyReason && direction === "toRemote" && reason === "not addressed across" &&
           !(lapsedId && this.options.local.mirrored?.(lapsedId));
         if (coalesced && event.sequence > unaddressedRefreshedThrough) {
           this.#deferUnaddressedRefresh();
@@ -5064,12 +5124,12 @@ export class MeshBridge {
         // A file notification may still be queued when a later event append is already
         // readable. Refresh a newly observed canonical address once before dropping it;
         // admission/holds still use the committed projection, never the sender's claim.
-        if (!refreshed && !coalesced && lapsedId && (this.options.local.mirrored?.(lapsedId) ||
+        if (!earlyReason && !refreshed && !coalesced && lapsedId && (this.options.local.mirrored?.(lapsedId) ||
           (this.#notificationMode && CANONICAL_ID.test(lapsedId)))) {
           await refresh();
           reason = this.#refusal(event, rules, direction);
         }
-        if (reason && this.#staleMembership(event, rules, direction, reason)) {
+        if (!earlyReason && reason && this.#staleMembership(event, rules, direction, reason)) {
           this.#reportMiss(direction, event, rules, "membership-retained", true);
           this.#deferMembership(direction, event);
           if (cursor.after > start) checkpoint();
@@ -5077,7 +5137,7 @@ export class MeshBridge {
         }
         // Cross-spoke commands never enter either hub body-publication seam. Even a
         // missing/lapsed destination gets its refusal only on the original source link.
-        const relayCommand = this.#isRelayCommand(event, rules, direction);
+        const relayCommand = !earlyReason && this.#isRelayCommand(event, rules, direction);
         const relaySenderAllowed = relayCommand && this.#relaySenderAllowed(event, rules);
         // If both ends are stale, retain the source uncertainty first. The destination
         // observation is only a bounded wait signal; it never admits the sender.
@@ -5116,7 +5176,12 @@ export class MeshBridge {
           if (reason !== "not addressed across") {
             dropped += 1;
             this.#log(`${direction}: dropped ${event.topic} ${event.id} from ${event.from.id}: ${reason}`);
-          } else this.#notAddressed(direction, event, rules);
+          } else {
+            if (earlyReason && direction === "toRemote" && typeof event.to === "string" && CANONICAL_ID.test(event.to)) {
+              this.#deferUnaddressedRefresh();
+            }
+            this.#notAddressed(direction, event, rules);
+          }
         } else if (this.#stopped) {
           return { forwarded, dropped };
         } else if (!seen.has(event.id)) {
@@ -5233,14 +5298,22 @@ export class MeshBridge {
       if (page.offset !== undefined) cursor.offset = page.offset;
       else delete cursor.offset;
       const moved = cursor.after > start || cursor.offset !== startOffset;
-      if (moved) checkpoint();
+      if (moved) {
+        // Receipt-backed progress stays synchronous. Discard-only pages share one
+        // bounded flush instead of fsyncing each append's page. Manual step() keeps
+        // its explicit durable-pass contract. A crash/stop before the flush replays
+        // only the unsaved suffix; no forwarded event loses its receipt checkpoint.
+        if (!this.#notificationMode || forwarded > forwardedBeforePage || monotonicClock.now() - discardCheckpointAt >= 1_000) {
+          checkpoint();
+        } else this.#deferDiscardCheckpoint();
+      }
       if (!moved) break;
     }
     // Every delivery/relay receipt is settled and after covers its source. Later appends remain
     // unread; they cannot have a destination commit from this drain until it leaves quiescence.
     this.#quiescent.add(direction);
     const head = this.#directionHeads[direction === "toRemote" ? "toLocal" : "toRemote"];
-    if (!this.#stopped && head !== undefined && head > cursor.mark) checkpoint();
+    if (!this.#stopped && head !== undefined && head > cursor.mark && (!this.#notificationMode || forwarded > 0)) checkpoint();
     return { forwarded, dropped };
   }
 
@@ -5398,6 +5471,27 @@ export class MeshBridge {
     return undefined;
   }
 
+  /** Structural impossibility or a current local reservation, never cached peer absence. */
+  #earlyRefusal(event: MeshEvent, direction: Direction): string | undefined {
+    if (!isBridgedTopic(event) || isRelayReceipt(event) ||
+      (event.verification === "bridge" && event.topic === "fabric.control.command" && !isObject(event.data))) return "not allowed";
+    if (hasBridgeField(event)) {
+      const stamp = bridgeStampOf(event);
+      if (direction !== "toRemote" || event.verification !== "bridge" || !stamp || hasHubHop(event) ||
+        (event.topic !== "fabric.control.command" && event.topic !== "fabric.control.ack") ||
+        stamp.from === this.options.remoteName) return "not allowed";
+      // Eligible hub-log control relays still require the canonical origin check below.
+    }
+    if (direction === "toRemote") {
+      if (typeof event.to !== "string" || !CANONICAL_ID.test(event.to)) return "not addressed across";
+      if (this.options.local.excludesRecipient?.(event.to)) return "not addressed across";
+    }
+    if (direction === "toLocal" && typeof event.to !== "string" && !isHubFactoryEvent(event)) return "not addressed across";
+    // Inbound controls may be cross-spoke relays; their captured destination and
+    // stale-destination grace are evaluated with canonical relay authority below.
+    return direction === "toRemote" ? this.#destinationRefusal(event, direction) : undefined;
+  }
+
   #refusal(event: MeshEvent, rules: BridgeRules, direction: "toRemote" | "toLocal"): string | undefined {
     if (!isBridgedTopic(event) || isRelayReceipt(event) ||
       (event.verification === "bridge" && event.topic === "fabric.control.command" && !isObject(event.data))) return "not allowed";
@@ -5431,7 +5525,8 @@ export class MeshBridge {
   }
 
   /** Follow notifications until stop() or failure. No timer is armed for empty idle.
-   * Timer inventory: source/held-mirror expiry and pending half-lease flush (one shot);
+   * Timer inventory: bounded 100 ms event bursts and a pending discard-only 1 s flush;
+   * source/held-mirror expiry and pending half-lease flush (one shot);
    * retained stale-membership safety net (1 s..30 s backoff), plus exact persisted relay grace;
    * outbound misses (one trailing sample per 15 s, shared by both directions);
    * actual lock/SQLite busy, including WAL notification commit settlement (100 ms..2 s);
@@ -5451,8 +5546,11 @@ export class MeshBridge {
     // which also does that direction's catch-up: no sequential drain first.
     let ended = false;
     const running = (): boolean => !this.#stopped && !ended;
-    const wakeDirections = (retainedOnly = false): void => {
+    const eventBursts: Partial<Record<Direction, ReturnType<typeof setTimeout>>> = {};
+    const trailingEvents = new Set<Direction>();
+    const wakeDirections = (retainedOnly = false, sourceDirection?: Direction): void => {
       for (const direction of ["toRemote", "toLocal"] as const) {
+        if (sourceDirection !== undefined && direction !== sourceDirection) continue;
         if (retainedOnly && (this.#membershipSequence[direction] ?? 0) <= (this.#cursor?.[direction].after ?? 0)) continue;
         this.#wakeRetainedMembership(direction);
         this.#directionPending[direction] = true;
@@ -5461,7 +5559,26 @@ export class MeshBridge {
       }
     };
     this.#notificationMode = true;
-    const changed = (kind: BridgeChange): void => {
+    const changed = (kind: BridgeChange, sourceDirection: Direction): void => {
+      if (kind === "events") {
+        // A log hint says nothing about the opposite log or topology. Inbound
+        // work needs a leading edge: delaying its held publication's initial FIFO
+        // admission lets later local publishers get ahead of it. Coalesce further
+        // hints into one trailing wake, without sliding the window or polling idle.
+        // Outbound discard traffic keeps its fixed window and cheap page prefilter.
+        if (eventBursts[sourceDirection] !== undefined) {
+          trailingEvents.add(sourceDirection);
+          return;
+        }
+        if (sourceDirection === "toRemote") trailingEvents.add(sourceDirection);
+        eventBursts[sourceDirection] = setTimeout(() => {
+          delete eventBursts[sourceDirection];
+          if (!running() || !trailingEvents.delete(sourceDirection)) return;
+          wakeDirections(false, sourceDirection);
+        }, BRIDGE_NOTIFICATION_WINDOW_MS);
+        if (sourceDirection === "toLocal") wakeDirections(false, sourceDirection);
+        return;
+      }
       if (kind === "lease") {
         const firstPending = this.#leaseVersion === this.#syncedLeaseVersion;
         this.#leaseVersion++;
@@ -5489,7 +5606,7 @@ export class MeshBridge {
       }
       if (!backingOff) this.#wake?.();
       // Presence can release a membership-held event, but says nothing about either log's head.
-      // Keep idle drains asleep; event notifications and verified reconnects still drain both.
+      // Keep idle drains asleep; only verified reconnects unconditionally drain both.
       wakeDirections(kind === "presence");
     };
     const failed = (error: Error): void => {
@@ -5506,7 +5623,8 @@ export class MeshBridge {
           while (unsubscribers.length < sides.length && !this.#stopped) {
             const side = sides[unsubscribers.length]!;
             if (!side.subscribeChanges && unsubscribers.length === 0) throw new Error("The local bridge side requires filesystem change notifications");
-            const unsubscribe = await side.subscribeChanges?.(changed, failed, message => this.#log(message));
+            const sourceDirection = unsubscribers.length === 0 ? "toRemote" : "toLocal";
+            const unsubscribe = await side.subscribeChanges?.(kind => changed(kind, sourceDirection), failed, message => this.#log(message));
             if (!unsubscribe) {
               if (unsubscribers.length === 0) throw new Error("The local bridge side requires filesystem change notifications");
               if (side.protocolVersion !== LEGACY_BRIDGE_PROTOCOL_VERSION) {
@@ -5596,6 +5714,9 @@ export class MeshBridge {
       }
     } finally {
       ended = true;
+      for (const timer of Object.values(eventBursts)) clearTimeout(timer);
+      if (this.#discardCheckpointTimer !== undefined) clearTimeout(this.#discardCheckpointTimer);
+      this.#discardCheckpointTimer = undefined;
       this.#ready = false;
       this.#watchdogWake?.();
       for (const direction of ["toRemote", "toLocal"] as const) this.#directionWake[direction]?.();
@@ -5634,6 +5755,8 @@ export class MeshBridge {
       } finally { if (timer !== undefined) clearTimeout(timer); }
     };
     this.#stopped = true;
+    if (this.#discardCheckpointTimer !== undefined) clearTimeout(this.#discardCheckpointTimer);
+    this.#discardCheckpointTimer = undefined;
     this.#ready = false;
     this.#unaddressedRefreshAt = undefined;
     this.#wake?.();

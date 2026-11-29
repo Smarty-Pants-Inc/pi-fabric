@@ -480,8 +480,9 @@ describe("notification-driven bridge (smarty-dev#7299 A5)", () => {
       if (intercept) { intercept = false; entered(); await held; }
       return page;
     };
-    // Unrelated log traffic still changes the cursor and wakes a pass.
-    await f.hub.publish({ topic: "unrelated", kind: "probe", from: lead.identity });
+    // Hold an actual inbound log wake. A hub append must no longer wake the
+    // opposite empty log merely to reach this RPC seam (#21667).
+    await f.far.publish({ topic: "unrelated", kind: "probe", from: lane.identity });
     await seam;
     try {
       for (let index = 0; index < 12; index++) await f.hub.publish({ topic: "fleet.work.notify.7299", kind: "ask",

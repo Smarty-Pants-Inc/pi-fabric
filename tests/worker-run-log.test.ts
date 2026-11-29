@@ -896,10 +896,11 @@ describe("worker run log", () => {
         } finally { if (fd !== undefined) fs.closeSync(fd); }
       });
 
-      // GitHub-hosted quarantine through 2026-11-28; auto-expires after that UTC date.
+      // GitHub-hosted quarantine through 2026-12-05; auto-expires after that UTC date. Extended 7 days by
+      // runners-lead's ruling 2026-11-29 20:05Z (stopgap); the class moves to Boat runners and this line goes.
       // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
       it.skipIf((capability === "Windows EPERM denial" || capability === "Windows EBUSY denial") && (
-        process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-11-29T00:00:00Z")
+        process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-06T00:00:00Z")
       )).each([false, true])("retains loaded older native pages after large terminal replacement (follow=%s)", (follow) => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), "native-replacement-"));
         directories.push(directory);

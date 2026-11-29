@@ -104,8 +104,11 @@ describe("bridge restart reconcile frontier", () => {
     const running = first.run().then(() => undefined, error => error);
     try {
       await atAppend;
-      for (let turn = 0; turn < 100 && f.cursor().toRemote.after < 3; turn++)
-        await new Promise<void>(resolve => setImmediate(resolve));
+      // The opposite page is discard-only: allow its fixed event window and
+      // bounded one-second flush, while keeping the lost receipt in flight.
+      const deadline = Date.now() + 5_000;
+      while (f.cursor().toRemote.after < 3 && Date.now() < deadline)
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
       expect(f.cursor().toRemote.after).toBe(3); // The opposite drain saved while the receipt was in flight.
       expect(f.cursor().toLocal).toMatchObject({ after: 2, mark: 2 }); // It must not exclude that unknown delivery.
     } finally { failReceipt(); await running; }

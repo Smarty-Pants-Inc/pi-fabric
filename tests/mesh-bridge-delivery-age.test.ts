@@ -28,7 +28,9 @@ describe("bridge per-direction delivery age", () => {
     try {
       await bridge.start();
       local.read = async after => ({ events: after ? [] : [{ ...baseEvent(start), id: "event", kind: "followUp", sequence: 1,
-        from: { id: "session:sender", name: "main", kind: "main" }, to: "session:unknown" }], through: 1 });
+        // Unknown canonical addresses still resolve; noncanonical recipients now
+        // bypass membership entirely (#21667) and cannot exercise this slow seam.
+        from: { id: "session:sender", name: "main", kind: "main" }, to: "session:unknown-00000000" }], through: 1 });
       vi.spyOn(bridge, "syncPresence").mockImplementation(() => new Promise(resolve => setTimeout(resolve, 60_125)));
       const draining = bridge.step();
       await vi.advanceTimersByTimeAsync(60_000);

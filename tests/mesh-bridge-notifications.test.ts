@@ -25,8 +25,8 @@ afterEach(async () => {
 const key = (kind: string, id: string) => `topology/${kind}/${createHash("sha256").update(id).digest("hex")}`;
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 const settle = () => sleep(140);
-const until = async (check: () => boolean) => {
-  const deadline = performance.now() + 3_000;
+const until = async (check: () => boolean, timeoutMs = 3_000) => {
+  const deadline = performance.now() + timeoutMs;
   while (!check() && performance.now() < deadline) await sleep(5);
   expect(check()).toBe(true);
 };
@@ -536,12 +536,15 @@ describe("notification-driven bridge (smarty-dev#7299 A5)", () => {
 
   it.each([undefined, "sqlite"] as const)("reconciles finite source expiry with no source write, then becomes timer-free (%s)", async stateBackend => {
     const f = fixture(true, stateBackend);
-    const lane = await native(f.far, "short-lane", 600);
+    // Leave room for Windows' real SQLite/mirror startup, then observe admission
+    // explicitly. A source that expired before admission would not test withdrawal.
+    const lane = await native(f.far, "short-lane", 10_000);
     const live = await launch(f.bridge);
+    await until(() => f.hub.get(lane.entry.key) !== undefined);
     const revision = f.far.stateRevision();
     const sourcePresence = vi.spyOn(f.agent, "presence");
     expect(f.hub.get(lane.entry.key)).toBeDefined();
-    await until(() => f.hub.get(lane.entry.key) === undefined);
+    await until(() => f.hub.get(lane.entry.key) === undefined, 12_000);
     expect(readHostLeases(f.hub.root).has(lane.id)).toBe(false);
     expect(f.far.stateRevision()).toBe(revision); // Expiry was time passing, not a source commit.
     expect(sourcePresence).toHaveBeenCalled(); // MeshBridge's existing expiry timer re-reads directly.
@@ -553,7 +556,7 @@ describe("notification-driven bridge (smarty-dev#7299 A5)", () => {
     expect(timers).not.toHaveBeenCalled();
     expect(mirrors).not.toHaveBeenCalled();
     expect(live.failure()).toBeUndefined();
-  });
+  }, 20_000);
 
   it("keeps a 90 s silent origin's capped mirror live at 20 s and repairs external row/lease pruning", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

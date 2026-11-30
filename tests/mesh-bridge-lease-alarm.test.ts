@@ -305,7 +305,8 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     // The process stays alive and genuinely unresponsive for three freshness intervals.
     // Explicit now above/below the boundary checks equality without a timing race; this
     // wait also proves the stalled sequence on real elapsed time, not just clock injection.
-    await sleep(Math.max(0, last + 45_001 - Date.now()));
+    // A timer may fire up to 1 ms before its Date.now() target (clock granularity): loop to the bound.
+    while (Date.now() - last < 45_001) await sleep(Math.max(1, last + 45_001 - Date.now()));
     expect(Date.now() - last).toBeGreaterThanOrEqual(45_001);
     await f.sweep(last + 45_001);
     expect(f.alarms()).toHaveLength(1);

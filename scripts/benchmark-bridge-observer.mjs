@@ -3,7 +3,7 @@
  * node scripts/benchmark-bridge-observer.mjs --bridge-source=/path/to/bridge.ts --out=/path/result.json
  * Counts/times real flushes and snapshots via build-time observation only. The notifier,
  * capture/fences, SQLite queries, file readers, hashes and return values are unmodified.
- * Observer CPU = process.cpuUsage around each synchronous flush (excludes fixture/writer,
+ * Observer CPU = process.cpuUsage around each synchronous flush and native scheduling probe (excludes fixture/writer,
  * baseline subscription, event-loop idle and transport). Coincident process/GC CPU inside
  * the interval is included. Snapshot wall time covers its body, not an earlier lease probe.
  * Rates are normalized from fixed owned workloads, not a live per-minute measurement.
@@ -19,6 +19,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { build } from 'esbuild';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = Object.fromEntries(process.argv.slice(2).map(arg => { const at = arg.indexOf('='); assert(at > 2); return [arg.slice(2, at), arg.slice(at + 1)]; }));
+const eventsPerMinute = Number(args['events-per-minute'] ?? 0);
+assert(Number.isFinite(eventsPerMinute) && eventsPerMinute >= 0 && eventsPerMinute <= 600,
+  '--events-per-minute must be 0..600 (at most one event per modeled 100ms window)');
 const source = fs.readFileSync(args['bridge-source'] ?? path.join(repo, 'src/mesh/bridge.ts'), 'utf8');
 const sha = value => createHash('sha256').update(value).digest('hex');
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-observer-'));
@@ -26,10 +29,20 @@ const bundle = path.join(scratch, 'observer.mjs');
 const replace = (text, anchor, value) => { assert.equal(text.split(anchor).length, 2, anchor); return text.replace(anchor, value); };
 const snapshotAnchor = source.match(/const snapshot = [^\n]+ => \{/)[0];
 let instrumented = replace(source, snapshotAnchor, snapshotAnchor + ' const finish = globalThis.__observerSnapshot(); try {');
+instrumented = replace(instrumented, 'const capture = (): ReturnType<typeof snapshot> | undefined => {',
+  'const capture = (): ReturnType<typeof snapshot> | undefined => { globalThis.__observerCapture();');
 // Close the snapshot's try/finally at its unique boundary.
 instrumented = replace(instrumented, '\n    };\n    // A WAL write', '\n    } finally { finish(); } };\n    // A WAL write');
 instrumented = replace(instrumented, 'const flush = (): void => {', 'const flush = (): void => { const finish = globalThis.__observerFlush(); try {');
-instrumented = replace(instrumented, '\n    };\n    // A fixed short window', '\n    } finally { finish(); } };\n    // A fixed short window');
+const flushEnd = source.includes('const nativeLeasePending = (): boolean => {')
+  ? '\n    };\n    const nativeLeasePending' : '\n    };\n    // A fixed short window';
+instrumented = replace(instrumented, flushEnd, flushEnd.replace('\n    };', '\n    } finally { finish(); } };'));
+if (source.includes('const nativeLeasePending = (): boolean => {')) {
+  instrumented = replace(instrumented, 'const nativeLeasePending = (): boolean => {',
+    'const nativeLeasePending = (): boolean => { const finish = globalThis.__observerNativeProbe(); try {');
+  instrumented = replace(instrumented, '\n    };\n    // A fixed short window',
+    '\n    } finally { finish(); } };\n    // A fixed short window');
+}
 // Attribute actual fallback snapshots, not raw notification counts. State/participant
 // triggers can overlap; lease attribution applies only after both cheap proofs passed.
 // Observation reads only already-captured objects and preserves every fence/result.
@@ -49,7 +62,9 @@ await build({ stdin: { contents: 'export { StoreBridgeSide } from "observer-brid
 const { StoreBridgeSide, MeshStore, writeHostLease, writeParticipantFile } = await import(pathToFileURL(bundle).href);
 let active;
 globalThis.__observerFlush = () => { const current = active; const start = process.cpuUsage(); if (current) current.flushes++; return () => { const cpu = process.cpuUsage(start); if (current) current.cpuMs += (cpu.user + cpu.system) / 1000; }; };
+globalThis.__observerNativeProbe = () => { const current = active; const start = process.cpuUsage(); if (current) current.nativeProbes++; return () => { const cpu = process.cpuUsage(start); if (current) current.cpuMs += (cpu.user + cpu.system) / 1000; }; };
 globalThis.__observerSnapshot = () => { const current = active; const start = performance.now(); if (current) current.snapshots++; return () => { if (current) current.snapshotMs += performance.now() - start; }; };
+globalThis.__observerCapture = () => { if (active) active.captures++; };
 globalThis.__observerSnapshotInputs = inputs => {
   if (!active) return;
   const triggers = active.snapshotTriggers ??= {};
@@ -68,9 +83,9 @@ async function liveFleet() {
   const links = ['far', 'intel1', 'epyc1', 'ryzen8', 'ryzen4', 'ryzen5', 'ryzen7', 'ryzen3'];
   const hosts = [], participants = [], due = [], periods = [];
   let clock = NOW;
-  const counts = { scenario: 'live-fleet', flushes: 0, snapshots: 0, changed: 0, presence: 0, lease: 0,
+  const counts = { scenario: 'live-fleet', flushes: 0, captures: 0, snapshots: 0, changed: 0, presence: 0, lease: 0,
     cpuMs: 0, snapshotMs: 0, mirrorRenewals: 0, nativeRenewals: 0, sessionRenewals: 0,
-    participantWrites: 0, participantWindows: 0, stateWrites: 0 };
+    participantWrites: 0, participantWindows: 0, stateWrites: 0, eventWrites: 0, eventWakes: 0, nativeProbes: 0 };
   const lease = (index, step) => {
     const host = hosts[index], mirrored = host.remoteHost !== undefined;
     const session = !mirrored && index < 13;
@@ -123,7 +138,10 @@ async function liveFleet() {
     assert.equal(relays.hosts.length, 227); // 260 mirrors minus the 33 on this link.
     assert.equal(relays.participants.length, 227);
     close = side.subscribeChanges(kind => {
-      if (active && kind !== 'events') { counts.changed++; counts[kind]++; }
+      if (active) {
+        if (kind === 'events') counts.eventWakes++;
+        else { counts.changed++; counts[kind]++; }
+      }
     }, error => failures.push(String(error)));
     await sleep(250);
     active = counts;
@@ -157,6 +175,11 @@ async function liveFleet() {
           value: { ...host, description: `${host.description} activity-${step}` } });
         counts.stateWrites++;
       }
+      if (Math.floor(step * eventsPerMinute / 600) > Math.floor((step - 1) * eventsPerMinute / 600)) {
+        await store.publish({ topic: 'fleet.work.observer-benchmark', kind: 'ask',
+          from: hosts[0].identity, to: hosts[1].id, text: `owned-event-${step}` });
+        counts.eventWrites++;
+      }
       await sleep(Math.max(0, started + elapsed - performance.now()));
     }
     await sleep(1_150); // Drain even a 1 s fixed scan window; do not omit the final pending capture.
@@ -165,15 +188,17 @@ async function liveFleet() {
     assert.equal(counts.participantWrites, 284);
     assert.equal(counts.participantWindows, 70);
     assert.equal(counts.stateWrites, 95);
+    assert.equal(counts.eventWrites, Math.floor(eventsPerMinute));
     const elapsedMs = performance.now() - started, scale = 60_000 / elapsedMs;
-    return { ...counts, elapsedMs, flushesPerMin: counts.flushes * scale, snapshotsPerMin: counts.snapshots * scale,
-      changedPerMin: counts.changed * scale, observerCpuMsPerMin: counts.cpuMs * scale,
+    return { ...counts, elapsedMs, flushesPerMin: counts.flushes * scale, capturesPerMin: counts.captures * scale,
+      snapshotsPerMin: counts.snapshots * scale, changedPerMin: counts.changed * scale, observerCpuMsPerMin: counts.cpuMs * scale,
       msPerSnapshot: counts.snapshots ? counts.snapshotMs / counts.snapshots : null,
       fixture: { hosts: 350, leaseFiles: 350, mirrorLeases: 260, links, nativeRenewingLeases: 30,
         nativeSessionLeases: 13, nativeTtlOnlyLeases: 17, nativeColdLeases: 60, participantFiles: 90,
         admittedNativeHosts: admitted.hosts.length, admittedNativeParticipants: admitted.participants.length,
         admittedRelayHosts: relays.hosts.length, admittedRelayParticipants: relays.participants.length,
-        model: '60s; 600 x 100ms windows; mirrors/natives staggered at 4.1..14.8s; session changes remain material; 284 participant writes/70 windows; 95 material state writes. Counts/rates from fv2-live/lease-churn.md, not a replay of its 11,213 filesystem changes.' } };
+        eventsPerMinute,
+        model: '60s; 600 x 100ms windows; mirrors/natives staggered at 4.1..14.8s; session changes remain material; 284 participant writes/70 windows; 95 material state writes; configurable real event publishes mixed into the churn. Churn counts/rates from fv2-ci/lease-churn.md, not a replay of its 11,213 filesystem changes. Event rate is a caller-supplied model, not supplied live evidence.' } };
   } finally { active = undefined; close?.(); store.closeState(); }
 }
 try {
@@ -210,7 +235,7 @@ try {
     for (const host of hosts) lease(host, 0);
     for (const entry of participants.slice(0, 180)) writeParticipantFile(root, entry);
     const side = new StoreBridgeSide(store, 'far', () => NOW);
-    const counts = { scenario, flushes: 0, snapshots: 0, changed: 0, presence: 0, lease: 0, cpuMs: 0, snapshotMs: 0 };
+    const counts = { scenario, flushes: 0, captures: 0, snapshots: 0, changed: 0, presence: 0, lease: 0, cpuMs: 0, snapshotMs: 0 };
     const failures = [];
     const close = side.subscribeChanges(kind => { if (active && kind !== 'events') { counts.changed++; counts[kind]++; } }, error => failures.push(String(error)));
     await sleep(250);
@@ -231,15 +256,16 @@ try {
     } finally { active = undefined; close(); store.closeState(); }
     assert.deepEqual(failures, []);
     const elapsedMs = performance.now() - started, scale = 60_000 / elapsedMs;
-    rows.push({ ...counts, elapsedMs, flushesPerMin: counts.flushes * scale, snapshotsPerMin: counts.snapshots * scale,
+    rows.push({ ...counts, elapsedMs, flushesPerMin: counts.flushes * scale, capturesPerMin: counts.captures * scale,
+      snapshotsPerMin: counts.snapshots * scale,
       changedPerMin: counts.changed * scale, observerCpuMsPerMin: counts.cpuMs * scale,
       msPerSnapshot: counts.snapshots ? counts.snapshotMs / counts.snapshots : null });
   }
-} finally { delete globalThis.__observerFlush; delete globalThis.__observerSnapshot; delete globalThis.__observerSnapshotInputs; fs.rmSync(scratch, { recursive: true, force: true }); }
+} finally { delete globalThis.__observerFlush; delete globalThis.__observerSnapshot; delete globalThis.__observerSnapshotInputs; delete globalThis.__observerCapture; delete globalThis.__observerNativeProbe; fs.rmSync(scratch, { recursive: true, force: true }); }
 const result = { sourceSha256: sha(source), scriptSha256: sha(fs.readFileSync(fileURLToPath(import.meta.url))),
   runtime: process.version, platform: process.platform, arch: process.arch,
   legacyFixture: { hosts: 518, participants: 775, leaseFiles: 518, participantFiles: 180 },
-  measurement: 'Real owned SQLite/files + fs.watch; legacy scenarios 60 writes/200ms (~12s), live-fleet 600 windows/100ms (~60s); rates normalized to a minute. Observer CPU only synchronous flush incl. all capture attempts; setup/writer/transport excluded. Live-fleet fixture is specified per row. No live CPU claim.', rows };
+  measurement: 'Real owned SQLite/files + fs.watch; legacy scenarios 60 writes/200ms (~12s), live-fleet 600 windows/100ms (~60s); rates normalized to a minute. Observer CPU includes synchronous flush incl. all capture attempts plus native scheduling probes; setup/writer/transport excluded. Live-fleet fixture is specified per row. No live CPU claim.', rows };
 const text = JSON.stringify(result, null, 2) + '\n';
 if (args.out) fs.writeFileSync(args.out, text);
 console.log(text);

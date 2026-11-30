@@ -491,9 +491,9 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
         notify("presence");
         notify("events");
         await vi.advanceTimersByTimeAsync(0);
-        // Pending observation is not authority. Traffic gets a freshness hint BEFORE
-        // its leading-edge wake, without paying for an observer snapshot.
-        expect(f.changes.splice(0)).toEqual(["lease", "events"]);
+        // A state-only hint is not a lease change (pi-fabric#2053, Astra P1).
+        // Wake traffic without a manufactured lease or an early full snapshot.
+        expect(f.changes.splice(0)).toEqual(["events"]);
         await vi.advanceTimersByTimeAsync(index === 9 ? 99 : 100);
         expect(frames()).toEqual([]);
       }

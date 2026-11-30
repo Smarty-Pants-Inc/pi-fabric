@@ -1287,9 +1287,19 @@ export class StoreBridgeSide implements BridgeSide {
         } else failed(error instanceof Error ? error : new Error(String(error)));
       }
     };
+    const nativeLeasePending = (): boolean => {
+      if (!baseline) return false; // Initial capture/backoff keeps its own deadline.
+      const leases = readHostLeases(this.store.root);
+      // Parsed lease objects are cached by file identity. Only a native file's
+      // replacement/addition/removal can require prompt source revalidation. Mirror
+      // renewal churn and state/WAL writes keep the normal full-scan deadline.
+      return [...leases].some(([id, lease]) => !lease.mirror && lease !== baseline!.leases.get(id)) ||
+        [...baseline.leases].some(([id, lease]) => !lease.mirror && lease !== leases.get(id));
+    };
     // A fixed short window still governs MeshBridge's event wakes, NOT observer scans.
     // Scan hints share one non-sliding 1 s deadline; a busy capture keeps its existing
-    // bounded retry. Neither events nor repeated file hints move that deadline or poll idle.
+    // bounded retry. Only a pending native lease change promotes that scan for traffic;
+    // other event/file hints neither move the deadline nor poll idle.
     const tick = (): void => {
       burst = undefined;
       if (!active) return;
@@ -1297,17 +1307,24 @@ export class StoreBridgeSide implements BridgeSide {
     };
     const close = watchBridgeStore(this.store.root, (kind) => {
       if (kind === "events") {
-        // Deliver the leading-edge wake after this poll phase, even with a pending scan.
-        // Until classification, a queued hint is a pending observation, NOT authority.
-        // Mark it before traffic so routed work refreshes even an existing sender's
-        // renewed lease now, rather than waiting for the half-lease flush. Filter-only
-        // pages keep that existing deadline. No observer scan is forced by the event;
-        // MeshBridge's 100 ms event window and held-publication fences are unchanged.
+        // Probe native lease files before promoting a pending scan. This is only a
+        // scheduling hint: capture() must still classify/fence the real change before
+        // any lease/presence wake. Do not promote state-only or mirror-only churn,
+        // or bypass a busy capture's backoff. Events retain their leading-edge wake.
         eventBurst ??= setImmediate(() => {
           eventBurst = undefined;
           if (!active) return;
-          if (scanNext) changed("lease");
-          changed("events");
+          try {
+            if (scanNext && nativeLeasePending()) {
+              if (burst !== undefined) clearTimeout(burst);
+              burst = undefined;
+              scanNext = false;
+              flush();
+            }
+            changed("events");
+          } catch (error) {
+            failed(error instanceof Error ? error : new Error(String(error)));
+          }
         });
         return;
       }

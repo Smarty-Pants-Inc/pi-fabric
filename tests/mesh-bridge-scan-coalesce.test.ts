@@ -125,12 +125,55 @@ describe("pre-lock scan coalescing per notification burst", () => {
     expect(f.changes).toEqual([]);
     await macrotasks();
     expect(f.changes).toEqual(["lease", "events"]);
+    await scanTasks(); // The promoted deadline must not classify the same extension twice.
+    expect(f.changes).toEqual(["lease", "events"]);
     // Lease-only burst: classified as a lease change (half-lease batching in MeshBridge), no events wake.
     f.changes.length = 0;
     lease(now + 14_000);
     f.fire("presence");
     await scanTasks(); // Wait for classification; keep the event-window assertion above unchanged.
     expect(f.changes.filter(kind => kind !== "lease")).toEqual([]);
+    expect(f.failures).toEqual([]);
+  });
+
+  it("does not invent a lease for pending state-only writes before events", async () => {
+    const f = await subscribe();
+    const identity: MeshIdentity = { id: "state-writer", name: "writer", kind: "agent" };
+    await f.store.put({ key: "actors/registry/noise", identity, value: { activity: 1 } });
+    f.fire("presence"); // state.db/WAL notifications do not establish any lease change.
+    f.fire("events");
+    await macrotasks();
+    expect(f.changes).toEqual(["events"]);
+    expect(f.scans).not.toHaveBeenCalled(); // State hints must retain the 1 s deadline.
+    await scanTasks();
+    expect(f.changes).toEqual(["events"]);
+    expect(f.scans).toHaveBeenCalledTimes(1);
+    expect(f.failures).toEqual([]);
+  });
+
+  it("keeps mirror-only renewal scans coalesced when events arrive", async () => {
+    const f = await subscribe();
+    const now = Date.now();
+    const lease = (step: number) => writeHostLease(f.store.root, {
+      id: "mirror-only", rootId: "mirror-only", identityId: "mirror-only",
+      updatedAt: now + step, expiresAt: now + 10_000 + step, mirrorLease: 1,
+      mirror: { remoteHost: "other", observedAt: now + step,
+        sourceObservedAt: now + step, sourceUpdatedAt: now + step, sourceExpiresAt: now + 10_000 + step },
+    });
+    lease(0);
+    f.fire("presence");
+    await scanTasks();
+    f.scans.mockClear();
+    f.changes.length = 0;
+    lease(1_000);
+    f.fire("presence");
+    f.fire("events");
+    await macrotasks();
+    expect(f.changes).toEqual(["events"]);
+    expect(f.scans).not.toHaveBeenCalled();
+    await scanTasks();
+    expect(f.scans).toHaveBeenCalledTimes(1);
+    expect(f.changes).toEqual(["events"]);
     expect(f.failures).toEqual([]);
   });
 

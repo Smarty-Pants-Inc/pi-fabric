@@ -7,6 +7,7 @@ import { ActorRegistryStore, ActorRegistryUpdateVetoedError } from "../src/actor
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { MeshStore } from "../src/mesh/store.js";
+import { diagnostics } from "../src/core/diagnostics.js";
 
 // Keep reason: accepted-work data safety / smarty-dev#14378 and #14215. The registry's
 // staging, lock, update/expiry, manager admission/catches and disk queue stay real.
@@ -283,6 +284,78 @@ describe("real registry preparation and callerless subscription retention", () =
     expect(run).toHaveBeenCalledTimes(1);
     expect(queue(actor.sessionFile!)).toEqual([]);
   });
+
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21696
+  // Real admission, block/backoff and durable queue; only inject the store's typed
+  // contention receipt at the non-registry operation that encountered it.
+  it.each([
+    ["binding", "deadline"], ["binding", "lock"],
+    ["capabilities", "deadline"], ["capabilities", "lock"],
+  ] as const)("#21696: %s contention veto (%s) expires and recovers without reset", async (phase, reason) => {
+    let unavailable = false;
+    const { actors, agents, mesh } = setup({ preparationRetryMs: 1, transientBlockCooldownMs: 2_000,
+      resolvePiModel: async model => {
+        if (unavailable && phase === "binding") throw new ActorRegistryUpdateVetoedError(reason);
+        return model;
+      },
+      acquireCapabilityView: async () => {
+        if (unavailable && phase === "capabilities") throw new ActorRegistryUpdateVetoedError(reason);
+        return { satisfied: true, missing: [], optionalMissing: [],
+          view: { id: "ready", digest: "ready", semanticDigest: "ready", bindings: {} }, release: async () => {} };
+      },
+    });
+    const actor = await actors.create({ name: "contention-veto", instructions: "Reply deterministically.",
+      topics: ["github.veto-retention"], residency: "durable", responseMode: "text", coalesce: false,
+      model: "provider/test", ...(phase === "capabilities" ? { requires: ["demo.echo"] } : {}) });
+    const run = vi.spyOn(agents, "run");
+    const warning = vi.spyOn(diagnostics, "warn").mockImplementation(() => {});
+    unavailable = true;
+    const done = settled(actors, actor.id, () => actors.status(actor.id).activationBlocked !== undefined);
+    const event = await publish(mesh, { incident: 21696 });
+    await done;
+    const blocked = actors.status(actor.id).activationBlocked!;
+    expect(blocked).toMatchObject({ code: "registry-update-vetoed", class: "transient", backoffMs: 2_000,
+      retryAt: blocked.blockedAt! + 2_000, reason: `actor registry validation veto (${reason})`,
+      classification: expect.stringContaining(`(${reason})`) });
+    expect(actors.messages(actor.id).some(message => (message.data as { phase?: string })?.phase === phase)).toBe(true);
+    expect(queue(actor.sessionFile!)).toEqual([expect.objectContaining({
+      payload: expect.objectContaining({ id: event.id }), attempts: 0,
+    })]);
+    expect(run).not.toHaveBeenCalled();
+    expect(warning.mock.calls).toEqual([["src/actors/manager.ts", `[pi-fabric] actor registry validation veto (${reason}); retry after backoff`]]);
+    const recovered = settled(actors, actor.id, () => outputs(actors, actor.id).length === 1);
+    unavailable = false;
+    await recovered;
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]![0].task).toContain(event.id);
+    expect(queue(actor.sessionFile!)).toEqual([]);
+    expect(actors.status(actor.id).activationBlocked).toBeUndefined();
+  });
+
+  it.each(["caller-validation", "actor-state", "generation", "revision", "ownership", "payload-generation", "cancelled", "untyped"] as const)(
+    "#21696: a binding reject (%s) stays hard, never gaining contention retry authority", async reason => {
+      let unavailable = false;
+      const { actors, agents, mesh } = setup({ preparationRetryMs: 1, resolvePiModel: async model => {
+        if (unavailable) {
+          if (reason === "untyped") throw Object.assign(new Error("actor registry validation veto (deadline)"), { reason: "deadline", retryable: true });
+          throw new ActorRegistryUpdateVetoedError(reason);
+        }
+        return model;
+      } });
+      const actor = await create(actors);
+      const run = vi.spyOn(agents, "run");
+      unavailable = true;
+      const done = settled(actors, actor.id, () => actors.status(actor.id).activationBlocked !== undefined);
+      const event = await publish(mesh, { incident: 21696 });
+      await done;
+      const blocked = actors.status(actor.id).activationBlocked!;
+      expect(blocked).toMatchObject({ code: "failing-preparation", class: "hard" });
+      expect(blocked).not.toHaveProperty("retryAt");
+      expect(queue(actor.sessionFile!)).toEqual([expect.objectContaining({
+        payload: expect.objectContaining({ id: event.id }), attempts: 0, preparationAttempts: 1,
+      })]);
+      expect(run).not.toHaveBeenCalled();
+    });
 
   it("does not trust veto-shaped binding text or automatically retry its hard preparation", async () => {
     let unavailable = false;

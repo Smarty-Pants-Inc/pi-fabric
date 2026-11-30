@@ -35,10 +35,12 @@ afterEach(() => {
 });
 
 const immediate = () => new Promise<void>(resolve => setImmediate(resolve));
-const macrotasks = async (n = 5) => {
-  await new Promise(resolve => setTimeout(resolve, 120));
+const macrotasks = async (n = 5, waitMs = 120) => {
+  await new Promise(resolve => setTimeout(resolve, waitMs));
   for (let i = 0; i < n; i += 1) await immediate();
 };
+// Pure scan timing: event wakes and busy retries keep their original short waits.
+const scanTasks = () => macrotasks(5, 1_020);
 
 const subscribe = async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-coalesce-"));
@@ -55,7 +57,7 @@ const subscribe = async () => {
   const fire = notify.current!;
   expect(fire).toBeTypeOf("function");
   // Let the real watcher deliver the store setup's own notifications before counting.
-  await new Promise(resolve => setTimeout(resolve, 130));
+  await new Promise(resolve => setTimeout(resolve, 1_030)); // Settle the new 1 s observer window, not 100 ms.
   await macrotasks();
   scans.mockClear();
   changes.length = 0;
@@ -72,10 +74,10 @@ describe("pre-lock scan coalescing per notification burst", () => {
   it("scans once for N separate notifications of one burst, and observes the next burst", async () => {
     const f = await subscribe();
     await burst(f.fire, 20);
-    await macrotasks();
+    await scanTasks();
     expect(f.scans.mock.calls.length).toBe(1);
     await burst(f.fire, 20);
-    await macrotasks();
+    await scanTasks();
     expect(f.scans.mock.calls.length).toBe(2);
     expect(f.failures).toEqual([]);
   });
@@ -89,7 +91,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
       return revision ? revision.call(this) : (Object.getPrototypeOf(f.store) as typeof f.store).stateRevision.call(this);
     });
     await burst(f.fire, 10);
-    await macrotasks();
+    await scanTasks();
     expect(f.scans.mock.calls.length).toBeLessThanOrEqual(2);
     expect(f.scans.mock.calls.length).toBeGreaterThanOrEqual(1);
   });
@@ -113,7 +115,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
       value: { format: 1, id, rootId: id, identity, startedAt: now, updatedAt: now, expiresAt: now + 10_000 } });
     lease(now + 10_000);
     await new Promise(resolve => setTimeout(resolve, 60));
-    await macrotasks();
+    await scanTasks(); // Establish the native snapshot before testing renewal/event ordering.
     f.changes.length = 0;
     // A heartbeat renewal, then actual work: one poll phase delivers the lease directory and events notifications.
     lease(now + 12_000);
@@ -127,7 +129,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
     f.changes.length = 0;
     lease(now + 14_000);
     f.fire("presence");
-    await macrotasks();
+    await scanTasks(); // Wait for classification; keep the event-window assertion above unchanged.
     expect(f.changes.filter(kind => kind !== "lease")).toEqual([]);
     expect(f.failures).toEqual([]);
   });
@@ -141,7 +143,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
       return real.call(this);
     });
     f.fire("presence");
-    await macrotasks();
+    await scanTasks();
     expect(f.scans.mock.calls.length).toBe(1);
     f.fire("events");
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -155,7 +157,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
     const presence = vi.spyOn(f.side, "presence");
     f.fire("presence");
     f.unsubscribe();
-    await macrotasks();
+    await scanTasks();
     expect(f.scans).not.toHaveBeenCalled();
     expect(presence).not.toHaveBeenCalled();
     expect(f.changes).toEqual([]);
@@ -171,7 +173,7 @@ describe("pre-lock scan coalescing per notification burst", () => {
     });
     const timers = vi.spyOn(globalThis, "setTimeout");
     f.fire("presence");
-    await macrotasks();
+    await scanTasks();
     expect(f.scans.mock.calls.length).toBe(1);
     const scheduled = timers.mock.calls.length;
     expect(scheduled).toBeGreaterThanOrEqual(1);

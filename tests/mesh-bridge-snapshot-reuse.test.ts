@@ -64,7 +64,9 @@ afterEach(() => {
   observation.inputs.length = 0;
   vi.mocked(readHostLeases).mockClear();
 });
-const turn = () => new Promise<void>(resolve => setTimeout(resolve, 120));
+// Pure scheduler wait: full observer scans now coalesce for 1 s, not 100 ms.
+// All capture contents, attempt counts, fences and authority assertions stay unchanged.
+const turn = () => new Promise<void>(resolve => setTimeout(resolve, 1_020));
 const claimed = (name: string): BridgePresence => {
   const id = `session:${name}-00000000`;
   const identity = { id, name, kind: "main" as const, sessionId: `${name}-00000000` };
@@ -191,10 +193,11 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     expect(frames()).toHaveLength(2);
     expect(f.changes).toEqual([]);
   });
-  it("fences the no-snapshot path against a relevant commit after its optimistic proof", async () => {
+  it.each(["unchanged", "renewal"] as const)("fences the %s no-snapshot path against a relevant commit after its optimistic proof", async mode => {
     const f = await fixture();
     f.subscribe();
     clearInputs();
+    if (mode === "renewal") f.renew(NOW + 90_000);
     const writer = await SqliteStateStore.open(f.root, 64 * 1024, 100);
     cleanup.push(() => writer.close());
     const m = measure(f);
@@ -211,16 +214,115 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     expect(JSON.parse(frames().at(-1)!.content).native.participants[0].status).toBe("running");
     expect(m.proofs.mock.results.map(result => result.value)).toEqual([true, false, false, true]);
     expect(m.fences).toHaveBeenCalledTimes(2);
-    m.expectAttempts([false]);
+    m.expectAttempts([false], mode === "renewal" ? [false, false] : [false]);
   });
 
-  it("does not hide a mirror lease replacement's identity or native handoff evidence", async () => {
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667
+  it("reuses a full snapshot for another link's live-shaped mirror renewal", async () => {
+    const f = await fixture();
+    const id = f.relay.hosts[0]!.record.id;
+    const lease = readHostLease(f.root, id)!;
+    const bridgeProcess = { machineId: "hub-machine", bootId: "hub-boot", link: "other", pid: 1234, incarnation: "bridge-token" };
+    writeHostLease(f.root, { ...lease, mirror: { ...lease.mirror!, bridgeProcess } });
+    f.subscribe();
+    clearInputs();
+    const m = measure(f);
+    const previous = readHostLease(f.root, id)!;
+    writeHostLease(f.root, { ...previous, updatedAt: previous.updatedAt + 5_000, expiresAt: previous.expiresAt + 5_000,
+      mirror: { ...previous.mirror!, observedAt: previous.mirror!.observedAt + 5_000,
+        sourceObservedAt: previous.mirror!.sourceObservedAt + 5_000,
+        sourceUpdatedAt: previous.mirror!.sourceUpdatedAt + 5_000,
+        sourceExpiresAt: previous.mirror!.sourceExpiresAt + 5_000 } });
+    await f.fire();
+    expect(frames()).toEqual([]);
+    expect(f.changes).toEqual([]); // Other-link TTLs are not part of this observer's projections.
+    m.expectAttempts([], [false]);
+    expect(m.fences).toHaveBeenCalledTimes(1);
+  });
+
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667
+  it("reuses a full snapshot for a native renewal but still emits lease and catches shortening", async () => {
+    const f = await fixture();
+    f.subscribe();
+    clearInputs();
+    const m = measure(f);
+    f.renew(NOW + 90_000);
+    const lease = readHostLease(f.root, f.host.id)!;
+    writeHostLease(f.root, { ...lease, renewalLateMs: 12, renewalMaxLateMs: 35 });
+    await f.fire();
+    expect(frames()).toEqual([]);
+    expect(f.changes.splice(0)).toEqual(["lease"]); // Drives the existing half-lease/traffic flush.
+    m.expectAttempts([], [false]);
+    f.renew(NOW + 80_000); // Still above the last FULL snapshot's 60 s expiry, below the renewal.
+    await f.fire();
+    expect(frames()).toHaveLength(1);
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].expiresAt).toBe(NOW + 80_000);
+    f.renew(NOW + 100_000);
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["lease"]);
+    await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
+      value: Object.fromEntries(Object.entries(f.participant).reverse()) });
+    await f.fire(); // A full rehash after a cheap receipt is not a second renewal event.
+    expect(f.changes).toEqual([]);
+    expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].expiresAt).toBe(NOW + 100_000);
+  });
+
+  it("observes new and removed native handoff evidence and a native revival", async () => {
+    const f = await fixture();
+    f.subscribe();
+    const id = "session:moved-00000000";
+    writeHostLease(f.root, { id, rootId: id, identityId: id, updatedAt: NOW, expiresAt: NOW + 60_000,
+      session: { id, startedAt: NOW - 1_000, updatedAt: NOW, expiresAt: NOW + 15_000 } });
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.reserved).toContain(id);
+    fs.unlinkSync(hostLeasePath(f.root, id));
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.reserved).not.toContain(id);
+    await f.store.put({ key: key("hosts", f.host.id), identity: f.identity,
+      value: { ...f.host, expiresAt: NOW - 1 } });
+    f.renew(NOW - 1);
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.hosts).toEqual([]);
+    clearInputs();
+    f.renew(NOW + 90_000);
+    await f.fire();
+    expect(frames()).toHaveLength(1); // Revival is material, not just another TTL extension.
+    expect(f.changes).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].record.id).toBe(f.host.id);
+  });
+
+  it.each(["identityId", "incarnationToken", "startedAt", "remoteHost", "bridgeProcess", "session", "history"] as const)(
+    "keeps a mirror renewal's %s change material", async field => {
+      const f = await fixture();
+      f.subscribe();
+      clearInputs();
+      const lease = readHostLease(f.root, f.relay.hosts[0]!.record.id)!;
+      const replacement = { ...lease, updatedAt: lease.updatedAt + 1_000, expiresAt: lease.expiresAt + 1_000 };
+      if (field === "identityId") replacement.identityId = "session:replacement-00000000";
+      else if (field === "incarnationToken") replacement.incarnationToken = "replacement-token";
+      else if (field === "startedAt") replacement.startedAt = NOW + 1;
+      else if (field === "remoteHost") replacement.mirror = { ...lease.mirror!, remoteHost: "different-link" };
+      else if (field === "bridgeProcess") replacement.mirror = { ...lease.mirror!, bridgeProcess: {
+        machineId: "machine", bootId: "boot", link: "other", pid: 1234, incarnation: "new-process" } };
+      else if (field === "session") replacement.session = { id: lease.id, startedAt: NOW, updatedAt: NOW, expiresAt: NOW + 60_000 };
+      else replacement.bridgeSupersededTokens = ["older-token"];
+      writeHostLease(f.root, replacement);
+      await f.fire();
+      expect(frames()).toHaveLength(1);
+    },
+  );
+
+  it.each(["identityId", "incarnationToken"] as const)("does not hide a mirror lease replacement's %s or native handoff evidence", async field => {
     const f = await fixture();
     f.subscribe();
     clearInputs();
     const id = f.direct.hosts[0]!.record.id;
     const lease = readHostLease(f.root, id)!;
-    writeHostLease(f.root, { ...lease, incarnationToken: "replacement-token" });
+    writeHostLease(f.root, { ...lease, [field]: field === "identityId" ? "session:replacement-00000000" : "replacement-token" });
     await f.fire();
     expect(frames()).toHaveLength(1);
     expect(f.changes.splice(0)).toEqual(["presence"]);
@@ -277,12 +379,10 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     await f.fire();
     expect(frames().at(-1)).toEqual(initial);
     expect(f.changes).toEqual([]);
+    const beforeRenewal = frames();
     f.renew(NOW + 90_000);
     await f.fire();
-    const extended = frames().at(-1)!;
-    expect(extended.topology).toBe(initial.topology);
-    expect(extended.content).not.toBe(initial.content);
-    expect(JSON.parse(extended.content).native.hosts[0].expiresAt).toBe(NOW + 90_000);
+    expect(frames()).toEqual(beforeRenewal); // Native TTL receipts no longer rescan topology.
     expect(f.changes.splice(0)).toEqual(["lease"]);
     f.renew(NOW + 70_000);
     await f.fire();
@@ -308,7 +408,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect.objectContaining({ value: expect.objectContaining({ id: relayParticipant.id, status: "running" }) }),
     ]));
     expect(f.changes.splice(0)).toEqual(["presence"]);
-    m.expectAttempts(Array<boolean>(6).fill(false));
+    m.expectAttempts(Array<boolean>(5).fill(false), Array<boolean>(6).fill(false));
   });
 
   it("debounces renewMirroredLeases without hiding native lease changes or leaving retries", async () => {
@@ -340,7 +440,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
 
       vi.mocked(readHostLeases).mockClear();
       const m = measure(f);
-      await vi.advanceTimersByTimeAsync(40);
+      await vi.advanceTimersByTimeAsync(940); // Finish the fixed 1 s scan window, not the event window.
       expect(frames()).toHaveLength(0);
       expect(f.changes).toEqual([]); // Mirror-only renewal fields are not presence changes.
       m.expectAttempts([], [false]); // A lease-content check, no state scan or digest.
@@ -351,13 +451,12 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       // A real native lease extension is still visible in the next independent burst.
       f.renew(NOW + 90_000);
       notify("presence");
-      await vi.advanceTimersByTimeAsync(99);
+      await vi.advanceTimersByTimeAsync(999); // Scan latency only; event wakes still use 100 ms.
       expect(frames()).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(1);
-      expect(frames()).toHaveLength(1);
-      expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].expiresAt).toBe(NOW + 90_000);
+      expect(frames()).toHaveLength(0);
       expect(f.changes.splice(0)).toEqual(["lease"]);
-      m.expectAttempts([false], [false, false]);
+      m.expectAttempts([], [false, false]);
 
       // Unsubscribe cancels a newly queued notification; it cannot turn into retries or scans.
       const settledFrames = frames();
@@ -366,16 +465,51 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect(vi.getTimerCount()).toBe(1);
       unsubscribe();
       expect(vi.getTimerCount()).toBe(0);
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(1_500); // Past the cancelled 1 s scan deadline.
       expect(frames()).toEqual(settledFrames);
       expect(f.changes).toEqual([]);
       expect(f.failures).toEqual([]);
-      m.expectAttempts([false], [false, false]);
+      m.expectAttempts([], [false, false]);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       unsubscribe();
       vi.useRealTimers();
     }
+  });
+
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667
+  it("bounds full scans with a fixed 1 s deadline while events still wake on the leading edge", async () => {
+    const f = await fixture();
+    const unsubscribe = f.subscribe();
+    clearInputs();
+    vi.useFakeTimers();
+    try {
+      const notify = observation.notify.get(f.root)!;
+      for (let index = 0; index < 10; index++) {
+        await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
+          value: { ...f.participant, status: `activity-${index}` } });
+        notify("presence");
+        notify("events");
+        await vi.advanceTimersByTimeAsync(0);
+        // Pending observation is not authority. Traffic gets a freshness hint BEFORE
+        // its leading-edge wake, without paying for an observer snapshot.
+        expect(f.changes.splice(0)).toEqual(["lease", "events"]);
+        await vi.advanceTimersByTimeAsync(index === 9 ? 99 : 100);
+        expect(frames()).toEqual([]);
+      }
+      await vi.advanceTimersByTimeAsync(1); // First hint's deadline, not last hint + 1 s.
+      expect(frames()).toHaveLength(1);
+      expect(JSON.parse(frames()[0]!.content).native.participants[0].status).toBe("activity-9");
+      expect(f.changes.splice(0)).toEqual(["presence"]);
+      expect(vi.getTimerCount()).toBe(0);
+      notify("presence"); // At most one later trailing capture, then no idle polling.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(frames()).toHaveLength(1); // Unchanged inputs still reuse the fenced baseline.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(frames()).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(f.failures).toEqual([]);
+    } finally { unsubscribe(); vi.useRealTimers(); }
   });
 
   it("rejects obsolete SQLite captures and accepts a third only after an out-of-fence resnapshot", async () => {
@@ -469,12 +603,16 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect(frames().at(-1)).toEqual(baseline);
       expect(f.changes).toEqual([]);
     } else {
-      expect(frames().map(frame => JSON.parse(frame.content).native.hosts[0].expiresAt))
-        .toEqual([NOW + 70_000, NOW + 80_000, NOW + 90_000]);
-      expect(frames().at(-1)!.topology).toBe(baseline.topology);
+      expect(frames()).toEqual([]); // Three rejected/accepted lease receipts, never a full scan.
       expect(f.changes).toEqual(["lease"]);
+      // The accepted third receipt, not either rejected renewal, is the shortening baseline.
+      f.renew(NOW + 85_000);
+      await f.fire();
+      expect(f.changes).toEqual(["lease", "presence"]);
+      expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].expiresAt).toBe(NOW + 85_000);
     }
-    m.expectAttempts([false, false, false]);
+    m.expectAttempts(fileEntry ? [false, false, false] : [false],
+      fileEntry ? [false, false, false] : [false, false, false, false]);
   });
 
   it("retries a deferred capture to convergence and resets its backoff after success", async () => {
@@ -487,7 +625,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     vi.useFakeTimers();
     try {
       observation.notify.get(f.root)!("presence");
-      await vi.advanceTimersByTimeAsync(100); // notification scan; three failed proofs, then 100 ms retry
+      await vi.advanceTimersByTimeAsync(1_000); // New scan window; three failed proofs, then unchanged 100 ms retry.
       expect(m.proofs).toHaveBeenCalledTimes(6);
       expect(vi.getTimerCount()).toBe(1);
       await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
@@ -500,7 +638,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       // A fresh failure after success must again use the minimum 100 ms retry.
       m.proofs.mockReturnValue(false);
       observation.notify.get(f.root)!("presence");
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(1_000); // Only the notification scan window changed, not retry backoff.
       expect(vi.getTimerCount()).toBe(1);
       expect(m.proofs).toHaveBeenCalledTimes(14);
       await vi.advanceTimersByTimeAsync(100);
@@ -517,7 +655,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     try {
       const notifyAndScan = async () => {
         observation.notify.get(f.root)!("presence");
-        await vi.advanceTimersByTimeAsync(100);
+        await vi.advanceTimersByTimeAsync(1_000); // Pure scan timing; retry cadence below remains 100/200 ms.
       };
       await notifyAndScan(); // zero deferrals: the healthy capture is silent
       expect(logs).toEqual([]);

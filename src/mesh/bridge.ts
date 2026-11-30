@@ -812,7 +812,9 @@ export const bridgeHandoffScope = (
   };
 };
 
-/** Host lease fields that change on every renewal; participant updatedAt is source activity. */
+/** Host lease fields that change on every renewal; participant updatedAt is source activity.
+ * subscribeChanges' livenessChanged compares exactly these two fields: a field added here
+ * must be compared there too, or its changes would stop emitting `lease`/`presence`. */
 const settled = (value: Record<string, unknown>): string =>
   contentDigest({ ...value, updatedAt: undefined, expiresAt: undefined });
 
@@ -1260,7 +1262,7 @@ export class StoreBridgeSide implements BridgeSide {
         }
         retryMs = LOCK_RETRY_MIN_MS;
         // A reused snapshot's digest predates its cheap native renewal receipts. Topology
-        // covers everything except host liveness; compare that separately, both to emit
+        // covers everything except host liveness (the updatedAt/expiresAt that settled() strips); compare that separately, both to emit
         // native lease changes and to avoid a duplicate after the next full snapshot.
         const livenessChanged = baseline && next.native !== baseline.native && next.native.hosts.some((host, index) => {
           const previous = baseline!.native.hosts[index];

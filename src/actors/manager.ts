@@ -896,11 +896,13 @@ const laneUnresolvedDenial = (error: unknown): boolean => {
 };
 
 /** Only known preparation deadlines/deferred mesh writes, registry-phase vetoes and an unresolved
- * root lane may expire. A typed veto from binding or another phase is not registry retry authority. */
+ * root lane may expire. A typed validation reject from binding or another phase is not registry
+ * retry authority. Deadline/lock vetoes differ: they are contention, not a reject, in any phase. */
 const preparationFailureKind = (error: unknown): true | "timeout" | "lane-unresolved" | ActorRegistryUpdateVetoedError => {
   if (laneUnresolvedDenial(error)) return "lane-unresolved";
   for (let cause: unknown = error, depth = 0; cause instanceof Error && depth < 4; cause = cause.cause, depth++) {
-    if (cause instanceof ActorRegistryUpdateVetoedError && error instanceof ActorPreparationError && error.phase === "registry") return cause;
+    if (cause instanceof ActorRegistryUpdateVetoedError && (cause.reason === "deadline" || cause.reason === "lock" ||
+      error instanceof ActorPreparationError && error.phase === "registry")) return cause;
     if (cause instanceof ActorPreparationTimeoutError || cause instanceof AgentLaunchPreparationTimeoutError || Boolean(isMeshWriteDeferred(cause))) return "timeout";
   }
   return true;
@@ -7394,6 +7396,9 @@ export class ActorManager {
       classification, ...(transient ? { retryAt: now + backoffMs, backoffMs } : {}),
       ...(code === "context-overflow" ? { overflowEvidence: { version: 1 as const, ...(typeof runId === "string" ? { runId } : {}), complete: contextOverflowCode && typeof runId === "string" && !saturatedWarningEvidence(evidence) } } : {}),
     };
+    if (code === "registry-update-vetoed" && preparation instanceof ActorRegistryUpdateVetoedError) {
+      diagnostics.warn("src/actors/manager.ts", `[pi-fabric] ${failure.reason}; retry after backoff`);
+    }
     this.#armActivationBlockExpiry(actor, now);
     actor.updatedAt = now;
     void this.#publishPresence(actor).catch(() => undefined);

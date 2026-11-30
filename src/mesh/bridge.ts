@@ -1103,6 +1103,8 @@ export class StoreBridgeSide implements BridgeSide {
     let deferredCaptures = 0;
     let deferredLoggedAt = Date.now();
     let baseline: ReturnType<typeof snapshot> | undefined;
+    let baselineRevision: string | undefined;
+    let baselineFiles: ReturnType<typeof files> | undefined;
     // File snapshots are private, copy-on-write parses: reuse their read-only entries.
     // Other backends use detached prefix reads, reused only within one snapshot.
     // Cache file content by object, never by version: legacy writers can reuse revision labels.
@@ -1113,8 +1115,8 @@ export class StoreBridgeSide implements BridgeSide {
       if (digest === undefined) { digest = contentDigest(value); digests.set(value, digest); }
       return digest;
     };
-    const snapshot = () => {
-      const leases = readHostLeases(this.store.root);
+    const snapshot = (capturedLeases?: Map<string, FabricHostLease>) => {
+      const leases = capturedLeases ?? readHostLeases(this.store.root);
       const hostEntries = fileState ? this.store.listAllShared(HOST_PREFIX, { fresh: true })
         : this.store.listAll(HOST_PREFIX, { fresh: true });
       const participantEntries = fileState ? this.store.listAllShared(PARTICIPANT_PREFIX, { fresh: true })
@@ -1133,8 +1135,9 @@ export class StoreBridgeSide implements BridgeSide {
             ...(host ? { lease: lease ? { id: lease.id, rootId: lease.rootId, identityId: lease.identityId,
               startedAt: lease.startedAt, incarnationToken: lease.incarnationToken } : null } : {}) };
         }).sort((a, b) => a.key.localeCompare(b.key));
+      const participantFiles = readParticipantFiles(this.store.root, { maxAgeMs: 0 });
       const native = this.#presence(hostEntries,
-        [...participantEntries, ...readParticipantFiles(this.store.root, { maxAgeMs: 0 })],
+        [...participantEntries, ...participantFiles],
         fileState ? this.store.listAllShared(BRIDGE_HANDOFF_PREFIX, { fresh: true })
           : this.store.listAll(BRIDGE_HANDOFF_PREFIX, { fresh: true }), leases);
       // Other links' mirror additions/removals must wake the hub's exporting links.
@@ -1145,7 +1148,10 @@ export class StoreBridgeSide implements BridgeSide {
       const projection = fileState ? { ...native, participants: native.participants.map(fingerprint) } : native;
       const topology = { ...projection, hosts: native.hosts.map(host => settled(host.record as unknown as Record<string, unknown>)) };
       const content = { ...projection, hosts: native.hosts.map(({ observedAt: _observedAt, ...host }) => host) };
-      return { native, digest: contentDigest({ native: content, mirrored, relays }), topology: contentDigest({ topology, mirrored, relays }) };
+      return { native, leases, mirroredLeaseIds: new Set(hostEntries.flatMap(entry => {
+        const host = mirrorLinkOf(entry.value) === this.peer && hostOf(entry.key, entry.value);
+        return host ? [host.id] : [];
+      })), digest: contentDigest({ native: content, mirrored, relays }), topology: contentDigest({ topology, mirrored, relays }) };
     };
     // A WAL write can be observed before the writer's COMMIT/wal-index publication. A
     // read then sees old state and may receive no later fs event. Fence the observation
@@ -1156,15 +1162,46 @@ export class StoreBridgeSide implements BridgeSide {
     // Previously a final in-fence full snapshot guaranteed progress after failed proofs, but its rows/files/hash
     // scan held the SQLite write lock and amplified every notification. Retry only bounded out-of-fence captures;
     // if churn defeats all proofs, defer to the next notification/retry rather than widening the lock.
-    const files = (): string => `${meshDirectoryStamp(this.store.root, PARTICIPANT_FILE_DIR)}|${meshDirectoryStamp(this.store.root, HOST_LEASE_DIR)}`;
+    const files = () => ({ participants: meshDirectoryStamp(this.store.root, PARTICIPANT_FILE_DIR),
+      leases: meshDirectoryStamp(this.store.root, HOST_LEASE_DIR) });
+    const sameFiles = (left: ReturnType<typeof files>, right: ReturnType<typeof files>): boolean =>
+      left.participants === right.participants && left.leases === right.leases;
+    // Only this link's mirrored leases discard renewal fields in the snapshot digest.
+    // All other leases may affect native liveness or handoff reservations: compare their
+    // cached object identity conservatively. Participant updatedAt is source activity,
+    // not an ignorable renewal, so ANY participant-file replacement still captures.
+    const sameLeaseContent = (previous: NonNullable<typeof baseline>, leases: ReadonlyMap<string, FabricHostLease>): boolean =>
+      leases.size === previous.leases.size && [...leases].every(([id, lease]) => {
+        const held = previous.leases.get(id);
+        return held === lease || (held !== undefined && previous.mirroredLeaseIds.has(id) &&
+          held.writer === undefined && lease.writer === undefined && held.session === undefined && lease.session === undefined &&
+          held.id === lease.id && held.rootId === lease.rootId && held.identityId === lease.identityId &&
+          held.startedAt === lease.startedAt && held.incarnationToken === lease.incarnationToken);
+      });
     const capture = (): ReturnType<typeof snapshot> | undefined => {
       if (this.store.stateBackend !== "sqlite") return snapshot();
       for (let attempt = 0; attempt < HELD_FENCE_ATTEMPTS; attempt += 1) {
         const revision = this.store.stateRevision();
         const stamps = files();
-        const value = snapshot();
+        let value: ReturnType<typeof snapshot> | undefined;
+        let leases: Map<string, FabricHostLease> | undefined;
+        if (baseline && baselineRevision !== undefined && baselineFiles &&
+          this.store.stateUnchangedSince(baselineRevision, HELD_STATE_PREFIXES)) {
+          if (sameFiles(stamps, baselineFiles)) value = baseline;
+          else if (stamps.participants === baselineFiles.participants) {
+            leases = readHostLeases(this.store.root);
+            if (sameLeaseContent(baseline, leases)) value = { ...baseline, leases };
+          }
+        }
+        value ??= snapshot(leases);
+        // Even a skipped scan must fence pending WAL writers. Neither the no-op proof
+        // nor the lease-content check is authority without this final validation.
         if (revision !== undefined && this.store.withStateWriteFence(() =>
-          this.store.stateUnchangedSince(revision, HELD_STATE_PREFIXES) && files() === stamps)) return value;
+          this.store.stateUnchangedSince(revision, HELD_STATE_PREFIXES) && sameFiles(files(), stamps))) {
+          baselineRevision = revision;
+          baselineFiles = stamps;
+          return value;
+        }
       }
       deferredCaptures += 1;
       const now = Date.now();
@@ -1193,9 +1230,12 @@ export class StoreBridgeSide implements BridgeSide {
           const kind = !baseline || next.topology !== baseline.topology || shortened ? "presence" : "lease";
           baseline = next;
           changed(kind);
-        }
+        } else baseline = next; // Advance receipts even when the digest did not change.
       } catch (error) {
         if (isMeshRetryableBusy(error)) {
+          // A pending WAL writer defeated the observation fence. Retry with a fresh
+          // snapshot, never settle that pre-publication hint by reusing its old baseline.
+          baselineRevision = undefined;
           queued = true;
           retryTimer = setTimeout(() => { retryTimer = undefined; flush(); }, retryMs);
           retryMs = Math.min(retryMs * 2, LOCK_RETRY_MAX_MS);

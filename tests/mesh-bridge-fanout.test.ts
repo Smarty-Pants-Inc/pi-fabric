@@ -169,10 +169,11 @@ describe("bridge per-event fan-out (#21667)", () => {
     const bridge = f.create();
     await bridge.start();
     cleanups.push(() => bridge.stop());
-    for (let offset = 0; offset < 130; offset += 32) {
-      await f.hub.publishBatch(Array.from({ length: Math.min(32, 130 - offset) }, () => ({
+    for (let offset = 0; offset < 130;) {
+      const committed = await f.hub.publishBatch(Array.from({ length: Math.min(32, 130 - offset) }, () => ({
         topic: "fleet.work.lanes", kind: "ask", from: f.lead, to: f.lead.id,
       })));
+      offset += committed.length;
     }
     // Isolate the event-count budget from slow filesystem waits; the separate
     // timer test covers the one-second bound with real stores and a fake clock.

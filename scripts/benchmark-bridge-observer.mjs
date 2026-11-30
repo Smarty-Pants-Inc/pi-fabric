@@ -80,7 +80,7 @@ const rows = [];
 async function liveFleet() {
   const root = path.join(scratch, 'live-fleet');
   const store = new MeshStore(root, 64 * 1024, 500, { stateBackend: 'sqlite', lockHeldEventMs: 0 });
-  const links = ['far', 'intel1', 'epyc1', 'ryzen8', 'ryzen4', 'ryzen5', 'ryzen7', 'ryzen3'];
+  const links = ['far', 'link-2', 'link-3', 'link-4', 'link-5', 'link-6', 'link-7', 'link-8'];
   const hosts = [], participants = [], due = [], periods = [];
   let clock = NOW;
   const counts = { scenario: 'live-fleet', flushes: 0, captures: 0, snapshots: 0, changed: 0, presence: 0, lease: 0,

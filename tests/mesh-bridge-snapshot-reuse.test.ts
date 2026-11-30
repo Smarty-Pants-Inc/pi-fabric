@@ -148,14 +148,14 @@ const measure = (f: Fixture) => {
   }));
   const revisions = vi.spyOn(f.store, "stateRevision");
   const proofs = vi.spyOn(f.store, "stateUnchangedSince");
-  const expectAttempts = (inside: boolean[]) => {
+  const expectAttempts = (inside: boolean[], leasesInside = inside) => {
     expect(shared).not.toHaveBeenCalled();
     expect(reads).toHaveLength(inside.length * PREFIXES.length);
     for (const prefix of PREFIXES) expect(reads.filter(read => read.prefix === prefix)).toEqual(
       inside.map(inFence => ({ prefix, fresh: true, fenced: inFence })),
     );
-    expect(vi.mocked(readHostLeases).mock.calls).toEqual(inside.map(() => [f.root]));
-    expect(leaseReads).toEqual(inside);
+    expect(vi.mocked(readHostLeases).mock.calls).toEqual(leasesInside.map(() => [f.root]));
+    expect(leaseReads).toEqual(leasesInside);
     expect(frames()).toHaveLength(inside.length);
   };
   return { fences, revisions, proofs, reads, leaseReads, expectAttempts };
@@ -164,6 +164,86 @@ const measure = (f: Fixture) => {
 // Keep: trust-boundary/freshness fences, and the recorded snapshot CPU/read amplification
 // incident. Gate mechanisms/counts, not noisy elapsed-time thresholds.
 describe("SQLite bridge snapshot reuse is capture-local", () => {
+  // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667
+  it("skips full snapshots after unrelated state writes but emits each real presence change once", async () => {
+    const f = await fixture();
+    f.subscribe();
+    clearInputs();
+    const reads = vi.spyOn(f.store, "listAll");
+    for (const prefix of ["actors/registry/", "followups/", "other/"]) {
+      await f.store.put({ key: `${prefix}noise`, value: { count: 1 }, identity: f.identity });
+      await f.fire();
+    }
+    expect(frames()).toEqual([]);
+    expect(reads).not.toHaveBeenCalled();
+    expect(readHostLeases).not.toHaveBeenCalled();
+    expect(f.changes).toEqual([]);
+    await f.store.put({ key: key("hosts", f.host.id), identity: f.identity,
+      value: { ...f.host, identity: { ...f.identity, name: "renamed" } } });
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
+      value: { ...f.participant, status: "running" } });
+    await f.fire();
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    expect(frames()).toHaveLength(2);
+    await f.fire();
+    expect(frames()).toHaveLength(2);
+    expect(f.changes).toEqual([]);
+  });
+  it("fences the no-snapshot path against a relevant commit after its optimistic proof", async () => {
+    const f = await fixture();
+    f.subscribe();
+    clearInputs();
+    const writer = await SqliteStateStore.open(f.root, 64 * 1024, 100);
+    cleanup.push(() => writer.close());
+    const m = measure(f);
+    const fence = m.fences.getMockImplementation()!;
+    let pending: Promise<unknown> | undefined;
+    m.fences.mockImplementation(operation => {
+      pending ??= writer.put({ key: key("participants", f.participant.id), identity: f.identity,
+        value: { ...f.participant, status: "running" } });
+      return fence(operation);
+    });
+    await f.fire();
+    await pending;
+    expect(f.changes).toEqual(["presence"]);
+    expect(JSON.parse(frames().at(-1)!.content).native.participants[0].status).toBe("running");
+    expect(m.proofs.mock.results.map(result => result.value)).toEqual([true, false, false, true]);
+    expect(m.fences).toHaveBeenCalledTimes(2);
+    m.expectAttempts([false]);
+  });
+
+  it("does not hide a mirror lease replacement's identity or native handoff evidence", async () => {
+    const f = await fixture();
+    f.subscribe();
+    clearInputs();
+    const id = f.direct.hosts[0]!.record.id;
+    const lease = readHostLease(f.root, id)!;
+    writeHostLease(f.root, { ...lease, incarnationToken: "replacement-token" });
+    await f.fire();
+    expect(frames()).toHaveLength(1);
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    // A newly native lease can void a handoff even at a previously mirrored id.
+    const handoffId = "session:moved-00000000";
+    const handoff = f.store.get(key("handoffs", handoffId), { fresh: true })!;
+    await f.store.writeBatch({ identity: f.identity, ops: [
+      { kind: "delete", key: handoff.key },
+      { kind: "put", key: key("handoffs", id), value: { ...handoff.value as object, id, sessionId: id.slice(8) } },
+    ] });
+    await f.fire();
+    expect(JSON.parse(frames().at(-1)!.content).native.reserved).not.toContain(id);
+    f.changes.length = 0;
+    clearInputs();
+    writeHostLease(f.root, { ...lease, incarnationToken: "replacement-token",
+      session: { id, startedAt: NOW - 1_000, updatedAt: NOW, expiresAt: NOW + 60_000 } });
+    await f.fire();
+    expect(frames()).toHaveLength(1);
+    expect(JSON.parse(frames().at(-1)!.content).native.reserved).toContain(id);
+    expect(f.changes).toEqual(["presence"]);
+    expect(f.failures).toEqual([]);
+  });
+
   it("reads each fresh backend prefix and scans leases once for all three projections", async () => {
     const f = await fixture();
     clearInputs();
@@ -182,14 +262,14 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     expect(m.revisions).toHaveBeenCalledTimes(1);
   });
 
-  it("re-reads on later captures, retaining unchanged/lease/presence classification", async () => {
+  it("reuses untouched inputs and re-reads changed inputs, retaining unchanged/lease/presence classification", async () => {
     const f = await fixture();
     f.subscribe();
     const initial = frames().at(-1)!;
     clearInputs();
     const m = measure(f);
     await f.fire();
-    expect(frames()[0]).toEqual(initial);
+    expect(frames()).toEqual([]); // No changed inputs: not even the digest is recomputed.
     expect(f.changes).toEqual([]);
     // A new SQLite version with reordered JSON properties is semantically unchanged.
     await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
@@ -228,7 +308,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect.objectContaining({ value: expect.objectContaining({ id: relayParticipant.id, status: "running" }) }),
     ]));
     expect(f.changes.splice(0)).toEqual(["presence"]);
-    m.expectAttempts(Array<boolean>(7).fill(false));
+    m.expectAttempts(Array<boolean>(6).fill(false));
   });
 
   it("debounces renewMirroredLeases without hiding native lease changes or leaving retries", async () => {
@@ -261,10 +341,10 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       vi.mocked(readHostLeases).mockClear();
       const m = measure(f);
       await vi.advanceTimersByTimeAsync(40);
-      expect(frames()).toHaveLength(1);
+      expect(frames()).toHaveLength(0);
       expect(f.changes).toEqual([]); // Mirror-only renewal fields are not presence changes.
-      m.expectAttempts([false]); // Three fresh prefixes and one lease scan, all outside the fence.
-      expect(m.reads.every(read => !read.fenced)).toBe(true);
+      m.expectAttempts([], [false]); // A lease-content check, no state scan or digest.
+      expect(m.reads).toEqual([]);
       expect(m.leaseReads).toEqual([false]);
       expect(vi.getTimerCount()).toBe(0);
 
@@ -272,12 +352,12 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       f.renew(NOW + 90_000);
       notify("presence");
       await vi.advanceTimersByTimeAsync(99);
-      expect(frames()).toHaveLength(1);
+      expect(frames()).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(1);
-      expect(frames()).toHaveLength(2);
+      expect(frames()).toHaveLength(1);
       expect(JSON.parse(frames().at(-1)!.content).native.hosts[0].expiresAt).toBe(NOW + 90_000);
       expect(f.changes.splice(0)).toEqual(["lease"]);
-      m.expectAttempts([false, false]);
+      m.expectAttempts([false], [false, false]);
 
       // Unsubscribe cancels a newly queued notification; it cannot turn into retries or scans.
       const settledFrames = frames();
@@ -290,7 +370,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect(frames()).toEqual(settledFrames);
       expect(f.changes).toEqual([]);
       expect(f.failures).toEqual([]);
-      m.expectAttempts([false, false]);
+      m.expectAttempts([false], [false, false]);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       unsubscribe();
@@ -329,7 +409,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       .toEqual(["obsolete-0", "obsolete-1", "idle"]);
     expect(frames().at(-1)).toEqual(baseline);
     expect(f.changes).toEqual([]); // Discarded captures cannot become the subscriber's baseline.
-    expect(m.proofs.mock.results.map(result => result.value)).toEqual([false, false, true]);
+    expect(m.proofs.mock.results.map(result => result.value)).toEqual([false, false, false, false, false, true]);
     expect(m.revisions).toHaveBeenCalledTimes(3);
     expect(m.fences).toHaveBeenCalledTimes(3);
     m.expectAttempts([false, false, false]);
@@ -344,7 +424,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     await f.fire();
     expect(m.revisions).toHaveBeenCalledTimes(3);
     expect(m.fences).toHaveBeenCalledTimes(3);
-    expect(m.proofs.mock.results.map(result => result.value)).toEqual(Array(3).fill(false));
+    expect(m.proofs.mock.results.map(result => result.value)).toEqual(Array(6).fill(false));
     m.expectAttempts(Array(3).fill(false));
     expect(f.failures).toEqual([]);
   });
@@ -381,7 +461,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     });
     await f.fire();
     expect(f.store.stateRevision()).toBe(revision);
-    expect(m.proofs.mock.results.map(result => result.value)).toEqual([true, true, true]);
+    expect(m.proofs.mock.results.map(result => result.value)).toEqual(Array(6).fill(true));
     expect(m.fences).toHaveBeenCalledTimes(3);
     if (fileEntry) {
       expect(frames().map(frame => JSON.parse(frame.content).native.participants[0].status))
@@ -401,17 +481,18 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     const f = await fixture();
     const logs: string[] = [];
     f.subscribe(line => logs.push(line));
+    const prove = f.store.stateUnchangedSince.bind(f.store);
     const m = measure(f);
     m.proofs.mockReturnValue(false);
     vi.useFakeTimers();
     try {
       observation.notify.get(f.root)!("presence");
       await vi.advanceTimersByTimeAsync(100); // notification scan; three failed proofs, then 100 ms retry
-      expect(m.proofs).toHaveBeenCalledTimes(3);
+      expect(m.proofs).toHaveBeenCalledTimes(6);
       expect(vi.getTimerCount()).toBe(1);
       await f.store.put({ key: key("participants", f.participant.id), identity: f.identity,
         value: { ...f.participant, status: "running" } });
-      m.proofs.mockReturnValue(true);
+      m.proofs.mockImplementation(prove); // Successful real proofs, not a false claim that changed rows are unchanged.
       await vi.advanceTimersByTimeAsync(100);
       expect(f.changes).toEqual(["presence"]);
       expect(JSON.parse(frames().at(-1)!.content).native.participants[0].status).toBe("running");
@@ -421,9 +502,9 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       observation.notify.get(f.root)!("presence");
       await vi.advanceTimersByTimeAsync(100);
       expect(vi.getTimerCount()).toBe(1);
-      expect(m.proofs).toHaveBeenCalledTimes(7);
+      expect(m.proofs).toHaveBeenCalledTimes(14);
       await vi.advanceTimersByTimeAsync(100);
-      expect(m.proofs).toHaveBeenCalledTimes(10);
+      expect(m.proofs).toHaveBeenCalledTimes(20);
     } finally { vi.useRealTimers(); }
   });
 

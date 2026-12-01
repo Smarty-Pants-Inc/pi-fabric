@@ -128,8 +128,9 @@ const startNotifyingBridge = async (f: Fixture, remote: BridgeSide = f.remote, d
   await until(() => localTail.mock.calls.length > 0 && remoteTail.mock.calls.length > 0,
     // Large real-store memberships can take longer than 5 s to mirror at startup.
     "both real-store bridge directions entered their notification drains", 30_000);
-  // Settle startup and any notification it emitted before recording per-event counts.
-  await sleep(100);
+  // Pure scheduler settling: startup observer captures now use a fixed 1 s window,
+  // not 100 ms. Keep every zero-inline-sample, cursor and delivery assertion below.
+  await sleep(1_000);
   await bridge.syncPresence();
   await quiet(() => syncs.mock.calls.length);
   expect(failure).toBeUndefined();

@@ -124,6 +124,8 @@ const DEFAULT_STOP_MS = 5_000;
 const LOCK_RETRY_MIN_MS = 100;
 const LOCK_RETRY_MAX_MS = 2_000;
 const BRIDGE_NOTIFICATION_WINDOW_MS = LOCK_RETRY_MIN_MS;
+/** Bound full observer scans, independently of the leading-edge/100 ms event wakes. */
+const BRIDGE_SCAN_WINDOW_MS = 1_000;
 // A WAL-cap refusal (FABRIC_MESH_STATE_WAL_CAP) can last until the operator rolls back: log it at most once a minute.
 const WAL_CAP_LOG_MS = 60_000;
 // A capped WAL stays capped until a reader lets go or the operator rolls back: back off 1 s doubling to 30 s,
@@ -810,7 +812,9 @@ export const bridgeHandoffScope = (
   };
 };
 
-/** Host lease fields that change on every renewal; participant updatedAt is source activity. */
+/** Host lease fields that change on every renewal; participant updatedAt is source activity.
+ * subscribeChanges' livenessChanged compares exactly these two fields: a field added here
+ * must be compared there too, or its changes would stop emitting `lease`/`presence`. */
 const settled = (value: Record<string, unknown>): string =>
   contentDigest({ ...value, updatedAt: undefined, expiresAt: undefined });
 
@@ -1098,7 +1102,6 @@ export class StoreBridgeSide implements BridgeSide {
     let burst: ReturnType<typeof setTimeout> | undefined;
     let eventBurst: ReturnType<typeof setImmediate> | undefined;
     let scanNext = false;
-    let eventsNext = false;
     let retryMs = LOCK_RETRY_MIN_MS;
     let deferredCaptures = 0;
     let deferredLoggedAt = Date.now();
@@ -1148,10 +1151,8 @@ export class StoreBridgeSide implements BridgeSide {
       const projection = fileState ? { ...native, participants: native.participants.map(fingerprint) } : native;
       const topology = { ...projection, hosts: native.hosts.map(host => settled(host.record as unknown as Record<string, unknown>)) };
       const content = { ...projection, hosts: native.hosts.map(({ observedAt: _observedAt, ...host }) => host) };
-      return { native, leases, mirroredLeaseIds: new Set(hostEntries.flatMap(entry => {
-        const host = mirrorLinkOf(entry.value) === this.peer && hostOf(entry.key, entry.value);
-        return host ? [host.id] : [];
-      })), digest: contentDigest({ native: content, mirrored, relays }), topology: contentDigest({ topology, mirrored, relays }) };
+      return { native, leases, digest: contentDigest({ native: content, mirrored, relays }),
+        topology: contentDigest({ topology, mirrored, relays }) };
     };
     // A WAL write can be observed before the writer's COMMIT/wal-index publication. A
     // read then sees old state and may receive no later fs event. Fence the observation
@@ -1166,18 +1167,54 @@ export class StoreBridgeSide implements BridgeSide {
       leases: meshDirectoryStamp(this.store.root, HOST_LEASE_DIR) });
     const sameFiles = (left: ReturnType<typeof files>, right: ReturnType<typeof files>): boolean =>
       left.participants === right.participants && left.leases === right.leases;
-    // Only this link's mirrored leases discard renewal fields in the snapshot digest.
-    // All other leases may affect native liveness or handoff reservations: compare their
-    // cached object identity conservatively. Participant updatedAt is source activity,
-    // not an ignorable renewal, so ANY participant-file replacement still captures.
-    const sameLeaseContent = (previous: NonNullable<typeof baseline>, leases: ReadonlyMap<string, FabricHostLease>): boolean =>
-      leases.size === previous.leases.size && [...leases].every(([id, lease]) => {
+    // readHostLeases caches the parsed object by file identity. Fingerprint only replaced
+    // files, excluding proven renewal-only fields; retain ALL other fields (including
+    // session/reload, history, mirror origin and bridgeProcess). Participant updatedAt
+    // is source activity, so ANY participant-file replacement still takes a snapshot.
+    const leaseDigests = new WeakMap<FabricHostLease, string>();
+    const leaseContent = (lease: FabricHostLease): string => {
+      let digest = leaseDigests.get(lease);
+      if (digest === undefined) {
+        digest = contentDigest({ ...lease, updatedAt: undefined, expiresAt: undefined,
+          renewalLateMs: undefined, renewalMaxLateMs: undefined,
+          ...(lease.mirror ? { mirror: { ...lease.mirror, observedAt: undefined,
+            sourceObservedAt: undefined, sourceUpdatedAt: undefined, sourceExpiresAt: undefined } } : {}) });
+        leaseDigests.set(lease, digest);
+      }
+      return digest;
+    };
+    const sameLeaseContent = (previous: NonNullable<typeof baseline>, leases: ReadonlyMap<string, FabricHostLease>): boolean => {
+      const now = this.now();
+      return leases.size === previous.leases.size && [...leases].every(([id, lease]) => {
         const held = previous.leases.get(id);
-        return held === lease || (held !== undefined && previous.mirroredLeaseIds.has(id) &&
-          held.writer === undefined && lease.writer === undefined && held.session === undefined && lease.session === undefined &&
-          held.id === lease.id && held.rootId === lease.rootId && held.identityId === lease.identityId &&
-          held.startedAt === lease.startedAt && held.incarnationToken === lease.incarnationToken);
+        if (held === lease) return true;
+        if (!held || lease.expiresAt < held.expiresAt || lease.updatedAt < held.updatedAt ||
+          leaseContent(held) !== leaseContent(lease)) return false;
+        // An expired native becoming live may add a host/participant or void a handoff.
+        // Keep that scan, and any native writer/session live/dead transition. Mirrors on
+        // ANY link affect neither projection's TTL; their existing expiry timers resample.
+        if (nativeLeaseLive(held, now) !== nativeLeaseLive(lease, now)) return false;
+        if (!lease.mirror && held.expiresAt <= now) return false;
+        // A source-death sample is not a routine mirror renewal, even with a later TTL.
+        return !held.mirror || !lease.mirror ||
+          (held.mirror.sourceExpiresAt > held.mirror.sourceObservedAt) ===
+          (lease.mirror.sourceExpiresAt > lease.mirror.sourceObservedAt);
       });
+    };
+    const renewNative = (previous: NonNullable<typeof baseline>, leases: Map<string, FabricHostLease>) => {
+      // Native updatedAt/expiry ARE content: preserve the lease notification that arms
+      // the half-lease flush and refreshes before routed work. Monotonic renewals permit
+      // using the previous effective liveness as the stored lower bound; shortening and
+      // revival above always fall back to the raw records in snapshot().
+      const hosts = previous.native.hosts.map(host => {
+        const liveness = hostLiveness(leases, host.record);
+        return liveness.updatedAt === host.record.updatedAt && liveness.expiresAt === host.expiresAt ? host
+          : { ...host, record: { ...host.record, ...liveness }, expiresAt: liveness.expiresAt };
+      });
+      const native = hosts.every((host, index) => host === previous.native.hosts[index]) ? previous.native
+        : { ...previous.native, hosts };
+      return { ...previous, leases, native };
+    };
     const capture = (): ReturnType<typeof snapshot> | undefined => {
       if (this.store.stateBackend !== "sqlite") return snapshot();
       for (let attempt = 0; attempt < HELD_FENCE_ATTEMPTS; attempt += 1) {
@@ -1190,7 +1227,7 @@ export class StoreBridgeSide implements BridgeSide {
           if (sameFiles(stamps, baselineFiles)) value = baseline;
           else if (stamps.participants === baselineFiles.participants) {
             leases = readHostLeases(this.store.root);
-            if (sameLeaseContent(baseline, leases)) value = { ...baseline, leases };
+            if (sameLeaseContent(baseline, leases)) value = renewNative(baseline, leases);
           }
         }
         value ??= snapshot(leases);
@@ -1224,7 +1261,15 @@ export class StoreBridgeSide implements BridgeSide {
           return;
         }
         retryMs = LOCK_RETRY_MIN_MS;
-        if (!baseline || next.digest !== baseline.digest) {
+        // A reused snapshot's digest predates its cheap native renewal receipts. Topology
+        // covers everything except host liveness (the updatedAt/expiresAt that settled() strips); compare that separately, both to emit
+        // native lease changes and to avoid a duplicate after the next full snapshot.
+        const livenessChanged = baseline && next.native !== baseline.native && next.native.hosts.some((host, index) => {
+          const previous = baseline!.native.hosts[index];
+          return host.record.updatedAt !== previous?.record.updatedAt || host.expiresAt !== previous?.expiresAt;
+        });
+        if (!baseline || (next.digest !== baseline.digest || next.native !== baseline.native) &&
+          (next.topology !== baseline.topology || livenessChanged)) {
           const previousExpiry = new Map(baseline?.native.hosts.map(host => [host.record.id, host.expiresAt]) ?? []);
           const shortened = next.native.hosts.some(host => host.expiresAt < (previousExpiry.get(host.record.id) ?? -Infinity));
           const kind = !baseline || next.topology !== baseline.topology || shortened ? "presence" : "lease";
@@ -1242,37 +1287,51 @@ export class StoreBridgeSide implements BridgeSide {
         } else failed(error instanceof Error ? error : new Error(String(error)));
       }
     };
-    // A fixed short window coalesces fs notification bursts and bounds change-mirror latency; the burst's
-    // scan (if any) runs first, then its event wake. Repeated notifications do not slide the deadline.
-    // A lease renewal followed by routed work arrives as one burst; classifying the lease before the
-    // directions wake lets their authority check see the pending lease and refresh it now, instead of
-    // forwarding under the old mirror and leaving the renewal to the half-lease flush.
+    const nativeLeasePending = (): boolean => {
+      if (!baseline) return false; // Initial capture/backoff keeps its own deadline.
+      const leases = readHostLeases(this.store.root);
+      // Parsed lease objects are cached by file identity. Only a native file's
+      // replacement/addition/removal can require prompt source revalidation. Mirror
+      // renewal churn and state/WAL writes keep the normal full-scan deadline.
+      return [...leases].some(([id, lease]) => !lease.mirror && lease !== baseline!.leases.get(id)) ||
+        [...baseline.leases].some(([id, lease]) => !lease.mirror && lease !== leases.get(id));
+    };
+    // A fixed short window still governs MeshBridge's event wakes, NOT observer scans.
+    // Scan hints share one non-sliding 1 s deadline; a busy capture keeps its existing
+    // bounded retry. Only a pending native lease change promotes that scan for traffic;
+    // other event/file hints neither move the deadline nor poll idle.
     const tick = (): void => {
       burst = undefined;
       if (!active) return;
       if (scanNext) { scanNext = false; flush(); }
-      if (eventsNext && active) { eventsNext = false; changed("events"); }
     };
     const close = watchBridgeStore(this.store.root, (kind) => {
-      // Coalesce one notification burst into one scan. Each fs.watch callback is its own native callback
-      // (microtasks drain between them), so a microtask flush scanned once per notification. setImmediate
-      // runs after the whole poll phase has delivered its notifications; any arriving while one is queued or
-      // a busy retry waits join it, and a later burst queues at most one trailing scan. Events never scan
-      // and never wait for a busy retry: they wait at most for this tick's own scan.
       if (kind === "events") {
-        eventsNext = true;
-        if (!scanNext && burst === undefined) {
-          eventBurst ??= setImmediate(() => {
-            eventBurst = undefined;
-            if (!active || scanNext || burst !== undefined) return;
-            eventsNext = false;
+        // Probe native lease files before promoting a pending scan. This is only a
+        // scheduling hint: capture() must still classify/fence the real change before
+        // any lease/presence wake. Do not promote state-only or mirror-only churn,
+        // or bypass a busy capture's backoff. Events retain their leading-edge wake.
+        eventBurst ??= setImmediate(() => {
+          eventBurst = undefined;
+          if (!active) return;
+          try {
+            if (scanNext && nativeLeasePending()) {
+              if (burst !== undefined) clearTimeout(burst);
+              burst = undefined;
+              scanNext = false;
+              flush();
+            }
             changed("events");
-          });
-          return;
-        }
-      } else if (queued) return;
-      else { queued = true; scanNext = true; }
-      burst ??= setTimeout(tick, BRIDGE_NOTIFICATION_WINDOW_MS);
+          } catch (error) {
+            failed(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+        return;
+      }
+      if (queued) return;
+      queued = true;
+      scanNext = true;
+      burst ??= setTimeout(tick, BRIDGE_SCAN_WINDOW_MS);
     }, failed);
     try {
       baseline = capture();
@@ -4838,7 +4897,17 @@ export class MeshBridge {
           let detail = label;
           try {
             if (isMeshStateWalCap(error)) detail = meshDeferredSummary(error);
-            else if (isMeshLockTimeout(error)) {
+            else if (error instanceof BridgeMirrorDeferredError) {
+              // Events can now reach a pending mirror before the scan/main loop does.
+              // Preserve its typed diagnostic here too, but only for the exact locally
+              // constructed messages: arbitrary Error text/code remains value-free.
+              const message = error.message;
+              if ((!error.timedOut && message === "Bridge mirror is still in flight; retrying with backoff") ||
+                (error.timedOut && typeof message === "string" && message.length <= 256 &&
+                  /^Fabric bridge-stale: Bridge agent did not answer mirror within \d+(?:\.\d+)? ms; retrying with backoff(?![\s\S])/.test(message))) {
+                detail = `${error.timedOut ? "FABRIC_BRIDGE_STALE" : "FABRIC_BRIDGE_MIRROR_PENDING"}: ${message}`;
+              }
+            } else if (isMeshLockTimeout(error)) {
               // Legacy RPC remaps WAL refusals to timeout, retaining only the projected message.
               // Accept one exact optional RemoteBridgeSide wrapper around the entire numeric/count-only
               // shape, then re-project parsed numbers; never copy text or affect retry/wire decisions.

@@ -79,6 +79,7 @@ function openDirectory(mesh: MeshStore, actorRoots: ActorRoots, durable = false,
     defaultModel: () => undefined,
     assertModelAllowed, resolveModelReasonPolicy,
     actorArchiveSources: () => new Map(),
+    actorArchiveSource: () => undefined,
     run: async () => { launches++; throw new Error("Worker launch forbidden in native projection flow"); },
     close: async () => {},
   } as unknown as AgentManager;

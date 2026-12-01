@@ -70,6 +70,28 @@ describe("MeshStore lock-timing hook", () => {
     expect(fs.readdirSync(path.join(root, "lock-stats"))).toEqual([path.basename(file)]);
   });
 
+  it.each(["single", "batch"] as const)("settled dedupe replay takes no empty cleanup acquisition (%s)", async mode => {
+    const root = temp();
+    const mesh = new store.MeshStore(root, 64 * 1024, 100);
+    const packet = { topic: "team.alarm", from: identity, dedupeKey: "settled-alarm" };
+    try {
+      const first = await mesh.publish(packet);
+      const before = classes(root);
+      for (let replay = 0; replay < 16; replay++) {
+        const event = mode === "single" ? await mesh.publish(packet) : (await mesh.publishBatch([packet]))[0];
+        expect(event).toEqual(first);
+      }
+      const after = classes(root);
+      // The receipt lookup still holds the normal publication fence. There is no
+      // pending intent, so confirming a replay must not queue a second acquisition.
+      expect(after.publish.n - before.publish.n).toBe(mode === "single" ? 16 : 0);
+      expect((after.bridge?.n ?? 0) - (before.bridge?.n ?? 0)).toBe(mode === "batch" ? 16 : 0);
+      expect(mesh.read()).toEqual([first]);
+    } finally {
+      mesh.closeState();
+    }
+  });
+
   it.each(["file", "sqlite"] as const)("records internal fence/recovery/retirement operations through the %s backend", async (stateBackend) => {
     // Keep reason: crash-recovery data safety. Exercise the actual internal call sites and
     // backend forwarding, not just a recorder fed hand-written labels or mocked batches.

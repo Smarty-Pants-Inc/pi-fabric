@@ -6,6 +6,7 @@ import path from "node:path";
 import type { AgentNativeExitDiagnostic, AgentTransportLaunch } from "../types.js";
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
 import { terminateWindowsTree } from "../../child-process-tree.js";
+import { observeLinuxDescendants } from "./process-observation.js";
 import { observeProcessCgroup, spawnDetached as spawnDetachedLegacy } from "./process-utils-legacy.js";
 import { randomBytes } from "node:crypto";
 import {
@@ -451,6 +452,7 @@ export const spawnDetached = async (
       // members() still revalidates before signaling any reported group.
       if (process.platform === "linux") {
         owned.set(Number(message.pid), message.started);
+        observationRoots.set(Number(message.pid), message.started);
         groups.add(Number(message.pid));
       }
     } else if (message.type === "fabric-execution-settled") executionPending = false;
@@ -462,6 +464,7 @@ export const spawnDetached = async (
   ) } : undefined;
   const owned = new Map<number, string>();
   if (birth) owned.set(pid, birth.started);
+  let observationRoots = new Map(owned);
   const groups = new Set([pid]);
   let portableUncertain = false;
   const portableMembers = async (): Promise<Array<{ pid: number; group: number }>> => {
@@ -492,8 +495,11 @@ export const spawnDetached = async (
   };
   let stopped = false;
   let stopFailed = false;
-  const members = (): LinuxGroupMember[] => {
-    const snapshot = linuxProcesses().filter((member) => !exited || member.pid !== pid);
+  const members = (observation = false): LinuxGroupMember[] => {
+    // Only ordinary live observation may walk the retained tree. Every authority
+    // path below calls members() without this flag and keeps its full census.
+    const snapshot = (observation ? observeLinuxDescendants(observationRoots, linuxGroupMember) ?? linuxProcesses()
+      : linuxProcesses()).filter((member) => !exited || member.pid !== pid);
     // Retain detached execution groups BEFORE their custodian can die/reparent
     // them. An edge is admitted only while its parent's birth still matches.
     let changed = true;
@@ -530,6 +536,7 @@ export const spawnDetached = async (
       }
       for (const member of groupMembers) owned.set(member.pid, member.started);
     }
+    observationRoots = new Map(current.map(member => [member.pid, member.started]));
     return current;
   };
   const stop = async (): Promise<void> => {
@@ -916,7 +923,7 @@ export const spawnDetached = async (
         : executionPending || portableUncertain || (process.platform !== "win32" && (await portableMembers()).length > 0));
       if (processIsAlive(pid)) {
         // Retain observed descendants before a launcher can exit ahead of its Pi child.
-        if (process.platform === "linux") { try { members(); } catch { /* stop must fail closed */ } }
+        if (process.platform === "linux") { try { members(true); } catch { /* stop must fail closed */ } }
         else if (process.platform !== "win32") { try { await portableMembers(); } catch { /* unknown descendants cannot authorize escalation */ portableUncertain = true; } }
         return true;
       }

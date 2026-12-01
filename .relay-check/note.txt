@@ -1,1 +1,2 @@
 Throwaway file for a write check.
+a plain second line

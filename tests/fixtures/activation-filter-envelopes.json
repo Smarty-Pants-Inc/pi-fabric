@@ -146,12 +146,12 @@
         "event": "tool_error",
         "session": {
           "id": "01a0d12f-033f-775d-892c-2ad1e8be816f",
-          "cwd": "/home/paul/Projects/playful-dev/playful-chief"
+          "cwd": "/home/paul/Projects/example-co-dev/example-co-chief"
         },
         "digest": {
           "filesTouched": [
             ".agents/skills/smarty-credentials/SKILL.md",
-            ".local/handoffs/2026-09-24/playful-org.md",
+            ".local/handoffs/2026-09-24/example-co-org.md",
             ".local/handoffs/CURRENT.md"
           ]
         },

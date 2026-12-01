@@ -102,7 +102,11 @@ describe("SQLite mesh checkpoint timing (smarty-dev#6100 round 1)", () => {
     const store = await openStore(root, { checkpointLog: "off" });
     await store.put({ key: "k", value: 1, identity });
     store.checkpoint(0);
-    expect(write).not.toHaveBeenCalled();
+    if (process.platform === "win32") {
+      // checkpointLog controls checkpoint output, not the independent startup privacy warning.
+      // Hosted RUNNER_TEMP may have a writable ancestor even when the test root's DACL is private.
+      for (const [chunk] of write.mock.calls) expect(String(chunk)).toMatch(/^\[pi-fabric\] FABRIC_MESH_STATE_ACL_ADVISORY: /);
+    } else expect(write).not.toHaveBeenCalled();
     expect(store.stats().checkpointTiming.passive.count).toBeGreaterThan(0);
   });
 

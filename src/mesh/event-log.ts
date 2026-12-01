@@ -527,38 +527,39 @@ export class EventLog {
    * Windows needs the same file barrier, not an unsupported directory-fsync assumption. */
   #cleanupReceiptIntent(event: MeshEvent, intentPath: string): Promise<void> {
     return this.#lock.withLock(() => {
-      const sameInode = (left: fs.Stats, right: fs.Stats): boolean =>
+      // Keep the full NTFS file ID: equal Number stats do not establish inode identity.
+      const sameInode = (left: fs.BigIntStats, right: fs.BigIntStats): boolean =>
         left.dev === right.dev && left.ino === right.ino;
       try {
-        const intentIdentity = fs.lstatSync(intentPath);
+        const intentIdentity = fs.lstatSync(intentPath, { bigint: true });
         if (!intentIdentity.isFile()) return;
         const intentText = fs.readFileSync(intentPath, "utf8");
-        if (!sameInode(intentIdentity, fs.lstatSync(intentPath))) return;
+        if (!sameInode(intentIdentity, fs.lstatSync(intentPath, { bigint: true }))) return;
         const intent = JSON.parse(intentText) as MeshDedupeIntent;
         if (intent.dedupeKey !== event.dedupeKey || intent.eventId !== event.id ||
             intent.reservedSequence !== event.sequence) return;
         const receiptPath = this.#dedupePath(intent.dedupeKey, ".json");
-        const receiptIdentity = fs.lstatSync(receiptPath);
+        const receiptIdentity = fs.lstatSync(receiptPath, { bigint: true });
         if (!receiptIdentity.isFile()) return;
         // Open only once: validation and fsync must refer to this exact inode, never a
         // second pathname lookup's descriptor. A replaced receipt is never fsynced here.
         const fd = fs.openSync(receiptPath, process.platform === "win32" ? "r+" : "r");
         try {
-          const sameReceipt = (stat: fs.Stats): boolean => stat.isFile() &&
+          const sameReceipt = (stat: fs.BigIntStats): boolean => stat.isFile() &&
             sameInode(receiptIdentity, stat) && stat.size === receiptIdentity.size;
-          if (!sameReceipt(fs.fstatSync(fd))) return;
+          if (!sameReceipt(fs.fstatSync(fd, { bigint: true }))) return;
           const text = fs.readFileSync(fd, "utf8");
           const current = JSON.parse(text) as MeshEvent;
           if (current.dedupeKey !== intent.dedupeKey || current.id !== event.id ||
-              current.sequence !== event.sequence || Buffer.byteLength(text, "utf8") !== receiptIdentity.size) return;
+              current.sequence !== event.sequence || BigInt(Buffer.byteLength(text, "utf8")) !== receiptIdentity.size) return;
           // Size alone cannot detect an in-place rewrite. Reread at offset zero on the
           // pinned descriptor, and also check that its pathname still names that inode.
           const unchanged = (): boolean => {
-            if (!sameReceipt(fs.fstatSync(fd))) return false;
-            const bytes = Buffer.allocUnsafe(receiptIdentity.size);
+            if (!sameReceipt(fs.fstatSync(fd, { bigint: true }))) return false;
+            const bytes = Buffer.allocUnsafe(Buffer.byteLength(text, "utf8"));
             return fs.readSync(fd, bytes, 0, bytes.length, 0) === bytes.length &&
-              bytes.equals(Buffer.from(text, "utf8")) && sameReceipt(fs.fstatSync(fd)) &&
-              sameReceipt(fs.lstatSync(receiptPath));
+              bytes.equals(Buffer.from(text, "utf8")) && sameReceipt(fs.fstatSync(fd, { bigint: true })) &&
+              sameReceipt(fs.lstatSync(receiptPath, { bigint: true }));
           };
           if (!unchanged()) return;
           fs.fsyncSync(fd);
@@ -567,10 +568,10 @@ export class EventLog {
         } finally { fs.closeSync(fd); }
         // Close before unlink (Windows delete semantics). Recheck after that close too:
         // neither a replacement receipt nor a replacement reservation authorizes cleanup.
-        const namedReceipt = fs.lstatSync(receiptPath);
+        const namedReceipt = fs.lstatSync(receiptPath, { bigint: true });
         if (!sameInode(receiptIdentity, namedReceipt) || namedReceipt.size !== receiptIdentity.size ||
             fs.readFileSync(intentPath, "utf8") !== intentText) return;
-        const namedIntent = fs.lstatSync(intentPath);
+        const namedIntent = fs.lstatSync(intentPath, { bigint: true });
         if (!sameInode(intentIdentity, namedIntent)) return;
         this.#removeDedupeIntent(intentPath);
       } catch (error) { if (errorCode(error) !== "ENOENT") throw error; }

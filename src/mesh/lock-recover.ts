@@ -157,7 +157,7 @@ const projectOwner = (holder: unknown, holderPid: number, holderNamespace: unkno
 
 export const recoverMeshLock = async (root: string, options: MeshLockRecoverOptions): Promise<MeshLockRecoverResult> => {
   const lock = path.join(root, options.lock === "mesh" ? ".lock" : MESH_CUSTODY_LOCK_NAME);
-  const stat = fs.lstatSync(lock, { throwIfNoEntry: false });
+  const stat = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isDirectory()) throw new MeshLockRecoverRefusedError(`${lock} is not held`);
   let owner: string;
   try { owner = fs.readFileSync(path.join(lock, "owner"), "utf8"); }
@@ -186,7 +186,7 @@ export const recoverMeshLock = async (root: string, options: MeshLockRecoverOpti
       : `the holder is in ${verdict === "foreign" ? `another PID namespace (${String(diagnostic.holderNamespace)})` : "a PID namespace this process cannot prove"}; run this inside that namespace, or pass the unsafe override once the holder is stopped`);
   }
   // The same directory and the same bytes as checked above, right before acting.
-  const current = fs.lstatSync(lock, { throwIfNoEntry: false });
+  const current = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
   let again: string | undefined;
   try { again = fs.readFileSync(path.join(lock, "owner"), "utf8"); } catch { /* changed */ }
   if (!current?.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino || again !== owner) {

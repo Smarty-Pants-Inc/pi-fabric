@@ -1285,7 +1285,7 @@ describe("MeshStore lock recovery", () => {
       await ready("recoverer.ready");
       signal("initializer.go");
       await ready("initializer.entered"); // actual acquisition validation succeeded; operation remains live
-      const held = JSON.parse(fs.readFileSync(path.join(store.root, "initializer.entered"), "utf8")) as { owner: string; ino: number; dev: number };
+      const held = JSON.parse(fs.readFileSync(path.join(store.root, "initializer.entered"), "utf8")) as { owner: string; ino: string; dev: string };
       expect(held.owner.trim().split("\n")).toHaveLength(3); // default wire did not change
       signal("recoverer.go");
       expect(await recoverer.closed, recoverer.output().stderr).toBe(0);
@@ -1293,7 +1293,8 @@ describe("MeshStore lock recovery", () => {
       // this inode and enters a second operation; neither action is permitted.
       expect(fs.existsSync(lock), recoverer.output().stdout).toBe(true);
       expect(fs.readFileSync(ownerPath, "utf8")).toBe(held.owner);
-      expect([fs.lstatSync(lock).dev, fs.lstatSync(lock).ino]).toEqual([held.dev, held.ino]);
+      const current = fs.lstatSync(lock, { bigint: true });
+      expect([current.dev, current.ino]).toEqual([BigInt(held.dev), BigInt(held.ino)]);
       expect(JSON.parse(recoverer.output().stdout.trim())).toMatchObject({ ran: false, timeout: true, boundary: phase === "write" ? "last-comparison-before-detach" : "refused-before-detach" });
       expect(fs.readdirSync(store.root).filter(name => name.startsWith(".lock.dead."))).toEqual([]);
     } finally {
@@ -1363,7 +1364,7 @@ describe("MeshStore lock recovery", () => {
       // finish. Otherwise the filesystem may reuse its inode for the successor,
       // accidentally exercising identity ABA instead of the intended rejection.
       originalDirectory = fs.opendirSync(lock);
-      const original = fs.lstatSync(lock);
+      const original = fs.lstatSync(lock, { bigint: true });
       expect(fs.existsSync(ownerPath)).toBe(false);
       const past = new Date(Date.now() - 60_000);
       fs.utimesSync(lock, past, past);
@@ -1372,7 +1373,7 @@ describe("MeshStore lock recovery", () => {
       expect(await successor.closed, successor.output().stderr).toBe(0);
       const recovered = JSON.parse(successor.output().stdout.trim());
       expect(recovered).toMatchObject({ ran: false, code: "FABRIC_MESH_LOCK_OWNERSHIP_LOST" });
-      expect([recovered.replacement.dev, recovered.replacement.ino]).not.toEqual([original.dev, original.ino]);
+      expect([BigInt(recovered.replacement.dev), BigInt(recovered.replacement.ino)]).not.toEqual([original.dev, original.ino]);
       expect(JSON.parse(fs.readFileSync(finished, "utf8"))).toMatchObject({ ran: false, code: "FABRIC_MESH_LOCK_OWNERSHIP_LOST" });
       expect(fs.existsSync(lock)).toBe(false);
       expect(initializer.child.exitCode).toBeNull();
@@ -1921,6 +1922,7 @@ describe("MeshStore lock recovery", () => {
       const past = new Date(Date.now() - 60_000);
       fs.utimesSync(lock, past, past);
       const before = fs.lstatSync(lock);
+      const identity = fs.lstatSync(lock, { bigint: true });
       vi.setSystemTime(Math.ceil(Math.max(before.ctimeMs, before.mtimeMs)) + 101);
       const operation = vi.fn();
       const pending = store.exclusive(operation).catch((error: unknown) => error);
@@ -1928,9 +1930,9 @@ describe("MeshStore lock recovery", () => {
       await pending;
       expect(operation, JSON.stringify(owner)).toHaveBeenCalledOnce();
       expect(fs.existsSync(lock)).toBe(false);
-      const receipt = `${lock}.dead.${createHash("sha256").update(`${before.dev}:${before.ino}:empty-owner`).digest("hex")}`;
-      const after = fs.lstatSync(receipt);
-      expect([after.dev, after.ino, after.mtimeMs]).toEqual([before.dev, before.ino, before.mtimeMs]);
+      const receipt = `${lock}.dead.${createHash("sha256").update(`${identity.dev}:${identity.ino}:empty-owner`).digest("hex")}`;
+      const after = fs.lstatSync(receipt, { bigint: true });
+      expect([after.dev, after.ino, after.mtimeNs]).toEqual([identity.dev, identity.ino, identity.mtimeNs]);
       expect(fs.readdirSync(receipt)).toEqual(["owner"]);
       expect(fs.readFileSync(path.join(receipt, "owner"), "utf8")).toBe(owner);
     }

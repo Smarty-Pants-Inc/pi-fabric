@@ -1,0 +1,25 @@
+import fs from "node:fs";
+import { vi } from "vitest";
+
+/** Model NTFS file IDs above Number.MAX_SAFE_INTEGER without changing any filesystem operation.
+ * Distinct real files retain distinct bigint IDs, but Number stats lose their low bits.
+ * Call from beforeEach; vi.restoreAllMocks restores the native stat functions.
+ * Native Windows uses its real IDs: its verified native remover must see genuine IDs. */
+export const wideFileIdentities = (): void => {
+  if (process.platform === "win32") return;
+  const ids = new Map<string, bigint>();
+  for (const name of ["statSync", "lstatSync", "fstatSync"] as const) {
+    const original = fs[name].bind(fs) as (...args: any[]) => fs.Stats | fs.BigIntStats | undefined;
+    vi.spyOn(fs, name).mockImplementation(((file: unknown, options?: { bigint?: boolean }) => {
+      const stat = original(file, options);
+      if (!stat) return stat;
+      const exact = original(file, { ...options, bigint: true })!;
+      const key = `${exact.dev}:${exact.ino}`;
+      let ino = ids.get(key);
+      if (ino === undefined) { ino = (1n << 62n) + BigInt(ids.size + 1); ids.set(key, ino); }
+      return new Proxy(stat, { get: (target, field) => field === "ino"
+        ? options?.bigint ? ino : Number(ino)
+        : Reflect.get(target, field) });
+    }) as typeof fs[typeof name]);
+  }
+};

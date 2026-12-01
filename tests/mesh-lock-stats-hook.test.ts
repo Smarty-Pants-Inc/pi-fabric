@@ -84,7 +84,9 @@ describe("MeshStore lock-timing hook", () => {
       const after = classes(root);
       // The receipt lookup still holds the normal publication fence. There is no
       // pending intent, so confirming a replay must not queue a second acquisition.
-      expect(after.publish.n - before.publish.n).toBe(mode === "single" ? 16 : 0);
+      expect(before.publish).toBeDefined();
+      expect(after.publish).toBeDefined();
+      expect(after.publish!.n - before.publish!.n).toBe(mode === "single" ? 16 : 0);
       expect((after.bridge?.n ?? 0) - (before.bridge?.n ?? 0)).toBe(mode === "batch" ? 16 : 0);
       expect(mesh.read()).toEqual([first]);
     } finally {

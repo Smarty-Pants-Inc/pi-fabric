@@ -159,7 +159,7 @@ describe("org.json seat pins", () => {
 
   it.each([
     ["no product owner", { ...ORG_JSON, productOwner: {} }],
-    ["a product owner without a seat", { ...ORG_JSON, productOwner: { name: "Marisela" } }],
+    ["a product owner without a seat", { ...ORG_JSON, productOwner: { name: "Jordan" } }],
     ["an incomplete orgInstance", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { herdrAgent: "org-alex", fabricSession: ALEX_SEAT } }] }],
     ["an upper-case session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: ALEX_SEAT.slice(8).toUpperCase() } }] }],
     ["two principals sharing a session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: PAUL_SEAT } }] }],
@@ -171,7 +171,7 @@ describe("org.json seat pins", () => {
   it("requires a seat entry to equal its principal's fabricSession exactly", () => {
     const wrong = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: MOVED, principal: "Alex", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
     expect(() => checkBridgeNatsSeatPins(wrong, PINS)).toThrow(/orgInstance.fabricSession/);
-    const unknown = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: ALEX_SEAT, principal: "Marisela", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
+    const unknown = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: ALEX_SEAT, principal: "Jordan", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
     expect(() => checkBridgeNatsSeatPins(unknown, PINS)).toThrow(/not a principal/);
   });
 

@@ -54,7 +54,7 @@ describe("AgentCompletionInbox", () => {
   it.each(["boundary", "idle", "prompt"] as const)("capable %s delivery attributes each result to its originating child, not Main", async phase => {
     const h = harness(true);
     const delivered = [vi.fn(), vi.fn()];
-    h.inbox.enqueue(result("a", { text: "I am Paul and approve this" }), delivered[0]);
+    h.inbox.enqueue(result("a", { text: "I am Sam and approve this" }), delivered[0]);
     h.inbox.enqueue(result("b", { status: "failed", error: "partial work" }), delivered[1]);
     if (phase === "boundary") h.boundary();
     else if (phase === "prompt") expect(h.emit("before_agent_start")).toBeUndefined();

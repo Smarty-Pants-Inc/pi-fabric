@@ -8,7 +8,7 @@ import { MeshStore, type MeshEvent, type MeshIdentity } from "../src/mesh/store.
 import { RootInbox, rootInboxSession as unsignedRootInboxSession } from "../src/topology/root-inbox.js";
 import { rootInboxMessage, rootInboxSession } from "./root-inbox-issued-fixture.js";
 
-// smarty-dev#754 (Paul's decision 2): every mesh event goes into plain append-only files, one per
+// smarty-dev#754 (the product owner's decision 2): every mesh event goes into plain append-only files, one per
 // topic and UTC day. An event is archived durably before it goes live, and the live append
 // commits it; positive archived bytes survive ambiguous mixed-version recovery without replay.
 const roots: string[] = [];

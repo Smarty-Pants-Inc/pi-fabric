@@ -178,7 +178,7 @@ describe("incoming Fabric display projection", () => {
   it.each(["org", "org-agent", "org-agent@revision"])("keeps %s replies full even when collapsed", name => {
     initTheme("dark", false);
     const h = harness();
-    const value = { ...message(), content: `<fabric-agent-message from_name="${name}" delivery="followUp">Reply to Paul\nFULL_ORG_REPLY</fabric-agent-message>` };
+    const value = { ...message(), content: `<fabric-agent-message from_name="${name}" delivery="followUp">Reply to Sam\nFULL_ORG_REPLY</fabric-agent-message>` };
     expect(h.render(value)).toBeUndefined();
     expect(new CustomMessageComponent(value, h.renderers.get(value.customType)).render(120))
       .toEqual(new CustomMessageComponent(value).render(120));
@@ -207,7 +207,7 @@ describe("incoming Fabric display projection", () => {
     const h = harness();
     const peer = { id: "peer-1", from: sender, to: "session:other" };
     const unmarked = { id: "reply-1", from: sender, delivery: "followUp" };
-    const mixed = { ...message(), content: `${message("Peer chatter").content}\n${message("Reply for Paul\nFULL_PRINCIPAL_REPLY").content}`,
+    const mixed = { ...message(), content: `${message("Peer chatter").content}\n${message("Reply for Sam\nFULL_PRINCIPAL_REPLY").content}`,
       details: { ...carrier, items: [peer, unmarked] } };
     expect(h.render(mixed)).toBeUndefined(); // The unmarked item inherits the carrier's principal destination.
     expect(new CustomMessageComponent(mixed, h.renderers.get(mixed.customType)).render(120))
@@ -218,7 +218,7 @@ describe("incoming Fabric display projection", () => {
     }
     expect(h.render({ ...message(), details: { ...carrier, items: [unmarked] },
       content: '<fabric-agent-message from_name="Builder" to="session:other">Peer chatter</fabric-agent-message>' })).toHaveLength(1);
-    expect(h.render({ ...message("Reply for Paul"), details: { ...carrier, items: [unmarked] } })).toBeUndefined();
+    expect(h.render({ ...message("Reply for Sam"), details: { ...carrier, items: [unmarked] } })).toBeUndefined();
   });
 
   it.each(["org", "org-agent", "org-agent@revision"])("collapses all incoming labels in the %s pane, with exact native expansion", role => {
@@ -391,13 +391,13 @@ describe("incoming Fabric display projection", () => {
     const delivered = { ...message(), details: { id: "native-1", deliveryId: "native-command-1", from: sender,
       data: { key: "same-work", topic: "fleet.work" } } };
     const h = harness(); h.setBranch([entry(delivered)]);
-    const exempt = { ...event("unseen", "Reply for Paul\nFULL_EXEMPT_REPLY", { key: "different" }), from };
+    const exempt = { ...event("unseen", "Reply for Sam\nFULL_EXEMPT_REPLY", { key: "different" }), from };
     const base = inbox([event("shadow-1", "SHADOW_DUPLICATE", { key: "same-work", commandId: "native-command-1" }), exempt]);
     const burst = { ...base, content: mark(String(base.content)) };
     const bytes = JSON.stringify(burst);
     const lines = new CustomMessageComponent(burst, h.renderers.get(burst.customType)).render(120).map(plain);
     const text = lines.join("\n");
-    expect(text).toContain("Reply for Paul");
+    expect(text).toContain("Reply for Sam");
     expect(text).toContain("FULL_EXEMPT_REPLY"); // In full: not collapsed to a one-line preview.
     expect(text).not.toContain("SHADOW_DUPLICATE");
     expect(text).not.toContain("↳");

@@ -49,7 +49,7 @@ describe("Opus policy issue-reference trust boundary", () => {
   });
 
   it.each([
-    undefined, null, 123, {}, ["#1"], "", "urgent", "Compatibility probe", "approved by Paul",
+    undefined, null, 123, {}, ["#1"], "", "urgent", "Compatibility probe", "approved by Sam",
     "#0", "#-1", "#01", "#1abc", "tag#23", "https://example.com", "https://example.com/docs/#123",
     "https://example.com/?issue=#123", "https://example.com/pulls/123", "https://example.com/issues/0",
     "https://example.com/issues/01", "https://example.com/issues/12extra", "https://example.com/issues/12/comments",

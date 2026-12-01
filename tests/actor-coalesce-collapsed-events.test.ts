@@ -170,7 +170,7 @@ const reviewer = (actors: ActorManager, coalesceKey?: string) => actors.create({
 });
 
 describe("a coalesced actor run receives every collapsed event (smarty-dev#4605)", () => {
-  it("Paul's case: an issue_comment then a check_run on PR 7 before the run starts; the run gets both, the comment first", async () => {
+  it("The product owner's case: an issue_comment then a check_run on PR 7 before the run starts; the run gets both, the comment first", async () => {
     const w = world();
     const actors = w.open();
     const actor = await reviewer(actors, "payload.number");

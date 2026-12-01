@@ -86,12 +86,12 @@ identical model/effort pairs are deduplicated. Shadow candidates must use exact
 registered, authenticated keys visible to Main; at most 16 additional candidates
 are evaluated. Unavailable candidates select the pin with `invalid-candidates`.
 Configuring a shadow candidate alone grants **no permission to run it**.
-Live candidates also pass the host deny policy and supported-thinking checks. Paul's rule
+Live candidates also pass the host deny policy and supported-thinking checks. The product owner's rule
 still applies: no Sol role at medium or below without measured parity and his
-approval (Paul's floor rule, smarty-dev#2236). `agents.modelRouting.live` remains a legacy false-only field: `true` is refused,
+approval (the product owner's floor rule, smarty-dev#2236). `agents.modelRouting.live` remains a legacy false-only field: `true` is refused,
 not a global execution permission. Live routing is class-scoped through
 `liveClasses`, default empty. Listing a class is a trusted policy decision, not
-evidence of measured parity or Paul's floor approval.
+evidence of measured parity or the product owner's floor approval.
 
 Jev receives only class, clear protection status and finite model/effort choices:
 no task text, prompts, history or free-text explanation. One request, no retry,
@@ -179,7 +179,7 @@ is required. Re-add a class to opt it back in. A new trusted `revertReset` token
 can isolate older in-flight admission/terminal-repair obligations when deliberately
 starting a new policy generation; it is not an automatic quality switch. Neither
 reset nor opt-in overrides protection, network/Jev gates, candidate validation or
-Paul's floor rule.
+The product owner's floor rule.
 
 `model-routing-state.jsonl` retains terminal audit events with original timestamps,
 not a quality switch or failure counter. Unsafe/corrupt admission state launches

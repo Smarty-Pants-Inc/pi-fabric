@@ -77,7 +77,7 @@ Exit codes:
 
 `dry-run.json` is one `BridgeNatsDryRunReport` (`src/mesh/bridge-nats-identity.ts`, `bridgeNatsDryRun`).
 With the PR 1 canary allow-list (one Ryzen 1 lead, Paul's seat on the file side, one supervisor actor,
-one moved lead and Kate's seat on v2), the shape is:
+one moved lead and Alex's seat on v2), the shape is:
 
 ```json
 {
@@ -95,9 +95,9 @@ one moved lead and Kate's seat on v2), the shape is:
     { "side": "nats", "key": "session:<moved lead uuid>", "kind": "root", "mirrorTo": "file",
       "send": ["followUp", "steer", "cancel"], "receive": ["followUp", "steer"], "status": "live",
       "id": "session:<moved lead uuid>", "machine": "<moved lead machine>" },
-    { "side": "nats", "key": "session:<Kate org uuid>", "kind": "root", "principal": "Kate", "mirrorTo": "file",
+    { "side": "nats", "key": "session:<Alex org uuid>", "kind": "root", "principal": "Alex", "mirrorTo": "file",
       "send": ["followUp"], "receive": ["followUp", "cancel"], "status": "live",
-      "id": "session:<Kate org uuid>", "machine": "<Kate's machine>" }
+      "id": "session:<Alex org uuid>", "machine": "<Alex's machine>" }
   ],
   "live": 5,
   "refused": 0
@@ -117,7 +117,7 @@ How to read it:
   `followUp, steer, ask, cancel`. Every `nats` row is pinned to a `machine`. Anything else would not have
   parsed (exit `2`).
 - A refused row is not a failure of the dry run; it is what the pass and the operator must look at before
-  the live start. Kate's seat refused as `BRIDGE_NATS_AMBIGUOUS`, for example, means a second machine
+  the live start. Alex's seat refused as `BRIDGE_NATS_AMBIGUOUS`, for example, means a second machine
   holds a record for her session id: stop and find it before going live.
 
 ### 4. Prove it wrote nothing

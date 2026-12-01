@@ -438,7 +438,7 @@ describe("admission alarm recipient", () => {
   });
   it("never addresses an org instance by name", () => {
     expect(admissionAlarmRecipient("org", main)).toBe(main.id);
-    expect(admissionAlarmRecipient("org-kate", undefined)).toBeUndefined();
+    expect(admissionAlarmRecipient("org-alex", undefined)).toBeUndefined();
     expect(admissionAlarmRecipient(undefined, { id: "org", name: "org", kind: "main" })).toBeUndefined();
   });
 });

@@ -134,6 +134,7 @@ const agents = {
   defaultModel: () => undefined,
   resolvePythonRuntime: () => undefined,
   actorArchiveSources: () => new Map(),
+  actorArchiveSource: () => undefined,
   run: vi.fn(),
 } as unknown as AgentManager;
 

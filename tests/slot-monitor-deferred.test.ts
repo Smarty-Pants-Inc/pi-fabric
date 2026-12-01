@@ -100,7 +100,7 @@ async function fixture(options: { replayAge?: number; archive?: boolean } = {}) 
     return { model, thinking: options.thinking, fallback: false };
   };
   const agents = { config: DEFAULT_FABRIC_CONFIG.agents, resolveKernel: () => undefined, defaultModel: () => undefined,
-    assertModelAllowed: () => {}, resolveModelReasonPolicy, run, actorArchiveSources: () => new Map(), close: async () => {} } as unknown as AgentManager;
+    assertModelAllowed: () => {}, resolveModelReasonPolicy, run, actorArchiveSources: () => new Map(), actorArchiveSource: () => undefined, close: async () => {} } as unknown as AgentManager;
   const directory = new ActorDirectory(["alpha", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 60_000 }, agents, () => {}, {
     persistent: true, rootId: identity.id, claimResidency: "session", releasePaused: true,
     meshCursorPath: cursorPath, ...(options.replayAge === undefined ? {} : { meshReplayAgeMs: options.replayAge }),

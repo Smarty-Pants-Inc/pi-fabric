@@ -1165,8 +1165,8 @@ credentials, machine inventory and custody/liveness policy remain required):
 ```
 
 `mesh.nats.org` is a GitHub login slug, required when events are enabled. The
-active values are `smarty-pants-inc` and `versehq` (Example Co's login is `versehq`,
-not `example-co`). Values are 1–63 lowercase letters, digits or hyphens, starting
+active values are `smarty-pants-inc` and `versehq`. A value is the GitHub login itself,
+never a display or company name. Values are 1–63 lowercase letters, digits or hyphens, starting
 with a letter or digit; `sys` is reserved. Stream names uppercase the slug and
 replace hyphens with `_`. `mesh.nats.provision` **defaults to false**;
 both flags must be booleans. FILE transport keeps them off. In NATS mode the

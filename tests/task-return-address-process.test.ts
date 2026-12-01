@@ -20,7 +20,7 @@ import type { FabricParticipantRecord } from "../src/topology/types.js";
 
 const SPAWNER = "session:aaaaaaaa-1111-4111-8111-111111111111";
 const ORG = "session:bbbbbbbb-2222-4222-8222-222222222222";
-const KATE = "session:cccccccc-3333-4333-8333-333333333333";
+const ALEX = "session:cccccccc-3333-4333-8333-333333333333";
 const closers: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of closers.splice(0).reverse()) await close();
@@ -39,7 +39,7 @@ const fixture = async () => {
   const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
   const delivered: Array<{ id: string; message: string; from: string; operation: string }> = [];
   const receiver = async (id: string, kind: "root" | "agent" = "root") => {
-    const identity: MeshIdentity = { id, name: id === KATE ? "org-kate" : id, kind: kind === "root" ? "main" : "agent" };
+    const identity: MeshIdentity = { id, name: id === ALEX ? "org-alex" : id, kind: kind === "root" ? "main" : "agent" };
     const record: FabricParticipantRecord = { format: 1, id, rootId: kind === "root" ? id : SPAWNER,
       ownerHostId: id, ownerIdentityId: id, kind, name: identity.name, status: "idle",
       runner: "pi", transport: "host", capabilities: ["steer", "followUp"], controlProtocol: "v1",
@@ -69,7 +69,7 @@ const fixture = async () => {
     });
     return { identity, directory, main, control };
   };
-  const requester = await receiver(SPAWNER); await receiver(ORG); await receiver(KATE);
+  const requester = await receiver(SPAWNER); await receiver(ORG); await receiver(ALEX);
   const spawn = async (targets: unknown[], options: { identityId?: string; actorId?: string; spawnerSessionId?: string; workerPath?: string } = {}) => {
     const manager = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, deniedModels: [],
       maxDepth: 10, nice: 0, timeoutMs: 10_000 }, {
@@ -93,10 +93,10 @@ const targets = (id: string, prefix: string) => ["steer", "followUp", "tell"].ma
 
 describe("spawn-bound task return address through real process transport (#2950)", () => {
   // Source is always tested; a fresh build additionally exercises the published worker.
-  it.each(["src/worker.ts", ...(fs.existsSync(path.resolve("dist/worker.js")) ? ["dist/worker.js"] : [])])("%s: delivers spawner and explicit org sends; refuses org-kate before publication for all three actions", async workerPath => {
+  it.each(["src/worker.ts", ...(fs.existsSync(path.resolve("dist/worker.js")) ? ["dist/worker.js"] : [])])("%s: delivers spawner and explicit org sends; refuses org-alex before publication for all three actions", async workerPath => {
     vi.stubEnv("PI_FABRIC_TASK_ESCALATION_TARGETS", JSON.stringify([ORG]));
     const f = await fixture();
-    const { report, id } = await f.spawn([...targets("main", "report"), ...targets(ORG, "P0"), ...targets(KATE, "wrong-P0")], { workerPath });
+    const { report, id } = await f.spawn([...targets("main", "report"), ...targets(ORG, "P0"), ...targets(ALEX, "wrong-P0")], { workerPath });
     expect(report.env).toMatchObject({ spawnerId: SPAWNER, spawnerSessionId: SPAWNER.slice(8), marker: "1", parentRun: id, root: SPAWNER });
     expect(report.main).toMatchObject({ id: SPAWNER, sessionId: SPAWNER.slice(8) });
     expect(report.mainAgain).toMatchObject({ id: report.main.id, sessionId: report.main.sessionId });
@@ -104,14 +104,14 @@ describe("spawn-bound task return address through real process transport (#2950)
     for (const send of report.sends.slice(6)) {
       expect(send.ok).toBe(false);
       expect(send.code).toBe("FABRIC_TASK_ESCALATION_TARGET_DENIED");
-      expect(send.error).toContain(KATE); expect(send.error).toContain(SPAWNER); expect(send.error).toContain(ORG);
+      expect(send.error).toContain(ALEX); expect(send.error).toContain(SPAWNER); expect(send.error).toContain(ORG);
       expect(send.error).toContain("Nothing was delivered");
     }
     expect(f.delivered.filter(send => send.id === SPAWNER)).toHaveLength(3);
     expect(f.delivered.filter(send => send.id === ORG)).toHaveLength(3);
-    expect(f.delivered.filter(send => send.id === KATE)).toHaveLength(0);
+    expect(f.delivered.filter(send => send.id === ALEX)).toHaveLength(0);
     const commands = f.mesh.read({ topic: "fabric.control.command" });
-    expect(commands.filter(event => (event.data as any)?.targetId === KATE)).toHaveLength(0);
+    expect(commands.filter(event => (event.data as any)?.targetId === ALEX)).toHaveLength(0);
     expect(f.delivered.every(send => send.from === id)).toBe(true);
   }, 25_000);
 
@@ -120,25 +120,25 @@ describe("spawn-bound task return address through real process transport (#2950)
     const f = await fixture();
     const { report } = await f.spawn([
       { action: "followUp", id: ORG.slice(8), message: "bare-allowed-P0" },
-      { action: "steer", id: KATE.slice(8), message: "bare-wrong-P0" },
+      { action: "steer", id: ALEX.slice(8), message: "bare-wrong-P0" },
     ]);
     expect(report.sends[0].ok).toBe(true);
     expect(report.sends[1]).toMatchObject({ ok: false, code: "FABRIC_TASK_ESCALATION_TARGET_DENIED" });
     expect(f.delivered.filter(send => send.id === ORG)).toHaveLength(1);
-    expect(f.delivered.filter(send => send.id === KATE)).toHaveLength(0);
+    expect(f.delivered.filter(send => send.id === ALEX)).toHaveLength(0);
   }, 25_000);
 
   it("does not let published root names bypass the Main guard (#321 integration)", async () => {
     vi.stubEnv("PI_FABRIC_TASK_ESCALATION_TARGETS", JSON.stringify([ORG]));
     const f = await fixture();
-    const { report } = await f.spawn(targets("org-kate", "named-wrong-P0"));
+    const { report } = await f.spawn(targets("org-alex", "named-wrong-P0"));
     for (const send of report.sends) {
       expect(send).toMatchObject({ ok: false, code: "FABRIC_TASK_ESCALATION_TARGET_DENIED" });
-      expect(send.error).toContain(KATE);
+      expect(send.error).toContain(ALEX);
       expect(send.error).toContain("Nothing was delivered");
     }
-    expect(f.delivered.filter(send => send.id === KATE)).toHaveLength(0);
-    expect(f.mesh.read({ topic: "fabric.control.command" }).filter(event => (event.data as any)?.targetId === KATE)).toHaveLength(0);
+    expect(f.delivered.filter(send => send.id === ALEX)).toHaveLength(0);
+    expect(f.mesh.read({ topic: "fabric.control.command" }).filter(event => (event.data as any)?.targetId === ALEX)).toHaveLength(0);
   }, 25_000);
 
   it("binds nested tasks to their immediate spawner; keeps ancestor and sibling sends unchanged", async () => {
@@ -163,7 +163,7 @@ describe("spawn-bound task return address through real process transport (#2950)
     const f = await fixture();
     const parent = "f".repeat(32);
     vi.stubEnv("PI_FABRIC_ACTOR_ID", parent); vi.stubEnv("PI_FABRIC_ACTOR_NAME", "parent-actor");
-    const { report } = await f.spawn(targets(KATE, "actor-child-P0"), { identityId: parent });
+    const { report } = await f.spawn(targets(ALEX, "actor-child-P0"), { identityId: parent });
     expect(report.env.actorId).toBeUndefined();
     expect(report.env.actorName).toBeUndefined(); // Main #2643 isolates task identity from its actor parent.
     expect(report.spawner).toMatchObject({ id: parent, kind: "actor" });
@@ -179,10 +179,10 @@ describe("spawn-bound task return address through real process transport (#2950)
     const f = await fixture();
     vi.stubEnv("PI_FABRIC_PARENT_RUN", "task-parent"); vi.stubEnv("PI_FABRIC_TASK_PROCESS_CHILD", "1");
     vi.stubEnv("PI_FABRIC_SPAWNER_ID", SPAWNER);
-    const { report } = await f.spawn(targets(KATE, "actor"), { actorId: "actor-review" });
+    const { report } = await f.spawn(targets(ALEX, "actor"), { actorId: "actor-review" });
     expect(report.env.marker).toBeUndefined();
     expect(report.sends.every((send: any) => send.ok), JSON.stringify(report.sends)).toBe(true);
-    expect(f.delivered.filter(send => send.id === KATE)).toHaveLength(3);
+    expect(f.delivered.filter(send => send.id === ALEX)).toHaveLength(3);
   }, 25_000);
 
   it("leaves a Main's public send path unrestricted", async () => {
@@ -194,11 +194,11 @@ describe("spawn-bound task return address through real process transport (#2950)
     const main = new MainAgentController({} as any, SPAWNER, true, f.root);
     const provider = new AgentsProvider({ cwd: f.root } as any, { identity } as any, {} as any,
       main, directory, control, {} as any);
-    for (const target of targets(KATE, "Main-can-send")) {
+    for (const target of targets(ALEX, "Main-can-send")) {
       await provider.invoke(target.action, { id: target.id, message: target.message },
         { cwd: f.root, update() {}, activity() {} } as any);
     }
-    expect(f.delivered.filter(send => send.id === KATE)).toHaveLength(3);
+    expect(f.delivered.filter(send => send.id === ALEX)).toHaveLength(3);
   }, 25_000);
 });
 
@@ -234,13 +234,13 @@ describe.skipIf(process.platform === "win32")("durable public spawn return addre
     vi.stubEnv("PI_FABRIC_TASK_ESCALATION_TARGETS", JSON.stringify([ORG]));
     const f = await durableFixture();
     // The host already exists; neither its identity nor a later ambient edit grants a return target.
-    vi.stubEnv("PI_FABRIC_TASK_ESCALATION_TARGETS", JSON.stringify([KATE]));
+    vi.stubEnv("PI_FABRIC_TASK_ESCALATION_TARGETS", JSON.stringify([ALEX]));
     for (let i = 0; i < 2; i++) {
       const handle = await f.provider.invoke("spawn", {
-        task: JSON.stringify({ targets: [...targets("main", `durable-${i}`), ...targets(ORG, "allowed"), ...targets(KATE, "denied")] }),
+        task: JSON.stringify({ targets: [...targets("main", `durable-${i}`), ...targets(ORG, "allowed"), ...targets(ALEX, "denied")] }),
         residency: "durable", transport: "process", extensions: false,
         // Unrecognized task-supplied identity fields must never become the trusted envelope.
-        caller: { id: KATE }, returnAddress: { spawnerId: KATE },
+        caller: { id: ALEX }, returnAddress: { spawnerId: ALEX },
       }, f.context) as { id: string };
       const result = await f.client.waitAgent(handle.id);
       if (!("text" in result)) throw new Error("Expected the requesting Main's full result, not a completion summary");
@@ -254,8 +254,8 @@ describe.skipIf(process.platform === "win32")("durable public spawn return addre
     }
     expect(f.delivered.filter(send => send.id === SPAWNER)).toHaveLength(6);
     expect(f.delivered.filter(send => send.id === ORG)).toHaveLength(6);
-    expect(f.delivered.filter(send => send.id === KATE || send.id === f.host.identity.id)).toHaveLength(0);
-    expect(f.mesh.read({ topic: "fabric.control.command" }).filter(event => (event.data as any)?.targetId === KATE)).toHaveLength(0);
+    expect(f.delivered.filter(send => send.id === ALEX || send.id === f.host.identity.id)).toHaveLength(0);
+    expect(f.mesh.read({ topic: "fabric.control.command" }).filter(event => (event.data as any)?.targetId === ALEX)).toHaveLength(0);
   }, 30_000);
 
   it.each([false, true])("refuses absent and forged launch envelopes before commit or worker launch (cached retry: %s)", async cachedRetry => {
@@ -271,7 +271,7 @@ describe.skipIf(process.platform === "win32")("durable public spawn return addre
       ownerHostId: self.ownerHostId, ownerIdentityId: self.ownerIdentityId, kind: self.kind,
       returnAddress: { spawnerId: self.id, spawnerSessionId: self.sessionId, ancestors: [SPAWNER], escalationTargets: [] } };
     const forged = [undefined, { ...caller, ownerHostId: f.host.hostId }, { ...caller, sessionId: "forged" },
-      { ...caller, rootId: KATE }, { ...caller, returnAddress: { ...caller.returnAddress, spawnerId: f.host.identity.id } }];
+      { ...caller, rootId: ALEX }, { ...caller, returnAddress: { ...caller.returnAddress, spawnerId: f.host.identity.id } }];
     for (const value of forged) {
       const requestId = randomUUID();
       fs.writeFileSync(path.join(f.config.residencyRoot, "requests", `${requestId}.json`), JSON.stringify({
@@ -302,19 +302,19 @@ describe("exact task return-address policy", () => {
   it("freezes JSON allowlists in launch flags, validates malformed input, and exempts non-process children", () => {
     const env = { PI_FABRIC_TASK_ESCALATION_TARGETS: JSON.stringify([ORG]) };
     const args = taskReturnAddressArguments(SPAWNER, "native-session", SPAWNER, env);
-    env.PI_FABRIC_TASK_ESCALATION_TARGETS = JSON.stringify([KATE]);
+    env.PI_FABRIC_TASK_ESCALATION_TARGETS = JSON.stringify([ALEX]);
     const child = applyTaskReturnAddress({ ...env, PI_FABRIC_PARENT_RUN: "run" }, args);
     const address = readTaskReturnAddress(child)!;
     // Resolving a mirrored Main from inherited lineage must not widen the launch-bound targets.
-    child.PI_FABRIC_SPAWNER_ID = KATE;
-    child.PI_FABRIC_TASK_ESCALATION_TARGETS = JSON.stringify([KATE]);
+    child.PI_FABRIC_SPAWNER_ID = ALEX;
+    child.PI_FABRIC_TASK_ESCALATION_TARGETS = JSON.stringify([ALEX]);
     expect(address.spawnerId).toBe(SPAWNER);
     expect(() => assertTaskMainTarget(address, SPAWNER)).not.toThrow();
     expect(address.escalationTargets).toEqual([ORG]);
-    expect(() => assertTaskMainTarget(address, KATE)).toThrow("allowed targets:");
+    expect(() => assertTaskMainTarget(address, ALEX)).toThrow("allowed targets:");
     expect(() => assertTaskMainTarget(address, ORG)).not.toThrow();
     expect(readTaskReturnAddress({ PI_FABRIC_PARENT_RUN: "tmux-run" })).toBeUndefined();
-    expect(() => taskReturnAddressArguments(SPAWNER, undefined, SPAWNER, { PI_FABRIC_TASK_ESCALATION_TARGETS: '["org-kate"]' })).toThrow("session:<id>");
+    expect(() => taskReturnAddressArguments(SPAWNER, undefined, SPAWNER, { PI_FABRIC_TASK_ESCALATION_TARGETS: '["org-alex"]' })).toThrow("session:<id>");
     expect(() => taskReturnAddressArguments(SPAWNER, undefined, SPAWNER, { PI_FABRIC_TASK_ESCALATION_TARGETS: 'broken' })).toThrow("JSON array");
   });
 });

@@ -175,7 +175,7 @@ describe("autoArmFabricPrewalk", () => {
     }
   });
 
-  it.each(["org-agent-test", "org-agent-kate@x", undefined, "project-agent@x"])("keeps automatic status quiet only for principal role %s", async role => {
+  it.each(["org-agent-test", "org-agent-alex@x", undefined, "project-agent@x"])("keeps automatic status quiet only for principal role %s", async role => {
     vi.stubEnv("SMARTY_ROLE", role);
     const h = makeHarness({ model: "anthropic/executor" });
     await autoArmFabricPrewalk(h.state, h.context, h.pi);

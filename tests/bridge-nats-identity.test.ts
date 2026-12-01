@@ -24,8 +24,8 @@ import {
 
 // Fictional ids only: this repository is public.
 const PAUL_SEAT = "session:00000000-0000-4000-8000-00000000000a";
-const KATE_SEAT = "session:00000000-0000-4000-8000-00000000000b";
-const KATE_ROTATION = "session:00000000-0000-4000-8000-0000000000bb";
+const ALEX_SEAT = "session:00000000-0000-4000-8000-00000000000b";
+const ALEX_ROTATION = "session:00000000-0000-4000-8000-0000000000bb";
 const LEAD = "session:00000000-0000-4000-8000-000000000001"; // a Ryzen 1 lead (file)
 const MOVED = "session:00000000-0000-4000-8000-000000000002"; // a moved lead (NATS)
 const STRANGER = "session:00000000-0000-4000-8000-000000000099";
@@ -38,9 +38,9 @@ const ORG_JSON = {
   productOwner: { name: "Paul" },
   principals: [
     { name: "Paul", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "org (Paul)", fabricSession: PAUL_SEAT.slice(8) } },
-    { name: "Kate", orgInstance: { herdrAgent: "org-kate", herdrWorkspaceLabel: "org (Kate)", fabricSession: KATE_SEAT.slice(8) } },
+    { name: "Alex", orgInstance: { herdrAgent: "org-alex", herdrWorkspaceLabel: "org (Alex)", fabricSession: ALEX_SEAT.slice(8) } },
   ],
-  keeper: { pins: [{ name: "org-kate", session: KATE_ROTATION.slice(8) }, { name: "someone-else", session: STRANGER.slice(8) }] },
+  keeper: { pins: [{ name: "org-alex", session: ALEX_ROTATION.slice(8) }, { name: "someone-else", session: STRANGER.slice(8) }] },
 };
 const PINS = readBridgeNatsSeatPins(ORG_JSON);
 
@@ -52,7 +52,7 @@ const ALLOW = {
   ],
   nats: [
     { kind: "root", id: MOVED, machine: "lead-v2", send: ["followUp", "steer", "cancel"], receive: ["followUp", "steer"], receiveTopics: ["fleet.work.*", "ops.owner"] },
-    { kind: "root", id: KATE_SEAT, principal: "Kate", machine: "kate-v2", receive: ["followUp", "cancel"] },
+    { kind: "root", id: ALEX_SEAT, principal: "Alex", machine: "alex-v2", receive: ["followUp", "cancel"] },
   ],
 };
 
@@ -75,12 +75,12 @@ const view = (side: BridgeNatsSide, records: BridgeNatsPresenceRecord[]): Bridge
 const fileView = (extra: BridgeNatsPresenceRecord[] = []) => view("file", [
   record("file", { id: LEAD }), record("file", { id: PAUL_SEAT }), record("file", { id: SUPERVISOR }),
   // NATS identities this link mirrors into the file mesh.
-  record("file", { id: MOVED, mirroredBy: LINK }), record("file", { id: KATE_SEAT, mirroredBy: LINK }),
+  record("file", { id: MOVED, mirroredBy: LINK }), record("file", { id: ALEX_SEAT, mirroredBy: LINK }),
   ...extra,
 ]);
 const natsView = (extra: BridgeNatsPresenceRecord[] = [], base = true) => view("nats", [
   ...(base ? [
-    record("nats", { id: MOVED, machine: "lead-v2" }), record("nats", { id: KATE_SEAT, machine: "kate-v2" }),
+    record("nats", { id: MOVED, machine: "lead-v2" }), record("nats", { id: ALEX_SEAT, machine: "alex-v2" }),
     // File identities this link mirrors into KV, under the bridge machine.
     record("nats", { id: LEAD, machine: BRIDGE }), record("nats", { id: PAUL_SEAT, machine: BRIDGE }),
   ] : []),
@@ -100,9 +100,9 @@ describe("parseBridgeNatsAllowSection", () => {
     const parsed = config();
     expect(parsed).toMatchObject({ version: 1, link: LINK, natsMachine: BRIDGE });
     expect(parsed.entries.map(entry => entry.side)).toEqual(["file", "file", "file", "nats", "nats"]);
-    const kate = parsed.entries.find(entry => entry.kind === "root" && entry.id === KATE_SEAT)!;
-    expect(kate.send).toEqual(["followUp"]); // default
-    expect(Object.isFrozen(parsed) && Object.isFrozen(parsed.entries) && Object.isFrozen(kate) && Object.isFrozen(kate.send)).toBe(true);
+    const alex = parsed.entries.find(entry => entry.kind === "root" && entry.id === ALEX_SEAT)!;
+    expect(alex.send).toEqual(["followUp"]); // default
+    expect(Object.isFrozen(parsed) && Object.isFrozen(parsed.entries) && Object.isFrozen(alex) && Object.isFrozen(alex.send)).toBe(true);
     expect(() => (parsed.entries as unknown[]).push({})).toThrow();
     expect(parseBridgeNatsAllowSection(undefined, { link: LINK, natsMachine: BRIDGE }).entries).toEqual([]);
   });
@@ -116,12 +116,12 @@ describe("parseBridgeNatsAllowSection", () => {
     ["a duplicate in one list", { file: [{ kind: "root", id: LEAD }, { kind: "root", id: LEAD }] }, "allow.file[1]"],
     ["one identity on both sides", { file: [{ kind: "root", id: LEAD }], nats: [{ kind: "root", id: LEAD, machine: "lead-v2" }] }, "allow.nats[0]"],
     ["a NATS root without a machine pin", { nats: [{ kind: "root", id: MOVED }] }, "allow.nats[0].machine"],
-    ["a NATS seat without a machine pin", { nats: [{ kind: "root", id: KATE_SEAT, principal: "Kate" }] }, "allow.nats[0].machine"],
+    ["a NATS seat without a machine pin", { nats: [{ kind: "root", id: ALEX_SEAT, principal: "Alex" }] }, "allow.nats[0].machine"],
     ["a NATS actor without a machine pin", { nats: [{ kind: "actor", rootId: MOVED, name: "r", receive: [] }] }, "allow.nats[0].machine"],
     ["a duplicate actor id pin", { file: [{ kind: "actor", rootId: LEAD, name: "a", id: SUPERVISOR }, { kind: "actor", rootId: LEAD, name: "b", id: SUPERVISOR }] }, "allow.file[1]"],
     ["a machine pin in the file list", { file: [{ kind: "root", id: LEAD, machine: "x" }] }, "allow.file[0].machine"],
     ["a machine pin on the bridge machine", { nats: [{ kind: "root", id: MOVED, machine: BRIDGE }] }, "allow.nats[0].machine"],
-    ["a seat that may receive steer", { nats: [{ kind: "root", id: KATE_SEAT, principal: "Kate", machine: "kate-v2", receive: ["followUp", "steer"] }] }, "allow.nats[0].receive"],
+    ["a seat that may receive steer", { nats: [{ kind: "root", id: ALEX_SEAT, principal: "Alex", machine: "alex-v2", receive: ["followUp", "steer"] }] }, "allow.nats[0].receive"],
     ["a file seat that may receive ask", { file: [{ kind: "root", id: PAUL_SEAT, principal: "Paul", receive: ["ask"] }] }, "allow.file[0].receive"],
     ["a moved lead that may receive stop", { nats: [{ kind: "root", id: MOVED, machine: "lead-v2", receive: ["followUp", "stop"] }] }, "allow.nats[0].receive"],
     ["a file root that may receive setModel", { file: [{ kind: "root", id: LEAD, receive: ["setModel"] }] }, "allow.file[0].receive"],
@@ -152,36 +152,36 @@ describe("parseBridgeNatsAllowSection", () => {
 
 describe("org.json seat pins", () => {
   it("reads seats and every bound session, smarty-send style", () => {
-    expect(PINS.seats.get("Kate")).toBe(KATE_SEAT);
-    expect(PINS.bound.get(KATE_ROTATION)).toBe("Kate"); // keeper pin under a protected Herdr name
+    expect(PINS.seats.get("Alex")).toBe(ALEX_SEAT);
+    expect(PINS.bound.get(ALEX_ROTATION)).toBe("Alex"); // keeper pin under a protected Herdr name
     expect(PINS.bound.has(STRANGER)).toBe(false); // keeper pin under an unprotected name
   });
 
   it.each([
     ["no product owner", { ...ORG_JSON, productOwner: {} }],
     ["a product owner without a seat", { ...ORG_JSON, productOwner: { name: "Marisela" } }],
-    ["an incomplete orgInstance", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Kate", orgInstance: { herdrAgent: "org-kate", fabricSession: KATE_SEAT } }] }],
-    ["an upper-case session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Kate", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: KATE_SEAT.slice(8).toUpperCase() } }] }],
-    ["two principals sharing a session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Kate", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: PAUL_SEAT } }] }],
+    ["an incomplete orgInstance", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { herdrAgent: "org-alex", fabricSession: ALEX_SEAT } }] }],
+    ["an upper-case session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: ALEX_SEAT.slice(8).toUpperCase() } }] }],
+    ["two principals sharing a session", { ...ORG_JSON, principals: [ORG_JSON.principals[0], { name: "Alex", orgInstance: { ...ORG_JSON.principals[1]!.orgInstance, fabricSession: PAUL_SEAT } }] }],
     ["no principals", { ...ORG_JSON, principals: [] }],
   ])("fails closed on %s", (_name, doc) => {
     expect(() => readBridgeNatsSeatPins(doc)).toThrow(BridgeNatsSeatPinsError);
   });
 
   it("requires a seat entry to equal its principal's fabricSession exactly", () => {
-    const wrong = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: MOVED, principal: "Kate", machine: "kate-v2" }] }, { link: LINK, natsMachine: BRIDGE });
+    const wrong = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: MOVED, principal: "Alex", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
     expect(() => checkBridgeNatsSeatPins(wrong, PINS)).toThrow(/orgInstance.fabricSession/);
-    const unknown = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: KATE_SEAT, principal: "Marisela", machine: "kate-v2" }] }, { link: LINK, natsMachine: BRIDGE });
+    const unknown = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: ALEX_SEAT, principal: "Marisela", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
     expect(() => checkBridgeNatsSeatPins(unknown, PINS)).toThrow(/not a principal/);
   });
 
   it("refuses a principal's bound session listed without declaring the principal, rotation included", () => {
-    for (const id of [KATE_SEAT, KATE_ROTATION]) {
-      const undeclared = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id, machine: "kate-v2" }] }, { link: LINK, natsMachine: BRIDGE });
+    for (const id of [ALEX_SEAT, ALEX_ROTATION]) {
+      const undeclared = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id, machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
       expect(() => createBridgeNatsIdentityGate(undeclared, { pins: PINS })).toThrow(/bound org session/);
     }
     // A rotation can never be a declared seat either: the seat is the static fabricSession only.
-    const rotation = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: KATE_ROTATION, principal: "Kate", machine: "kate-v2" }] }, { link: LINK, natsMachine: BRIDGE });
+    const rotation = parseBridgeNatsAllowSection({ nats: [{ kind: "root", id: ALEX_ROTATION, principal: "Alex", machine: "alex-v2" }] }, { link: LINK, natsMachine: BRIDGE });
     expect(() => checkBridgeNatsSeatPins(rotation, PINS)).toThrow(/orgInstance.fabricSession/);
   });
 
@@ -246,9 +246,9 @@ describe("BridgeNatsIdentity: senders and targets come only from presence", () =
   });
 
   it("enforces a NATS machine pin", () => {
-    const moved = natsView([record("nats", { id: KATE_SEAT, machine: "elsewhere" })], false);
-    expect(refusal(gateAt().verifySender("nats", KATE_SEAT, moved, view("file", []), "elsewhere"))).toBe(BRIDGE_NATS_REFUSAL.senderUnverified);
-    expect(refusal(gateAt().verifyTarget("nats", KATE_SEAT, moved, view("file", [])))).toBe(BRIDGE_NATS_REFUSAL.targetUnavailable);
+    const moved = natsView([record("nats", { id: ALEX_SEAT, machine: "elsewhere" })], false);
+    expect(refusal(gateAt().verifySender("nats", ALEX_SEAT, moved, view("file", []), "elsewhere"))).toBe(BRIDGE_NATS_REFUSAL.senderUnverified);
+    expect(refusal(gateAt().verifyTarget("nats", ALEX_SEAT, moved, view("file", [])))).toBe(BRIDGE_NATS_REFUSAL.targetUnavailable);
   });
 
   it("verifies file senders only from native file presence", () => {
@@ -293,7 +293,7 @@ describe("BridgeNatsIdentity: senders and targets come only from presence", () =
     }, { link: LINK, natsMachine: BRIDGE }), { pins: PINS, clock: () => NOW });
     // The audit's F1 sequence: an unpinned NATS actor entry; a fresh, live record on its machine claims the
     // name of that actor but carries a principal's seat session as its id.
-    for (const forged of [KATE_SEAT, KATE_ROTATION, PAUL_SEAT, LEAD]) {
+    for (const forged of [ALEX_SEAT, ALEX_ROTATION, PAUL_SEAT, LEAD]) {
       const nats = natsView([record("nats", { id: MOVED, machine: "lead-v2" }),
         record("nats", { id: forged, kind: "actor", name: "worker", rootId: MOVED, ownerIdentityId: MOVED, machine: "lead-v2" })], false);
       expect(refusal(gate.verifySender("nats", forged, nats, view("file", []), "lead-v2"))).toBe(BRIDGE_NATS_REFUSAL.notAllowed);
@@ -334,7 +334,7 @@ describe("BridgeNatsIdentity.allow", () => {
       lead: identity(gate.verifySender("file", LEAD, fileView(), natsView())),
       supervisor: identity(gate.verifySender("file", SUPERVISOR, fileView(), natsView())),
       moved: identity(gate.verifyTarget("nats", MOVED, natsView(), fileView())),
-      kate: identity(gate.verifyTarget("nats", KATE_SEAT, natsView(), fileView())),
+      alex: identity(gate.verifyTarget("nats", ALEX_SEAT, natsView(), fileView())),
       movedSender: identity(gate.verifySender("nats", MOVED, natsView(), fileView(), "lead-v2")),
       leadTarget: identity(gate.verifyTarget("file", LEAD, fileView(), natsView())),
     };
@@ -349,16 +349,16 @@ describe("BridgeNatsIdentity.allow", () => {
   });
 
   it("refuses an operation outside either set; a seat never receives steer", () => {
-    const { gate, lead, moved, kate, movedSender, leadTarget } = pair();
+    const { gate, lead, moved, alex, movedSender, leadTarget } = pair();
     // Outside the destination class: refused before the entry lists are even consulted.
     expect(refusal(gate.allow({ direction: "toNats", sender: lead, target: moved, subject: { type: "control", operation: "stop" } })))
       .toBe(BRIDGE_NATS_REFUSAL.destinationClassRefused);
-    expect(refusal(gate.allow({ direction: "toNats", sender: lead, target: kate, subject: { type: "control", operation: "steer" } })))
+    expect(refusal(gate.allow({ direction: "toNats", sender: lead, target: alex, subject: { type: "control", operation: "steer" } })))
       .toBe(BRIDGE_NATS_REFUSAL.destinationClassRefused);
     // Inside the class but not in the sender's send list.
     expect(refusal(gate.allow({ direction: "toNats", sender: lead, target: moved, subject: { type: "control", operation: "ask" } })))
       .toBe(BRIDGE_NATS_REFUSAL.operationNotAllowed);
-    expect(gate.allow({ direction: "toNats", sender: lead, target: kate, subject: { type: "control", operation: "followUp" } }).ok).toBe(true);
+    expect(gate.allow({ direction: "toNats", sender: lead, target: alex, subject: { type: "control", operation: "followUp" } }).ok).toBe(true);
     expect(refusal(gate.allow({ direction: "toFile", sender: movedSender, target: leadTarget, subject: { type: "control", operation: "cancel" } })))
       .toBe(BRIDGE_NATS_REFUSAL.operationNotAllowed);
   });
@@ -419,14 +419,14 @@ describe("BridgeNatsIdentity.allow", () => {
     const subject = { type: "control", operation: "followUp" } as const;
     expect(gate.allow({ direction: "toNats", sender: lead, target: moved, subject, principal: { id: "herdr:paul", binding: "herdr-client" } }))
       .toMatchObject({ ok: true, principal: "carry" });
-    expect(gate.allow({ direction: "toNats", sender: lead, target: moved, subject, principal: { id: "herdr:kate", binding: "herdr-client" } }))
+    expect(gate.allow({ direction: "toNats", sender: lead, target: moved, subject, principal: { id: "herdr:alex", binding: "herdr-client" } }))
       .toMatchObject({ ok: true, principal: "strip" });
     expect(gate.allow({ direction: "toNats", sender: lead, target: moved, subject,
       principal: { id: "herdr:paul", binding: "forged" } as never })).toMatchObject({ ok: true, principal: "strip" });
   });
 
   it("routes topics file -> NATS only, to roots that list them; a native publisher never sends control", () => {
-    const { gate, lead, moved, kate, movedSender, leadTarget } = pair();
+    const { gate, lead, moved, alex, movedSender, leadTarget } = pair();
     const factory = { side: "file", native: true, fromId: "factory-host" } as const;
     const topic = (name: string) => ({ type: "topic", topic: name, kind: "pr.wake" } as const);
     expect(gate.allow({ direction: "toNats", sender: factory, target: moved, subject: topic("fleet.work.pi-fabric.15310") }).ok).toBe(true);
@@ -436,7 +436,7 @@ describe("BridgeNatsIdentity.allow", () => {
     for (const name of ["fleet.work", "fleet.workx", "ops.owner.x", "github.pull"]) {
       expect(refusal(gate.allow({ direction: "toNats", sender: factory, target: moved, subject: topic(name) }))).toBe(BRIDGE_NATS_REFUSAL.topicNotAllowed);
     }
-    expect(refusal(gate.allow({ direction: "toNats", sender: factory, target: kate, subject: topic("ops.owner") }))).toBe(BRIDGE_NATS_REFUSAL.topicNotAllowed);
+    expect(refusal(gate.allow({ direction: "toNats", sender: factory, target: alex, subject: topic("ops.owner") }))).toBe(BRIDGE_NATS_REFUSAL.topicNotAllowed);
     expect(refusal(gate.allow({ direction: "toFile", sender: movedSender, target: leadTarget, subject: topic("ops.owner") }))).toBe(BRIDGE_NATS_REFUSAL.topicNotAllowed);
     expect(refusal(gate.allow({ direction: "toNats", sender: factory, target: moved, subject: { type: "control", operation: "followUp" } })))
       .toBe(BRIDGE_NATS_REFUSAL.notAllowed);
@@ -458,7 +458,7 @@ describe("BridgeNatsIdentity.verifyAck", () => {
     const gate = gateAt();
     expect(gate.verifyAck(claim(), ack)).toEqual({ ok: true });
     for (const bad of [{ sourceMachine: "other-v2" }, { bodyDigest: "e".repeat(64) }, { eventId: "ack:bnf1-other" },
-      { fromId: STRANGER }, { commandId: "orig" }, { targetId: KATE_SEAT }, { side: "file" as const }]) {
+      { fromId: STRANGER }, { commandId: "orig" }, { targetId: ALEX_SEAT }, { side: "file" as const }]) {
       expect(refusal(gate.verifyAck(claim(), { ...ack, ...bad }))).toBe(BRIDGE_NATS_REFUSAL.ackUnbound);
     }
   });
@@ -478,7 +478,7 @@ describe("bridgeNatsDryRun", () => {
     const report = bridgeNatsDryRun(gateAt(), { file: fileView(), nats: natsView() }, NOW);
     expect(report).toMatchObject({ v: 1, link: LINK, natsMachine: BRIDGE, live: 5, refused: 0 });
     expect(report.rows.find(row => row.key === `actor:${LEAD}/supervisor`)).toMatchObject({ status: "live", id: SUPERVISOR, mirrorTo: "nats" });
-    expect(report.rows.find(row => row.key === KATE_SEAT)).toMatchObject({ status: "live", machine: "kate-v2", principal: "Kate", mirrorTo: "file" });
+    expect(report.rows.find(row => row.key === ALEX_SEAT)).toMatchObject({ status: "live", machine: "alex-v2", principal: "Alex", mirrorTo: "file" });
     const down = bridgeNatsDryRun(gateAt(), { file: fileView(), nats: natsView([record("nats", { id: MOVED, machine: "other-v2" })]) }, NOW);
     expect(down.rows.find(row => row.key === MOVED)).toMatchObject({ status: BRIDGE_NATS_REFUSAL.ambiguous });
   });

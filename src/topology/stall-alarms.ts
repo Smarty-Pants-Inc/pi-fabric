@@ -532,7 +532,7 @@ const PROVIDER_DEAD_ALARM_BATCH = 50;
  */
 /**
  * pi-fabric#939 P2-b: the one recipient of the agent-admission alarm. An owner alarm is never published without one,
- * and never to a name ("org", "org-kate"): only an exact `session:<uuid>` address. The configured owner identity
+ * and never to a name ("org", "org-alex"): only an exact `session:<uuid>` address. The configured owner identity
  * first, else this Main's own session id (the manager's owner); undefined means log locally and skip the publish.
  */
 const SESSION_ADDRESS = /^session:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

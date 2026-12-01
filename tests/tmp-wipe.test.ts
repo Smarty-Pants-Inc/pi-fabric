@@ -7,7 +7,7 @@ afterEach(() => vi.unstubAllEnvs());
 // smarty-dev#1998: two fleet-wide /tmp wipes on 2026-09-29, then the forms the rule refuses and
 // the deletes of an agent's own exact paths it must still allow.
 const refused: Array<[string, string]> = [
-  ["incident 10:32Z: a Playful lane, verbatim", `rm -rf /tmp/tmp.*`],
+  ["incident 10:32Z: a Example Co lane, verbatim", `rm -rf /tmp/tmp.*`],
   ["incident 05:33Z style: find over /tmp/tmp.* with -exec rm", `find /tmp/tmp.* -maxdepth 1 \\( -name c.md -o -name body.md \\) -exec rm -rf {} +`],
   ["incident 05:33Z style: find /tmp -name 'tmp.*' -exec rm", `find /tmp -maxdepth 1 -name 'tmp.*' -mmin -120 -exec rm -rf {} \\;`],
   ["incident 05:33Z style: a loop over matched dirs", `for d in /tmp/tmp.*; do [ -e "$d/c.md" ] && rm -rf "$d"; done`],

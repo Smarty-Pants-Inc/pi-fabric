@@ -1,4 +1,4 @@
-// Keep: Playful reviewer stayed DIRECTORY_NOT_READY for 26.8h on a verified connection.
+// Keep: Example Co reviewer stayed DIRECTORY_NOT_READY for 26.8h on a verified connection.
 // Inject only a watch lifecycle fault; snapshots, rows and subsequent updates cross a real broker.
 // Expected-skip: no nats-server executable; NATS_AUTH_REQUIRED=1 makes this fatal.
 import { createHash } from "node:crypto";

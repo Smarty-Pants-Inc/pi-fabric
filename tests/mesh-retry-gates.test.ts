@@ -237,7 +237,7 @@ it("actor preparation cause chains keep pending/snapshot work automatically retr
     const agents = {
       config: DEFAULT_FABRIC_CONFIG.agents, resolveKernel: () => undefined, defaultModel: () => undefined,
       resolveModelReasonPolicy: vi.fn(() => ({ model: undefined, thinking: undefined, fallback: false })),
-      actorArchiveSources: () => new Map(), run: vi.fn(),
+      actorArchiveSources: () => new Map(), actorArchiveSource: () => undefined, run: vi.fn(),
     } as unknown as AgentManager;
     const prepare = vi.fn(async () => { throw new Error("recorded custody refusal", { cause: error }); });
     const actors = new ActorManager("retry-gates", identity, new RecordedStore(root, 65_536, 100),

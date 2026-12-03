@@ -38,7 +38,7 @@ const resolveModelReasonPolicy = (
 function openDirectory(mesh: MeshStore, actorRoots: { project: string; session: string }) {
   const run = vi.fn(() => { throw new Error("A worker may not run in this safe native projection suite"); });
   const agents = { config: DEFAULT_FABRIC_CONFIG.agents, resolveKernel: () => undefined, defaultModel: () => undefined,
-    assertModelAllowed, resolveModelReasonPolicy, actorArchiveSources: () => new Map(), run, close: async () => {} } as unknown as AgentManager;
+    assertModelAllowed, resolveModelReasonPolicy, actorArchiveSources: () => new Map(), actorArchiveSource: () => undefined, run, close: async () => {} } as unknown as AgentManager;
   const directory = new ActorDirectory(["native-main", identity, mesh, DEFAULT_FABRIC_CONFIG.mesh, agents, () => {}, {
     persistent: true, rootId: identity.id, claimResidency: "session", releasePaused: true,
     canConsumeMesh: () => false, meshRetentionSweepPath: false, reapDeadSessionPresence: false,

@@ -5340,20 +5340,32 @@ export class AgentManager {
     } catch { /* warning only: the launch proceeds on its old TMPDIR */ }
     return "tmpdir: short private TMPDIR unavailable (diagnostic failed); child launched on " + path.join(this.#runRoot, id, "tmp") + " and bash may be refused by the fleet guard";
   }
+  /** Observe one candidate under this host's run root; archive custody still rechecks it. */
+  actorArchiveSource(actorId: string, sessionFile: string, runId: string): string | undefined {
+    if (!ownedStat(this.#runRoot)?.isDirectory()) return undefined;
+    return this.#actorArchiveSource(actorId, sessionFile, runId);
+  }
+
+  #actorArchiveSource(actorId: string, sessionFile: string, runId: string): string | undefined {
+    if (!/^[a-f0-9]{32}$/.test(runId)) return undefined;
+    const directory = path.join(this.#runRoot, runId);
+    const file = path.join(directory, ACTOR_RUN_ARCHIVE_PENDING_FILE);
+    if (!ownedStat(directory)?.isDirectory() || !ownedStat(file)?.isFile()) return undefined;
+    try {
+      if (fs.statSync(file).size > 4096) return undefined;
+      const marker = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (marker.format === 1 && marker.runId === runId && marker.actorId === actorId && marker.sessionFile === sessionFile) return directory;
+    } catch { /* Unreadable custody stays a collection veto, never authority. */ }
+    return undefined;
+  }
+
   /** Recover only this actor's fenced sources under the configured host run root. */
   actorArchiveSources(actorId: string, sessionFile: string): Map<string, string> {
     const sources = new Map<string, string>();
     if (!ownedStat(this.#runRoot)?.isDirectory()) return sources;
     for (const runId of fs.readdirSync(this.#runRoot)) {
-      if (!/^[a-f0-9]{32}$/.test(runId)) continue;
-      const directory = path.join(this.#runRoot, runId);
-      const file = path.join(directory, ACTOR_RUN_ARCHIVE_PENDING_FILE);
-      if (!ownedStat(directory)?.isDirectory() || !ownedStat(file)?.isFile()) continue;
-      try {
-        if (fs.statSync(file).size > 4096) continue;
-        const marker = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (marker.format === 1 && marker.runId === runId && marker.actorId === actorId && marker.sessionFile === sessionFile) sources.set(runId, directory);
-      } catch { /* Unreadable custody stays a collection veto, never authority. */ }
+      const directory = this.#actorArchiveSource(actorId, sessionFile, runId);
+      if (directory) sources.set(runId, directory);
     }
     return sources;
   }

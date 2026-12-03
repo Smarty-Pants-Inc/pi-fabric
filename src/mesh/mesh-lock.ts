@@ -557,14 +557,15 @@ export class MeshLock {
               code: "FABRIC_MESH_LOCK_OWNERSHIP_LOST",
             });
             try {
-              const directory = fs.lstatSync(this.#lockPath);
+              // NTFS IDs are 64-bit: Number stats can alias a recoverer's replacement.
+              const directory = fs.lstatSync(this.#lockPath, { bigint: true });
               fs.writeFileSync(ownerPath, ownerRecord, {
                 encoding: "utf8", flag: "wx", mode: 0o600,
               });
               // The exclusive create may itself have paused with an open descriptor to a
               // recovered directory. Prove publication still belongs to the canonical lock
               // before entering the critical section; never clean a successor on failure.
-              const current = fs.lstatSync(this.#lockPath);
+              const current = fs.lstatSync(this.#lockPath, { bigint: true });
               if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
                 fs.readFileSync(ownerPath, "utf8") !== ownerRecord) throw ownershipLost();
             } catch (error) {
@@ -715,7 +716,8 @@ export class MeshLock {
     delete note.verdict; delete note.namespace; delete note.token; // describes the CURRENT holder only
     let pin: { unchanged(): boolean; close(): void } | undefined;
     try {
-      const stat = fs.lstatSync(this.#lockPath);
+      // Exact IDs also keep distinct retained recovery fences distinct on NTFS.
+      const stat = fs.lstatSync(this.#lockPath, { bigint: true });
       if (!stat.isDirectory()) return false;
       const readOwner = (): string | undefined => {
         try { return fs.readFileSync(ownerPath, "utf8"); }
@@ -724,10 +726,10 @@ export class MeshLock {
       const owner = readOwner();
       if (expected && owner !== expected.owner) return false;
       if (owner === undefined) {
-        if (Date.now() - stat.mtimeMs <= this.#staleLockMs) return false;
-        const current = fs.lstatSync(this.#lockPath);
+        if (Date.now() - Number(stat.mtimeNs) / 1e6 <= this.#staleLockMs) return false;
+        const current = fs.lstatSync(this.#lockPath, { bigint: true });
         if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino ||
-          current.mtimeMs !== stat.mtimeMs || readOwner() !== undefined) return false;
+          current.mtimeNs !== stat.mtimeNs || readOwner() !== undefined) return false;
         // Native emptiness is the final fence, including against an initializer that
         // publishes and enters while this recoverer is paused at the removal syscall.
         // ponytail (smarty-dev#8907): atomic rmdir, not verifiedRemove. It removes only an EMPTY directory, so a
@@ -758,12 +760,12 @@ export class MeshLock {
         // timestamp. A backdated mtime must not make a freshly opened initializer immediately reclaimable.
         // A recognizable live PID is still not death evidence, even in a malformed receipt.
         if (validPid && processAlive(pid)) return false;
-        if (Date.now() - Math.max(stat.ctimeMs, stat.mtimeMs) <= this.#staleLockMs) return false;
+        if (Date.now() - Math.max(Number(stat.ctimeNs) / 1e6, Number(stat.mtimeNs) / 1e6) <= this.#staleLockMs) return false;
         const entries = fs.readdirSync(this.#lockPath);
         if (entries.length !== 1 || entries[0] !== "owner") return false;
-        const current = fs.lstatSync(this.#lockPath);
+        const current = fs.lstatSync(this.#lockPath, { bigint: true });
         if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino ||
-          current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs || readOwner() !== owner) return false;
+          current.mtimeNs !== stat.mtimeNs || current.ctimeNs !== stat.ctimeNs || readOwner() !== owner) return false;
         const fence = `${this.#lockPath}.dead.${createHash("sha256").update(`${stat.dev}:${stat.ino}:empty-owner`).digest("hex")}`;
         // Keep the complete directory, including the empty/torn owner. Its nonempty deterministic receipt
         // fences a paused fellow recoverer: after the first rename, it cannot rename a successor over it.
@@ -810,7 +812,7 @@ export class MeshLock {
         if (Date.now() >= deadline || !actualStart || actualStart === recordedStart) return false;
       }
       const unchanged = (): boolean => {
-        const current = fs.lstatSync(this.#lockPath);
+        const current = fs.lstatSync(this.#lockPath, { bigint: true });
         return current.isDirectory() && current.dev === stat.dev && current.ino === stat.ino && readOwner() === owner;
       };
       if (!unchanged()) return false;

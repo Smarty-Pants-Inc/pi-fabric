@@ -264,7 +264,7 @@ export class EventLog {
    * past each other, and all but the first scanned the whole log again (smarty-dev#557).
    */
   #readHints: {
-    generation: number; inode: number;
+    generation: number; identity: string;
     lines: Array<{ sequence: number; offset: number }>;
     /** LRU boundaries of readers paused behind the recent-line window (e.g. steer grace). */
     anchors: Map<number, { sequence: number; offset: number }>;
@@ -527,38 +527,39 @@ export class EventLog {
    * Windows needs the same file barrier, not an unsupported directory-fsync assumption. */
   #cleanupReceiptIntent(event: MeshEvent, intentPath: string): Promise<void> {
     return this.#lock.withLock(() => {
-      const sameInode = (left: fs.Stats, right: fs.Stats): boolean =>
+      // Keep the full NTFS file ID: equal Number stats do not establish inode identity.
+      const sameInode = (left: fs.BigIntStats, right: fs.BigIntStats): boolean =>
         left.dev === right.dev && left.ino === right.ino;
       try {
-        const intentIdentity = fs.lstatSync(intentPath);
+        const intentIdentity = fs.lstatSync(intentPath, { bigint: true });
         if (!intentIdentity.isFile()) return;
         const intentText = fs.readFileSync(intentPath, "utf8");
-        if (!sameInode(intentIdentity, fs.lstatSync(intentPath))) return;
+        if (!sameInode(intentIdentity, fs.lstatSync(intentPath, { bigint: true }))) return;
         const intent = JSON.parse(intentText) as MeshDedupeIntent;
         if (intent.dedupeKey !== event.dedupeKey || intent.eventId !== event.id ||
             intent.reservedSequence !== event.sequence) return;
         const receiptPath = this.#dedupePath(intent.dedupeKey, ".json");
-        const receiptIdentity = fs.lstatSync(receiptPath);
+        const receiptIdentity = fs.lstatSync(receiptPath, { bigint: true });
         if (!receiptIdentity.isFile()) return;
         // Open only once: validation and fsync must refer to this exact inode, never a
         // second pathname lookup's descriptor. A replaced receipt is never fsynced here.
         const fd = fs.openSync(receiptPath, process.platform === "win32" ? "r+" : "r");
         try {
-          const sameReceipt = (stat: fs.Stats): boolean => stat.isFile() &&
+          const sameReceipt = (stat: fs.BigIntStats): boolean => stat.isFile() &&
             sameInode(receiptIdentity, stat) && stat.size === receiptIdentity.size;
-          if (!sameReceipt(fs.fstatSync(fd))) return;
+          if (!sameReceipt(fs.fstatSync(fd, { bigint: true }))) return;
           const text = fs.readFileSync(fd, "utf8");
           const current = JSON.parse(text) as MeshEvent;
           if (current.dedupeKey !== intent.dedupeKey || current.id !== event.id ||
-              current.sequence !== event.sequence || Buffer.byteLength(text, "utf8") !== receiptIdentity.size) return;
+              current.sequence !== event.sequence || BigInt(Buffer.byteLength(text, "utf8")) !== receiptIdentity.size) return;
           // Size alone cannot detect an in-place rewrite. Reread at offset zero on the
           // pinned descriptor, and also check that its pathname still names that inode.
           const unchanged = (): boolean => {
-            if (!sameReceipt(fs.fstatSync(fd))) return false;
-            const bytes = Buffer.allocUnsafe(receiptIdentity.size);
+            if (!sameReceipt(fs.fstatSync(fd, { bigint: true }))) return false;
+            const bytes = Buffer.allocUnsafe(Buffer.byteLength(text, "utf8"));
             return fs.readSync(fd, bytes, 0, bytes.length, 0) === bytes.length &&
-              bytes.equals(Buffer.from(text, "utf8")) && sameReceipt(fs.fstatSync(fd)) &&
-              sameReceipt(fs.lstatSync(receiptPath));
+              bytes.equals(Buffer.from(text, "utf8")) && sameReceipt(fs.fstatSync(fd, { bigint: true })) &&
+              sameReceipt(fs.lstatSync(receiptPath, { bigint: true }));
           };
           if (!unchanged()) return;
           fs.fsyncSync(fd);
@@ -567,10 +568,10 @@ export class EventLog {
         } finally { fs.closeSync(fd); }
         // Close before unlink (Windows delete semantics). Recheck after that close too:
         // neither a replacement receipt nor a replacement reservation authorizes cleanup.
-        const namedReceipt = fs.lstatSync(receiptPath);
+        const namedReceipt = fs.lstatSync(receiptPath, { bigint: true });
         if (!sameInode(receiptIdentity, namedReceipt) || namedReceipt.size !== receiptIdentity.size ||
             fs.readFileSync(intentPath, "utf8") !== intentText) return;
-        const namedIntent = fs.lstatSync(intentPath);
+        const namedIntent = fs.lstatSync(intentPath, { bigint: true });
         if (!sameInode(intentIdentity, namedIntent)) return;
         this.#removeDedupeIntent(intentPath);
       } catch (error) { if (errorCode(error) !== "ENOENT") throw error; }
@@ -1243,9 +1244,9 @@ export class EventLog {
         return head.last?.sequence ?? this.#readCommittedSequence(cost);
       },
       generation: cost => this.#readGeneration(cost),
-      hint: (after, generation, inode) => {
+      hint: (after, generation, identity) => {
         const cached = this.#readHints;
-        if (cached?.generation !== generation || cached.inode !== inode) return undefined;
+        if (cached?.generation !== generation || cached.identity !== identity) return undefined;
         let boundary: RecoveryHint | undefined;
         for (const hint of [...cached.lines, ...cached.anchors.values()]) {
           if (hint.sequence <= after && (!boundary || hint.sequence > boundary.sequence)) boundary = hint;
@@ -1253,8 +1254,8 @@ export class EventLog {
         // The asynchronous reader validates size, inode, generation and the ending byte.
         return boundary;
       },
-      remember: (after, generation, inode, scanned, boundary) => {
-        const cached = this.#readHints?.generation === generation && this.#readHints.inode === inode ? this.#readHints : undefined;
+      remember: (after, generation, identity, scanned, boundary) => {
+        const cached = this.#readHints?.generation === generation && this.#readHints.identity === identity ? this.#readHints : undefined;
         const anchors = cached?.anchors ?? new Map<number, RecoveryHint>();
         if (boundary) {
           anchors.delete(after);
@@ -1264,7 +1265,7 @@ export class EventLog {
         if (!scanned.length && !boundary) return;
         const lines = new Map((cached?.lines ?? []).map(hint => [hint.sequence, hint.offset]));
         for (const hint of scanned) lines.set(hint.sequence, hint.offset);
-        this.#readHints = { generation, inode, anchors,
+        this.#readHints = { generation, identity, anchors,
           lines: [...lines].sort((left, right) => left[0] - right[0]).slice(-READ_HINT_LINES)
             .map(([sequence, offset]) => ({ sequence, offset })) };
       },
@@ -1351,8 +1352,8 @@ export class EventLog {
   #archiveForReadAfter(after: number): MeshArchive | undefined {
     let identity: string;
     try {
-      const stat = fs.statSync(this.#eventsPath);
-      identity = `${this.#readGeneration()}:${stat.ino}`;
+      const stat = fs.statSync(this.#eventsPath, { bigint: true });
+      identity = `${this.#readGeneration()}:${stat.dev}:${stat.ino}`;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return undefined;
       throw error;
@@ -1659,15 +1660,16 @@ export class EventLog {
     let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(this.#eventsPath, "r");
-      const stat = fs.fstatSync(descriptor);
-      const size = stat.size;
+      const stat = fs.fstatSync(descriptor, { bigint: true });
+      const size = Number(stat.size);
+      const identity = `${stat.dev}:${stat.ino}`;
       const events: MeshEvent[] = [];
       // Sequences rise in log order (appends run under the lock), so every line before the
       // hint has a sequence at or below it and cannot match a read after it. Without this,
       // each read scanned the whole log (tens of MB on the fleet) from the start
       // (smarty-dev#557). A rotated log is a new file and generation, and the hint must end a line.
       const generation = this.#readGeneration();
-      const cached = this.#readHints?.generation === generation && this.#readHints.inode === stat.ino
+      const cached = this.#readHints?.generation === generation && this.#readHints.identity === identity
         ? this.#readHints : undefined;
       const hints = cached?.lines ?? [];
       const anchors = cached?.anchors ?? new Map<number, { sequence: number; offset: number }>();
@@ -1754,7 +1756,7 @@ export class EventLog {
         for (const line of scanned) lines.set(line.sequence, line.offset);
         this.#readHints = {
           generation,
-          inode: stat.ino,
+          identity,
           anchors,
           lines: [...lines].sort((left, right) => left[0] - right[0]).slice(-READ_HINT_LINES)
             .map(([sequence, offset]) => ({ sequence, offset })),

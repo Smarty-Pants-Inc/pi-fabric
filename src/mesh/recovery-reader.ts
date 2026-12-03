@@ -55,8 +55,8 @@ export interface RecoveryReaderAccess {
   // Recovery-only optional attempt sink; ordinary consumers need not supply one.
   horizon(cost?: RecoveryReadCost): number;
   generation(cost?: RecoveryReadCost): number;
-  hint(after: number, generation: number, inode: number): RecoveryHint | undefined;
-  remember(after: number, generation: number, inode: number, lines: RecoveryHint[], boundary?: RecoveryHint): void;
+  hint(after: number, generation: number, identity: string): RecoveryHint | undefined;
+  remember(after: number, generation: number, identity: string, lines: RecoveryHint[], boundary?: RecoveryHint): void;
 }
 
 type MaybeAsync<T> = T | Promise<T>;
@@ -66,7 +66,7 @@ interface Source {
   kind: "archive" | "live" | "probe";
   order: number;
   quantum: number;
-  identity?: { dev: number; ino: number };
+  identity?: string;
   generation?: number;
   requiredEnd: number;
   physical: number;
@@ -245,7 +245,7 @@ export class RecoveryReader {
       work.check();
       for (const source of work.used) {
         if (source.kind === "live" && source.identity && source.generation !== undefined) {
-          this.access.remember(source.hintAfter!, source.generation, source.identity.ino, source.hints, source.boundary);
+          this.access.remember(source.hintAfter!, source.generation, source.identity, source.hints, source.boundary);
         }
         const pause = work.checkpoint(1);
         if (pause) await work.wait(() => pause);
@@ -339,20 +339,20 @@ export class RecoveryReader {
     return this.access.generation(work.cost);
   }
 
-  #assertStat(source: Source, stat: fs.Stats): void {
-    if (source.identity && (source.identity.dev !== stat.dev || source.identity.ino !== stat.ino)) throw changed();
+  #assertStat(source: Source, stat: fs.BigIntStats): void {
+    if (source.identity && source.identity !== `${stat.dev}:${stat.ino}`) throw changed();
     // A proven above-H/torn suffix may be cut back. Unclassified read-ahead may not vanish
     // and then masquerade as positive EOF, even when no visible line needed those bytes yet.
-    if (stat.size < Math.max(source.requiredEnd, source.stopped ? 0 : Math.max(source.physical, source.observedEnd))) throw changed();
+    if (stat.size < BigInt(Math.max(source.requiredEnd, source.stopped ? 0 : Math.max(source.physical, source.observedEnd)))) throw changed();
   }
 
-  async #validate(source: Source, work: Work): Promise<fs.Stats | undefined> {
+  async #validate(source: Source, work: Work): Promise<fs.BigIntStats | undefined> {
     work.check();
     if (!source.identity) return;
     work.used.add(source);
     const stat = await work.io(() => {
       work.cost.sourceValidationCalls++;
-      return fs.promises.stat(source.file);
+      return fs.promises.stat(source.file, { bigint: true });
     });
     this.#assertStat(source, stat);
     if (source.generation !== undefined && this.#generation(work) !== source.generation) throw changed();
@@ -369,17 +369,18 @@ export class RecoveryReader {
         // Capture custody before io's post-await cancellation check can throw.
         handle = opened;
       }));
-      const stat = await work.io(() => handle!.stat());
+      const stat = await work.io(() => handle!.stat({ bigint: true }));
       this.#assertStat(source, stat);
-      source.identity ??= { dev: stat.dev, ino: stat.ino };
-      source.observedEnd = Math.max(source.observedEnd, stat.size);
+      source.identity ??= `${stat.dev}:${stat.ino}`;
+      const size = Number(stat.size);
+      source.observedEnd = Math.max(source.observedEnd, size);
       work.used.add(source);
       if (source.kind !== "archive") {
         const generation = this.#generation(work);
         if (source.generation !== undefined && source.generation !== generation) throw changed();
         if (source.generation === undefined && source.hintAfter !== undefined) {
-          const hint = this.access.hint(source.hintAfter, generation, stat.ino);
-          if (hint && hint.offset > 0 && hint.offset <= stat.size) {
+          const hint = this.access.hint(source.hintAfter, generation, source.identity);
+          if (hint && hint.offset > 0 && hint.offset <= size) {
             const byte = Buffer.allocUnsafe(1);
             const result = await work.io(() => {
               work.cost.probeReadCalls++;
@@ -394,12 +395,12 @@ export class RecoveryReader {
         }
         source.generation = generation;
       }
-      let end = Math.min(stat.size, source.limit ?? Infinity);
+      let end = Math.min(size, source.limit ?? Infinity);
       if (source.physical >= end) {
         const current = await work.wait(() => this.#validate(source, work));
-        end = Math.min(current!.size, source.limit ?? Infinity);
+        end = Math.min(Number(current!.size), source.limit ?? Infinity);
         if (source.physical >= end) return false;
-        source.observedEnd = Math.max(source.observedEnd, current!.size);
+        source.observedEnd = Math.max(source.observedEnd, Number(current!.size));
       }
       const bytes = Buffer.allocUnsafe(Math.min(source.quantum, end - source.physical));
       const result = await work.io(() => {
@@ -409,7 +410,7 @@ export class RecoveryReader {
       if (result.bytesRead === 0) {
         // Zero before an observed end is not EOF. Revalidate, then fail without publishing
         // coverage; a disappearing unclassified suffix cannot turn this into successful done.
-        this.#assertStat(source, await work.io(() => handle!.stat()));
+        this.#assertStat(source, await work.io(() => handle!.stat({ bigint: true })));
         await work.wait(() => this.#validate(source, work));
         throw new Error("Mesh recovery read made no progress before the observed end");
       }
@@ -417,7 +418,7 @@ export class RecoveryReader {
       source.physical += result.bytesRead;
       source.chunk = bytes.subarray(0, result.bytesRead);
       source.chunkOffset = 0;
-      this.#assertStat(source, await work.io(() => handle!.stat()));
+      this.#assertStat(source, await work.io(() => handle!.stat({ bigint: true })));
       // Compare the open inode with the current path after every refill (including renames).
       await work.wait(() => this.#validate(source, work));
       return true;

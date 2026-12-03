@@ -45,8 +45,8 @@ if (role === "initializer") {
       armed = false;
       // Recovery has acquired the empty successor. Join the original's rejected
       // publication/cleanup before attempting our own exclusive owner create.
-      const stat = fs.lstatSync(lock);
-      replacement = { dev: stat.dev, ino: stat.ino };
+      const stat = fs.lstatSync(lock, { bigint: true });
+      replacement = { dev: String(stat.dev), ino: String(stat.ino) };
       write(path.join(root, "initializer.go"), "");
       wait(path.join(root, "initializer.finished"));
     }
@@ -87,8 +87,8 @@ const store = new MeshStore(root, 65536, 100, { lockTimeoutMs: 1_000 });
 const result = await store.exclusive(() => {
   ran = true;
   if (role === "initializer") {
-    const stat = fs.lstatSync(lock);
-    write(path.join(root, "initializer.entered"), JSON.stringify({ owner: fs.readFileSync(ownerPath, "utf8"), ino: stat.ino, dev: stat.dev }));
+    const stat = fs.lstatSync(lock, { bigint: true });
+    write(path.join(root, "initializer.entered"), JSON.stringify({ owner: fs.readFileSync(ownerPath, "utf8"), ino: String(stat.ino), dev: String(stat.dev) }));
     wait(path.join(root, "initializer.release"));
   }
 }).catch(error => error);

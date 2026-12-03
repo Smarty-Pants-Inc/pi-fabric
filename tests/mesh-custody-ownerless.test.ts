@@ -19,7 +19,7 @@ const setup = () => {
   return { root, lock, owner: path.join(lock, "owner") };
 };
 const options = { hostQualified: true, ownIncarnation: undefined };
-const deadIdentity = (lock: string, inode: { dev: number; ino: number }) =>
+const deadIdentity = (lock: string, inode: { dev: bigint; ino: bigint }) =>
   `${lock}.dead.${createHash("sha256").update(`${inode.dev}:${inode.ino}:`).digest("hex")}`;
 afterEach(() => {
   vi.restoreAllMocks();
@@ -110,17 +110,17 @@ describe("host-qualified custody during ownerless release", () => {
     if (owner !== undefined) fs.writeFileSync(s.owner, owner);
     const old = new Date(Date.now() - CUSTODY_LOCK_STALE_MS - 5_000);
     fs.utimesSync(s.lock, old, old);
-    const inode = fs.lstatSync(s.lock), dead = deadIdentity(s.lock, inode);
+    const inode = fs.lstatSync(s.lock, { bigint: true }), dead = deadIdentity(s.lock, inode);
     const alarm = vi.spyOn(console, "warn").mockImplementation(() => {}), kill = vi.spyOn(process, "kill");
     const release = await acquireMeshCustodyLock(s.root, 0, options);
     try {
-      expect(fs.lstatSync(dead)).toMatchObject({ dev: inode.dev, ino: inode.ino });
+      expect(fs.lstatSync(dead, { bigint: true })).toMatchObject({ dev: inode.dev, ino: inode.ino });
       // Missing-owner recovery seals the original inode with an empty owner before quarantine.
       expect(fs.readdirSync(dead)).toEqual(["owner"]);
       expect(fs.readFileSync(path.join(dead, "owner"), "utf8")).toBe("");
       if (owner !== undefined) expect(fs.readFileSync(path.join(dead, "owner"), "utf8")).toBe(owner);
       expect(fs.readFileSync(s.owner, "utf8")).not.toBe(owner);
-      expect(fs.lstatSync(s.lock)).not.toMatchObject({ dev: inode.dev, ino: inode.ino });
+      expect(fs.lstatSync(s.lock, { bigint: true })).not.toMatchObject({ dev: inode.dev, ino: inode.ino });
       expect(fs.readdirSync(s.root).sort()).toEqual([path.basename(s.lock), path.basename(dead)].sort());
       expect(alarm).not.toHaveBeenCalled();
       expect(kill).not.toHaveBeenCalled();
@@ -184,12 +184,12 @@ describe("host-qualified custody during ownerless release", () => {
     const s = setup(); fs.mkdirSync(s.lock);
     const old = new Date(Date.now() - CUSTODY_LOCK_STALE_MS - 5_000);
     fs.utimesSync(s.lock, old, old);
-    const inode = fs.lstatSync(s.lock), dead = deadIdentity(s.lock, inode);
+    const inode = fs.lstatSync(s.lock, { bigint: true }), dead = deadIdentity(s.lock, inode);
     const rename = fs.renameSync;
     let interposed = false, renameError: unknown;
     let first: Promise<{ release: () => void } | { error: unknown }> | undefined;
     let second: Promise<{ release: () => void } | { error: unknown }> | undefined;
-    let successor: fs.Stats | undefined, successorOwner: string | undefined;
+    let successor: fs.BigIntStats | undefined, successorOwner: string | undefined;
     vi.spyOn(fs, "renameSync").mockImplementation((...args: Parameters<typeof fs.renameSync>) => {
       if (!interposed && String(args[0]) === s.lock && String(args[1]) === dead) {
         // A has finished its seal/inode checks but has not executed its final rename.
@@ -199,7 +199,7 @@ describe("host-qualified custody during ownerless release", () => {
         // Explicit ownIncarnation: undefined in options avoids setup awaits: real acquirer B
         // publishes and pins complete successor Y synchronously. Never alter Y's owner.
         second = acquireMeshCustodyLock(s.root, 0, options).then(release => ({ release }), error => ({ error }));
-        successor = fs.lstatSync(s.lock);
+        successor = fs.lstatSync(s.lock, { bigint: true });
         successorOwner = fs.readFileSync(s.owner, "utf8");
         // Resume A's actual syscall against Y; the retained nonempty X fence must reject it.
         try { return rename(...args); }
@@ -221,9 +221,9 @@ describe("host-qualified custody during ownerless release", () => {
       expect(firstOutcome).toHaveProperty("error");
       if ("error" in firstOutcome) expect(firstOutcome.error).toBeInstanceOf(MeshLockTimeoutError);
       expect(renameError).toMatchObject({ code: expect.stringMatching(/^(ENOTEMPTY|EEXIST)$/) });
-      expect(fs.lstatSync(s.lock)).toMatchObject({ dev: successor!.dev, ino: successor!.ino });
+      expect(fs.lstatSync(s.lock, { bigint: true })).toMatchObject({ dev: successor!.dev, ino: successor!.ino });
       expect(fs.readFileSync(s.owner, "utf8")).toBe(successorOwner);
-      expect(fs.lstatSync(dead)).toMatchObject({ dev: inode.dev, ino: inode.ino });
+      expect(fs.lstatSync(dead, { bigint: true })).toMatchObject({ dev: inode.dev, ino: inode.ino });
       expect(fs.readdirSync(dead)).toEqual(["owner"]);
       expect(fs.readFileSync(path.join(dead, "owner"), "utf8")).toBe("");
       expect(alarm).not.toHaveBeenCalled();

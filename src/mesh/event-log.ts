@@ -264,7 +264,7 @@ export class EventLog {
    * past each other, and all but the first scanned the whole log again (smarty-dev#557).
    */
   #readHints: {
-    generation: number; inode: number;
+    generation: number; identity: string;
     lines: Array<{ sequence: number; offset: number }>;
     /** LRU boundaries of readers paused behind the recent-line window (e.g. steer grace). */
     anchors: Map<number, { sequence: number; offset: number }>;
@@ -1244,9 +1244,9 @@ export class EventLog {
         return head.last?.sequence ?? this.#readCommittedSequence(cost);
       },
       generation: cost => this.#readGeneration(cost),
-      hint: (after, generation, inode) => {
+      hint: (after, generation, identity) => {
         const cached = this.#readHints;
-        if (cached?.generation !== generation || cached.inode !== inode) return undefined;
+        if (cached?.generation !== generation || cached.identity !== identity) return undefined;
         let boundary: RecoveryHint | undefined;
         for (const hint of [...cached.lines, ...cached.anchors.values()]) {
           if (hint.sequence <= after && (!boundary || hint.sequence > boundary.sequence)) boundary = hint;
@@ -1254,8 +1254,8 @@ export class EventLog {
         // The asynchronous reader validates size, inode, generation and the ending byte.
         return boundary;
       },
-      remember: (after, generation, inode, scanned, boundary) => {
-        const cached = this.#readHints?.generation === generation && this.#readHints.inode === inode ? this.#readHints : undefined;
+      remember: (after, generation, identity, scanned, boundary) => {
+        const cached = this.#readHints?.generation === generation && this.#readHints.identity === identity ? this.#readHints : undefined;
         const anchors = cached?.anchors ?? new Map<number, RecoveryHint>();
         if (boundary) {
           anchors.delete(after);
@@ -1265,7 +1265,7 @@ export class EventLog {
         if (!scanned.length && !boundary) return;
         const lines = new Map((cached?.lines ?? []).map(hint => [hint.sequence, hint.offset]));
         for (const hint of scanned) lines.set(hint.sequence, hint.offset);
-        this.#readHints = { generation, inode, anchors,
+        this.#readHints = { generation, identity, anchors,
           lines: [...lines].sort((left, right) => left[0] - right[0]).slice(-READ_HINT_LINES)
             .map(([sequence, offset]) => ({ sequence, offset })) };
       },
@@ -1352,8 +1352,8 @@ export class EventLog {
   #archiveForReadAfter(after: number): MeshArchive | undefined {
     let identity: string;
     try {
-      const stat = fs.statSync(this.#eventsPath);
-      identity = `${this.#readGeneration()}:${stat.ino}`;
+      const stat = fs.statSync(this.#eventsPath, { bigint: true });
+      identity = `${this.#readGeneration()}:${stat.dev}:${stat.ino}`;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return undefined;
       throw error;
@@ -1660,15 +1660,16 @@ export class EventLog {
     let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(this.#eventsPath, "r");
-      const stat = fs.fstatSync(descriptor);
-      const size = stat.size;
+      const stat = fs.fstatSync(descriptor, { bigint: true });
+      const size = Number(stat.size);
+      const identity = `${stat.dev}:${stat.ino}`;
       const events: MeshEvent[] = [];
       // Sequences rise in log order (appends run under the lock), so every line before the
       // hint has a sequence at or below it and cannot match a read after it. Without this,
       // each read scanned the whole log (tens of MB on the fleet) from the start
       // (smarty-dev#557). A rotated log is a new file and generation, and the hint must end a line.
       const generation = this.#readGeneration();
-      const cached = this.#readHints?.generation === generation && this.#readHints.inode === stat.ino
+      const cached = this.#readHints?.generation === generation && this.#readHints.identity === identity
         ? this.#readHints : undefined;
       const hints = cached?.lines ?? [];
       const anchors = cached?.anchors ?? new Map<number, { sequence: number; offset: number }>();
@@ -1755,7 +1756,7 @@ export class EventLog {
         for (const line of scanned) lines.set(line.sequence, line.offset);
         this.#readHints = {
           generation,
-          inode: stat.ino,
+          identity,
           anchors,
           lines: [...lines].sort((left, right) => left[0] - right[0]).slice(-READ_HINT_LINES)
             .map(([sequence, offset]) => ({ sequence, offset })),

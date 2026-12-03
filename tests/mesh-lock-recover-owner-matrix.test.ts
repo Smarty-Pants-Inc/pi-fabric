@@ -201,7 +201,7 @@ const assertRefusalProtocol = (result: { status: number; stdout: string; stderr:
 };
 
 const exactFencePath = (lock: string, record: string): string => {
-  const stat = fs.lstatSync(lock);
+  const stat = fs.lstatSync(lock, { bigint: true });
   const digest = createHash("sha256").update(`${stat.dev}:${stat.ino}:${record}`).digest("hex");
   return `${lock}.dead.${digest}`;
 };

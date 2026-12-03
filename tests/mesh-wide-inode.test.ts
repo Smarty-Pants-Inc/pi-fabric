@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pinRoot } from "../src/core/pid-namespace.js";
 import { MeshStore } from "../src/mesh/store.js";
+import { MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
+import { journalCursorOf } from "../src/mesh/read-journal.js";
 import { wideFileIdentities } from "./helpers/wide-file-identities.js";
 
 const roots: string[] = [];
@@ -97,6 +99,72 @@ describe("mesh identities with Windows-sized file IDs", () => {
     expect(fs.readFileSync(intent, "utf8")).toBe(text);
     expect(fs.lstatSync(intent, { bigint: true }).ino).not.toBe(before.ino);
     expect(mesh.read()).toEqual([committed]);
+  });
+
+  it("journal cursors retain the same exact identity as their journal file", () => {
+    const name = root(), journal = path.join(name, "state.read-journal.jsonl");
+    fs.writeFileSync(journal, "record\n");
+    const stat = fs.statSync(journal, { bigint: true });
+    expect(journalCursorOf(name)).toEqual({ inode: `${stat.dev}:${stat.ino}`, offset: 7 });
+  });
+
+  it("schedule reads do not return a replaced inode's cached bytes", async () => {
+    const name = root(), file = path.join(name, "schedules.json");
+    const mesh = new MeshStore(name, 65536, 100);
+    await mesh.schedule({ topic: "wide.schedules", from: { id: "wide", name: "wide", kind: "main" }, text: "old", dueAt: Date.now() + 60_000 });
+    // Fixed, equal mtimes/lengths make inode precision the deciding observation.
+    const time = new Date(1_700_000_000_000);
+    fs.utimesSync(file, time, time);
+    expect(mesh.scheduled().map(entry => entry.text)).toEqual(["old"]);
+    const replacement = fs.readFileSync(file, "utf8").replace('"text":"old"', '"text":"new"');
+    expect(replacement).not.toContain('"text":"old"');
+    fs.renameSync(file, `${file}.original`);
+    fs.writeFileSync(file, replacement);
+    fs.utimesSync(file, time, time);
+    expect(mesh.scheduled().map(entry => entry.text)).toEqual(["new"]);
+  });
+
+  it.each(["sync", "recovery"] as const)("%s reads do not reuse line hints from an aliased replacement inode", async mode => {
+    const name = root(), live = path.join(name, "events.jsonl");
+    const mesh = new MeshStore(name, 65536, 100);
+    const line = (sequence: number) => JSON.stringify({ sequence, id: String(sequence), topic: "wide.hints", text: "x".repeat(100) }) + "\n";
+    fs.writeFileSync(live, line(1) + line(2) + line(3));
+    expect(mesh.read({ after: 1 }).map(event => event.sequence)).toEqual([2, 3]);
+    const original = fs.lstatSync(live, { bigint: true });
+    fs.renameSync(live, `${live}.original`);
+    fs.writeFileSync(live, line(2) + line(3));
+    expect(fs.lstatSync(live, { bigint: true }).ino).not.toBe(original.ino);
+    if (mode === "sync") expect(mesh.read({ after: 1 }).map(event => event.sequence)).toEqual([2, 3]);
+    else {
+      const reader = mesh.createRecoveryReader(event => event.id, new AbortController().signal);
+      expect(await reader.read(1)).toMatchObject({ ids: ["2", "3"], through: 3, done: true });
+    }
+  });
+
+  it.each(["sync", "async"] as const)("%s reads recheck archive admission after an aliased live-log replacement", async mode => {
+    const name = root(), live = path.join(name, "events.jsonl"), archive = path.join(name, "archive");
+    fs.mkdirSync(archive);
+    fs.writeFileSync(path.join(name, MESH_ARCHIVE_CONFIG), JSON.stringify({ version: 1, dir: archive }));
+    const mesh = new MeshStore(name, 65536, 100);
+    const events = [];
+    for (let i = 0; i < 3; i++) events.push(await mesh.publish({ topic: "wide.archive", from: { id: "wide", name: "wide", kind: "main" }, text: String(i) }));
+    expect(mesh.read({ after: 0 })).toEqual(events); // cache the original oldest-live boundary
+    fs.renameSync(live, `${live}.original`);
+    fs.writeFileSync(live, JSON.stringify(events[2]) + "\n");
+    expect(mode === "sync" ? mesh.read({ after: 0 }) : await mesh.readAsync({ after: 0 })).toEqual(events);
+  });
+
+  it("recovery refuses cached bytes after an aliased source replacement", async () => {
+    const name = root(), live = path.join(name, "events.jsonl");
+    const mesh = new MeshStore(name, 65536, 100);
+    const bytes = Array.from({ length: 10_001 }, (_, i) => JSON.stringify({ sequence: i + 1, id: String(i + 1), topic: "wide.recovery" }) + "\n").join("");
+    fs.writeFileSync(live, bytes);
+    const reader = mesh.createRecoveryReader(event => event.id, new AbortController().signal);
+    expect(await reader.read(0)).toMatchObject({ through: 10_000, done: false });
+    fs.renameSync(live, `${live}.original`);
+    fs.writeFileSync(live, bytes.replace('"id":"10001"', '"id":"other"'));
+    expect(fs.readFileSync(live, "utf8")).toContain('"id":"other"');
+    await expect(reader.read(10_000)).rejects.toMatchObject({ cause: { message: "Mesh recovery source changed during read" } });
   });
 
   it.each([1, 2] as const)("protocol %s gives distinct corrupt-lock inodes distinct retained recovery fences", async lockProtocol => {

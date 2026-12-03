@@ -512,7 +512,7 @@ export class ActorRegistryStore {
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
         try {
-          const stat = fs.lstatSync(lockPath);
+          const stat = fs.lstatSync(lockPath, { bigint: true });
           if (!stat.isDirectory()) throw new Error("Invalid actor registry lock");
           const firstOwner = fs.readFileSync(ownerPath, "utf8");
           const [holder, pidText, createdText, startText] = firstOwner.trim().split("\n");
@@ -525,9 +525,9 @@ export class ActorRegistryStore {
           const alive = validPid && processAlive(pid);
           const actualStart = alive && recordedStart ? processStartTime(pid) : undefined;
           const dead = alive ? validOwner && actualStart !== undefined && actualStart !== recordedStart :
-            validOwner || Date.now() - stat.mtimeMs > ACTOR_REGISTRY_STALE_LOCK_MS;
+            validOwner || Date.now() - Number(stat.mtimeMs) > ACTOR_REGISTRY_STALE_LOCK_MS;
           if (dead) {
-            const current = fs.lstatSync(lockPath);
+            const current = fs.lstatSync(lockPath, { bigint: true });
             if (current.isDirectory() && current.dev === stat.dev && current.ino === stat.ino &&
               fs.readFileSync(ownerPath, "utf8") === firstOwner) {
               // Retain a nonempty, identity-bound fence just like the mesh lock. A paused

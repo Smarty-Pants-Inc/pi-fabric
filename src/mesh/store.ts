@@ -431,7 +431,7 @@ export class MeshStore {
   readonly #canWakeResidents: () => boolean;
   readonly #schedulesPath: string;
   #scheduleCache:
-    | { inode: number; size: number; modifiedAt: number; file: MeshScheduleFile; error?: string }
+    | { stamp: string; file: MeshScheduleFile; error?: string }
     | undefined;
   /** Parsed wake routes are private to this store and revalidated under the publication lock. */
   readonly #wakeRouteCache = new Map<string, unknown>();
@@ -812,9 +812,9 @@ export class MeshStore {
   }
 
   #readSchedules(lenient: boolean): MeshScheduleFile {
-    let stat: fs.Stats;
+    let stat: fs.BigIntStats;
     try {
-      stat = fs.statSync(this.#schedulesPath);
+      stat = fs.statSync(this.#schedulesPath, { bigint: true });
     } catch (error) {
       this.#scheduleCache = undefined;
       if (scheduleErrorCode(error) === "ENOENT") return { format: 1, schedules: [] };
@@ -822,7 +822,8 @@ export class MeshStore {
     }
     // Locked mutations always re-read; the stat-keyed cache serves only lockless reads.
     const cached = lenient ? this.#scheduleCache : undefined;
-    if (cached && cached.inode === stat.ino && cached.size === stat.size && cached.modifiedAt === stat.mtimeMs) {
+    const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (cached?.stamp === stamp) {
       return cached.error === undefined ? cached.file : { format: 1, schedules: [] };
     }
     let file: MeshScheduleFile = { format: 1, schedules: [] };
@@ -838,7 +839,7 @@ export class MeshStore {
       damage = error instanceof Error ? error.message : String(error);
     }
     this.#scheduleCache = {
-      inode: stat.ino, size: stat.size, modifiedAt: stat.mtimeMs, file, ...(damage !== undefined ? { error: damage } : {}),
+      stamp, file, ...(damage !== undefined ? { error: damage } : {}),
     };
     if (damage === undefined) return file;
     // Reads tolerate damage; mutations refuse to overwrite it silently.

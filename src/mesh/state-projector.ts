@@ -320,11 +320,12 @@ const readJournal = (root: string, cursor: JournalCursor | null): JournalRecord[
   try {
     try { fd = fs.openSync(path.join(root, JOURNAL_FILE), "r"); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined; }
-    const stat = fs.fstatSync(fd);
-    if (stat.size > MAX_JOURNAL_BYTES) return undefined;
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (stat.size > BigInt(MAX_JOURNAL_BYTES)) return undefined;
     const inode = `${stat.dev}:${stat.ino}`;
-    const start = cursor && cursor.inode === inode && cursor.offset <= stat.size ? cursor.offset : 0;
-    const buffer = Buffer.allocUnsafe(stat.size - start);
+    const size = Number(stat.size);
+    const start = cursor && cursor.inode === inode && cursor.offset <= size ? cursor.offset : 0;
+    const buffer = Buffer.allocUnsafe(size - start);
     let read = 0;
     while (read < buffer.length) {
       const count = fs.readSync(fd, buffer, read, buffer.length - read, start + read);

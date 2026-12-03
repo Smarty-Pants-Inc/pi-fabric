@@ -1453,7 +1453,7 @@ describe("MeshStore lock recovery", () => {
         if (windowsOpened) {
           // Windows cannot replace a directory while this native child's owner fd
           // is open. Only this exact rename's EPERM/EBUSY is the expected outcome.
-          const directory = fs.lstatSync(lock);
+          const directory = fs.lstatSync(lock, { bigint: true });
           expect(fs.readFileSync(ownerPath, "utf8")).toBe("");
           let renameError: unknown;
           try { fs.renameSync(lock, `${lock}.test-detached`); }
@@ -1462,7 +1462,8 @@ describe("MeshStore lock recovery", () => {
           expect(["EPERM", "EBUSY"]).toContain((renameError as NodeJS.ErrnoException).code);
           expect(fs.existsSync(`${lock}.test-detached`)).toBe(false);
           expect(fs.readFileSync(ownerPath, "utf8")).toBe("");
-          expect([fs.lstatSync(lock).dev, fs.lstatSync(lock).ino]).toEqual([directory.dev, directory.ino]);
+          const current = fs.lstatSync(lock, { bigint: true });
+          expect([current.dev, current.ino]).toEqual([directory.dev, directory.ino]);
         } else {
           // Preserve round 4's opposite-order namespace-replacement defense as an
           // adversarial fixture action, NOT a production ownerless-recovery policy.
@@ -1472,14 +1473,15 @@ describe("MeshStore lock recovery", () => {
       if (windowsOpened) {
         fs.writeFileSync(go, "");
         await vi.waitFor(() => expect(fs.existsSync(entered)).toBe(true), { timeout: 10_000, interval: 20 });
-        const held = JSON.parse(fs.readFileSync(entered, "utf8")) as { owner: string; ino: number; dev: number };
+        const held = JSON.parse(fs.readFileSync(entered, "utf8")) as { owner: string; ino: string; dev: string };
         expect(held.owner.trim().split("\n")).toHaveLength(3);
         expect(held.owner.split("\n")[1]).toBe(String(child.pid));
         const operation = vi.fn();
         await expect(store.exclusive(operation)).rejects.toMatchObject({ code: "FABRIC_MESH_LOCK_TIMEOUT" });
         expect(operation).not.toHaveBeenCalled();
         expect(fs.readFileSync(ownerPath, "utf8")).toBe(held.owner);
-        expect([fs.lstatSync(lock).dev, fs.lstatSync(lock).ino]).toEqual([held.dev, held.ino]);
+        const current = fs.lstatSync(lock, { bigint: true });
+        expect([current.dev, current.ino]).toEqual([BigInt(held.dev), BigInt(held.ino)]);
         expect(fs.existsSync(`${lock}.test-detached`)).toBe(false);
       } else {
         await store.exclusive(() => {
@@ -2016,13 +2018,13 @@ describe("MeshStore lock recovery", () => {
     const ownerPath = path.join(lock, "owner");
     const past = new Date(Date.now() - 60_000);
     fs.utimesSync(lock, past, past);
-    const judged = fs.lstatSync(lock);
-    vi.setSystemTime(Math.ceil(judged.ctimeMs) + 101);
+    const judged = fs.lstatSync(lock, { bigint: true });
+    vi.setSystemTime(Math.ceil(fs.lstatSync(lock).ctimeMs) + 101);
     const receipt = `${lock}.dead.${createHash("sha256").update(`${judged.dev}:${judged.ino}:empty-owner`).digest("hex")}`;
     const successor = `successor\n${process.pid}\n${Date.now()}\n`;
     const rename = fs.renameSync.bind(fs);
     let paused = false;
-    let successorInode = 0;
+    let successorInode = 0n;
     vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
       if (!paused && String(from) === lock && String(to) === receipt) {
         paused = true;
@@ -2030,7 +2032,7 @@ describe("MeshStore lock recovery", () => {
         rename(lock, receipt);
         fs.mkdirSync(lock);
         fs.writeFileSync(ownerPath, successor);
-        successorInode = fs.lstatSync(lock).ino;
+        successorInode = fs.lstatSync(lock, { bigint: true }).ino;
       }
       return rename(from, to); // native ENOTEMPTY/EEXIST against the retained nonempty receipt
     });
@@ -2038,9 +2040,9 @@ describe("MeshStore lock recovery", () => {
     expect(await recovery.clearStaleLock(ownerPath, Date.now() + 1_000)).toBe(false);
     expect(paused).toBe(true);
     expect(fs.readFileSync(ownerPath, "utf8")).toBe(successor);
-    expect(fs.lstatSync(lock).ino).toBe(successorInode);
+    expect(fs.lstatSync(lock, { bigint: true }).ino).toBe(successorInode);
     expect(fs.readFileSync(path.join(receipt, "owner"), "utf8")).toBe("");
-    expect(fs.lstatSync(receipt).ino).toBe(judged.ino);
+    expect(fs.lstatSync(receipt, { bigint: true }).ino).toBe(judged.ino);
   });
 
   it.each([1, 2] as const)("recovers an empty ownerless lock strictly after its grace (protocol %s)", async (lockProtocol) => {
@@ -2070,7 +2072,7 @@ describe("MeshStore lock recovery", () => {
     const lock = holdLock(store);
     const past = new Date(Date.now() - 60_000);
     fs.utimesSync(lock, past, past);
-    const stat = fs.lstatSync(lock);
+    const stat = fs.lstatSync(lock, { bigint: true });
     const fence = `${lock}.dead.${createHash("sha256").update(`${stat.dev}:${stat.ino}:`).digest("hex")}`;
     fs.mkdirSync(fence);
     fs.writeFileSync(path.join(fence, ".recovery-fence"), "1\n");

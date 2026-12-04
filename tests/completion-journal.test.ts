@@ -104,14 +104,13 @@ const measureSynchronousSections = async (operation: (finishSlice: () => void) =
   // Windows CPU accounting is tick-quantized; keep CPU time as a Linux-only diagnostic.
   return { syncMaxMs, syncCpuMaxMs: process.platform === "linux" ? syncCpuMaxMs : undefined, syncSamples };
 };
-// WAIVER (owner fabric-store, smarty-dev#21065, expires 2026-11-29T00:00:00Z): on GitHub-hosted Linux the
-// real-scan guard bounds main-thread CPU time instead of wall time. Measured cause: shared-runner preemption,
-// 20.26 ms wall on main 4396d791 (Test run 44312314139, linux-tests); on a loaded host the same scan read
-// 740 ms wall against 3.2 ms CPU. Waived assertion: ONLY the 16 ms wall bound, ONLY for real scans (calls that
-// omit the platform); the 16 ms bound still gates them, on CPU time. Self-tests pass an explicit platform and
-// keep the strict wall policy; self-hosted Linux keeps it for real scans too.
-const HOSTED_CPU_BOUND = process.platform === "linux" && process.env.RUNNER_ENVIRONMENT === "github-hosted" &&
-  Date.now() < Date.parse("2026-11-29T00:00:00Z");
+// Hosted-Linux policy (smarty-dev#21065): on GitHub-hosted Linux the real-scan guard bounds main-thread CPU
+// time, not wall time. Wall time there measures shared-runner preemption, not this code: 20.26 ms wall on main
+// 4396d791 (Test run 44312314139), and 18.6 / 31.3 / 25.3 ms wall on main 325648600d (Test run 47237466304,
+// both attempts, 12-04) after the dated waiver lapsed; a loaded host read 740 ms wall against 3.2 ms CPU. The
+// 16 ms bound still gates every real scan, on CPU time. Self-tests pass an explicit platform and keep the strict
+// wall policy; self-hosted Linux keeps it for real scans too.
+const HOSTED_CPU_BOUND = process.platform === "linux" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
 const assertSynchronousWork = (measured: Awaited<ReturnType<typeof measureSynchronousSections>>, explicitPlatform?: NodeJS.Platform): void => {
   const platform = explicitPlatform ?? process.platform;
   expect(measured.syncSamples).toBeGreaterThan(0);
@@ -122,7 +121,7 @@ const assertSynchronousWork = (measured: Awaited<ReturnType<typeof measureSynchr
   // only. Linux enforces every slice in one pass, never a best-of-N minimum.
   if (platform === "linux" && explicitPlatform === undefined && HOSTED_CPU_BOUND) {
     expect(measured.syncCpuMaxMs ?? Number.POSITIVE_INFINITY,
-      "scan synchronous CPU time must stay below 16 ms (hosted Linux; wall bound waived until 2026-11-29, smarty-dev#21065)").toBeLessThan(16);
+      "scan synchronous CPU time must stay below 16 ms (hosted Linux bounds CPU, not preempted wall time; smarty-dev#21065)").toBeLessThan(16);
   } else if (platform === "linux") {
     expect(measured.syncMaxMs,
       "scan synchronous wall time must stay below 16 ms under the linux policy").toBeLessThan(16);

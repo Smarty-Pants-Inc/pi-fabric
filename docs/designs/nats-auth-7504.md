@@ -114,7 +114,7 @@ Self-hosting runs the same code; only key custody differs (Section 3).
 | operator | `smarty-fleet` | identity key: 1Password only (offline use) | operator JWT (in each server config) |
 | operator signing key | - | 1Password; used on Ryzen 1 | account JWTs (create, limits, revocations) |
 | system account | `SYS` | identity key: 1Password; in memory on Ryzen 1 only | the SYS-only user (10.5), never an org user |
-| org account | `smarty-pants` (first), `playful` (later) | identity key: 1Password (recovery) | - |
+| org account | `smarty-pants` (first), `example-co` (later) | identity key: 1Password (recovery) | - |
 | scoped signing keys | per account: `agent`, `principal`, `maintainer`, `break-glass` (10.1) | 1Password; in memory on Ryzen 1 only | user JWTs of that role only |
 | user | one per issued launch, principal device, maintainer job, or break-glass change (10.1) | process memory (principal: 1Password) | - |
 
@@ -391,7 +391,7 @@ prerequisite"); monitoring from Ryzen 1 on 8222. No test server binds a non-loop
 | T2 `nats-auth-role-matrix` | values of 11.2: `<CUS>` = `KV_FABRIC_CUSTODY`, `<LIVE>` = `KV_FABRIC_LEASES`. Agent, principal, maintainer and break-glass: publish to `$KV.FABRIC_CUSTODY.owner.<agent key>` and to `$KV.FABRIC_LEASES.<host key>` refused. Custodian (11.2): CAS write to its tagged `$KV.FABRIC_CUSTODY.owner.<agent key>` passes and to another agent's key is refused (a read of that agent's record passes, as documented), its own `$KV.FABRIC_LEASES.<host key>`, `STREAM.INFO` and `STREAM.MSG.GET` on both streams and the lease watch pass; another host's lease key, any `FABRIC_MESH_<hex>.state` or `.snapshot` publish, `CREATE`, `UPDATE`, `PURGE`, `DELETE` and `DIRECT.GET` on both streams refused. Every renewing user: subscribe to its own `fabric.auth.renew.<U key>` passes, another user's refused; only the maintainer publishes `fabric.auth.renew.*`. Then, per role, every verb of 1.3-1.4 passes or gets `Permissions Violation`; agent: other root refused, purge refused, 2 `mesh:` tags both work; every role: `DIRECT.GET` on `<CUS>` refused, `STREAM.PURGE` and `STREAM.DELETE` on `<CUS>` and on `<LIVE>` refused (maintainer included), no attach subjects (9.2, 9.3); control: maintainer purge and deletion of a mesh-root `<B>` pass; every normal role: `STREAM.CREATE` and `STREAM.UPDATE` on `<CUS>` and `<LIVE>` refused; break-glass: `STREAM.INFO`, `CREATE` and `UPDATE` on `<CUS>`/`<LIVE>` pass, everything else refused (`DIRECT.GET`, `MSG.GET`, purge, delete, mesh roots, state subjects, attach) (10.1); every org-account user: resolver and admin `$SYS.REQ` subjects refused while `$SYS.REQ.USER.INFO` passes; SYS-only user: its exact subjects pass, other `$SYS.REQ` subjects and any non-own inbox subscribe refused (10.5) |
 | T4 `nats-auth-revoke-propagation` | every configured server ID must acknowledge the exact broadcast JWT before `complete`; a missing or error acknowledgement yields `partial`; live connections on all nodes close and reconnect fails within 5 s; stopped node: `partial`, its resolver file written, refused after restart (T16); partitioned node gives `partial`, and the revoked user loses access there within the JWT `exp` (T17) |
 | T5 `nats-auth-expiry-skew` | a live connection past `exp` is closed with `User Authentication Expired`; reconnect after `exp` refused; without a renewal Fabric fails closed at `exp − 5 min` (11.1; replaces the `exp − 1 h` cutoff); +30 s skew connects; a break-glass user's `exp` is 1 h after its mint (10.1) |
-| T6 `nats-auth-org-isolation` | a `playful-test` user sees no Smarty stream in `STREAM.NAMES` and cannot get its messages |
+| T6 `nats-auth-org-isolation` | a `example-co-test` user sees no Smarty stream in `STREAM.NAMES` and cannot get its messages |
 | T7 `nats-auth-reader-proof-bind` | a proof signed by reader A is refused as reader B's proof |
 | T8 `nats-auth-single-node` (CI) | `init --local` renders `{nodes: 1, replicas: 1}`; one loopback `nats-server`; the same adapter and the conformance suite over creds; a stream or bucket whose replicas differ from the configuration fails to open, gets no write and is not lowered. Not in CI today (9.1) |
 | T9 `nats-auth-1password-down` | a launch with the cached profile mints; revoke reports the outage |
@@ -477,8 +477,8 @@ chart (nats-io/k8s) and NACK (nats-io/nack), same config shape and creds split. 
   `NATS — account identity key (org smarty-pants)`, `NATS — agent signing key (org smarty-pants)`,
   `NATS — principal signing key (org smarty-pants)`, `NATS — maintainer signing key (org smarty-pants)`,
   `NATS — break-glass signing key (org smarty-pants)` (10.1),
-  `NATS — principal user paul-m5 (org smarty-pants)`. Later, vault Playful Development: the same five account items
-  for `org playful`. Profiles (Ryzen 1 only): `nats-mint-smarty-pants`, `nats-maint-smarty-pants`, `nats-admin`,
+  `NATS — principal user paul-m5 (org smarty-pants)`. Later, vault Example Co Development: the same five account items
+  for `org example-co`. Profiles (Ryzen 1 only): `nats-mint-smarty-pants`, `nats-maint-smarty-pants`, `nats-admin`,
   `nats-breakglass-smarty-pants` (no cache).
 - **Security pass `nats-auth-7504-security`**, by a reviewer who is not the designer or the challenger, before any
   fleet root switches: this note, the encoder, the permission templates, the #907 text change (G-4), and the

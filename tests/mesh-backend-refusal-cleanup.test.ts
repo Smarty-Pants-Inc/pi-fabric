@@ -1022,8 +1022,15 @@ describe.runIf(process.platform === "linux")("emulated held-file ownership", () 
       return text.startsWith(`${ROOT}/`) ? text.slice(ROOT.length + 1) : undefined;
     };
     const at = (name: string): Node | undefined => name === "" ? rootNode : names.get(name);
-    const statOf = (n: Node): fs.Stats => ({ dev: n.dev, ino: n.ino, size: n.size, birthtimeMs: n.birth, birthtime: new Date(n.birth),
-      uid: process.getuid?.(), mode: n.dir ? 0o40700 : 0o100600, isFile: () => !n.dir, isDirectory: () => n.dir, isSymbolicLink: () => false }) as unknown as fs.Stats;
+    const statOf = (n: Node, options?: fs.StatSyncOptions): fs.Stats => {
+      const value = (number: number) => options?.bigint ? BigInt(number) : number;
+      return { dev: value(n.dev), ino: value(n.ino), size: value(n.size), birthtimeMs: value(n.birth), birthtime: new Date(n.birth),
+        atimeMs: value(n.birth), mtimeMs: value(n.birth), ctimeMs: value(n.birth),
+        ...(options?.bigint ? { atimeNs: BigInt(n.birth) * 1_000_000n, mtimeNs: BigInt(n.birth) * 1_000_000n,
+          ctimeNs: BigInt(n.birth) * 1_000_000n, birthtimeNs: BigInt(n.birth) * 1_000_000n } : {}),
+        uid: value(process.getuid?.() ?? 0), gid: value(0), nlink: value(1), rdev: value(0), blksize: value(4096), blocks: value(0),
+        mode: value(n.dir ? 0o40700 : 0o100600), isFile: () => !n.dir, isDirectory: () => n.dir, isSymbolicLink: () => false } as unknown as fs.Stats;
+    };
     // No real-fs fallback anywhere: an unmapped path or descriptor throws. The one path outside ROOT is "/", ROOT's
     // sole ancestor (assertPrivateAncestors), modeled as a private directory of this uid.
     const sysRoot: Node = { dev: 7, ino: 2, size: 0, birth: 0, dir: true };
@@ -1052,12 +1059,12 @@ describe.runIf(process.platform === "linux")("emulated held-file ownership", () 
       fds.set(fd, n);
       return fd;
     }) as typeof fs.openSync);
-    vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number) => {
+    vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatSyncOptions) => {
       const n = fds.get(fd);
       if (!n) throw errno("EBADF");
       const failure = n.dir ? undefined : m.fstatFail?.(n);
       if (failure) throw failure;
-      return statOf(n);
+      return statOf(n, options);
     }) as typeof fs.fstatSync);
     vi.spyOn(fs, "closeSync").mockImplementation((fd: number) => {
       if (fd < firstFd || fd >= nextFd) throw errno("EBADF"); // never issued by the model: no real descriptor is touched
@@ -1065,11 +1072,11 @@ describe.runIf(process.platform === "linux")("emulated held-file ownership", () 
       if (!fds.delete(fd)) throw errno("EBADF");
     });
     const lookup = ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
-      if (String(target) === "/") return statOf(sysRoot);
+      if (String(target) === "/") return statOf(sysRoot, options);
       const name = rel(target);
       if (name === undefined) throw errno("EACCES"); // fails closed even with throwIfNoEntry: false
       const n = at(name);
-      if (n) return statOf(n);
+      if (n) return statOf(n, options);
       if (options?.throwIfNoEntry === false) return undefined;
       throw errno("ENOENT");
     }) as typeof fs.lstatSync;

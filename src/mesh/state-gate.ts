@@ -7,7 +7,7 @@
  * alpha bypasses only POSIX ancestor checks. Filesystem, state-path privacy, file-type and inode checks stay mandatory.
  */
 import { Console } from "node:console";
-import fs from "node:fs";
+import { identityFs as fs, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import { alphaModeEnabled } from "../guards/alpha-mode.js";
 import type { SqliteConnection, SqliteOpener } from "./state-sqlite.js";
@@ -100,7 +100,7 @@ export const filesystemRefusal = (root: string,
  * by root/DB identity in the ACL reader; checkpoint flag writers reuse that same plan plus cheap directory checks.
  * The read-only flag scan uses assertGatedFlagDirectory instead.
  */
-export const assertPrivatePath = (file: string, kind: "directory" | "file"): fs.Stats | undefined => {
+export const assertPrivatePath = (file: string, kind: "directory" | "file"): IdentityStats | undefined => {
   const stat = checkPrivatePath(file, kind);
   if (stat && process.platform === "win32") assertWindowsAcl(file, { role: kind, files: [], directories: [] }, false);
   return stat;
@@ -118,11 +118,11 @@ export const assertPrivatePath = (file: string, kind: "directory" | "file"): fs.
  * root/DB identity cache. Same-identity user/Admin DACL mutations after admission are outside that cache's contract.
  * Writers use the same advisory-or-enforced root plan and this cheap directory check before writing.
  */
-export const assertGatedFlagDirectory = (dir: string): fs.Stats | undefined => checkPrivatePath(dir, "directory");
+export const assertGatedFlagDirectory = (dir: string): IdentityStats | undefined => checkPrivatePath(dir, "directory");
 
 // The lstat half of assertPrivatePath. Windows: type and symlink checks only; the gate's callers use the matching
 // root plan (assertWindowsAcl) covering state files, flag directory and ancestors, with identity caching in the reader.
-const checkPrivatePath = (file: string, kind: "directory" | "file"): fs.Stats | undefined => {
+const checkPrivatePath = (file: string, kind: "directory" | "file"): IdentityStats | undefined => {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return undefined;
   const posix = process.platform !== "win32" && typeof process.getuid === "function";
@@ -140,7 +140,7 @@ const checkPrivatePath = (file: string, kind: "directory" | "file"): fs.Stats | 
 };
 
 // chmod 0600 the very file that was checked: O_NOFOLLOW never follows a swapped-in link, and dev/ino must match.
-const tightenOwnerOnly = (file: string, checked: fs.Stats): boolean => {
+const tightenOwnerOnly = (file: string, checked: IdentityStats): boolean => {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -163,7 +163,7 @@ const tightenOwnerOnly = (file: string, checked: fs.Stats): boolean => {
  * another link or identity: zero or several candidates, or a mismatch, closes the connection and fails closed, as
  * does Linux without /proc/self/fd. Other platforms keep only the post-open lstat compare (residual on #7784).
  */
-const openPinned = (file: string, open: SqliteOpener, validated: fs.Stats): SqliteConnection => {
+const openPinned = (file: string, open: SqliteOpener, validated: IdentityStats): SqliteConnection => {
   const refuse = (why: string) => new MeshStateUnsupportedError(`Fabric mesh SQLite state refuses ${file}: ${why}`);
   const linux = process.platform === "linux";
   const name = path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
@@ -451,7 +451,7 @@ const assertPrivateAncestors = (root: string): void => {
 };
 
 // The validated lstat of state.db is returned: openPinned binds the connection to it.
-const assertPrivateStateFiles = (file: string): fs.Stats => {
+const assertPrivateStateFiles = (file: string): IdentityStats => {
   // lstat only: the matching root proof (assertPrivateStateRoot, just before) covers these Windows ACLs.
   checkPrivatePath(path.dirname(file), "directory"); // type checks always; Windows ACL privacy is opt-in
   for (const name of [`${file}-wal`, `${file}-shm`]) checkPrivatePath(name, "file");

@@ -1558,16 +1558,19 @@ describe("state gate wiring on win32 (smarty-dev#8920)", () => {
     const root = tmp(); // real directory: realpath works on every host; its stat is modeled below
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     const getuid = Object.getOwnPropertyDescriptor(process, "getuid");
-    const modeled = (mode: number) => ({ uid: UID, mode, isSymbolicLink: () => false, isDirectory: () => true,
-      isFile: () => false }) as fs.Stats;
     const lstat = fs.lstatSync.bind(fs);
+    // Preserve a complete native stat (including bigint nanoseconds) while modeling
+    // only the POSIX uid/mode policy, on every host OS.
+    const modeled = (mode: number, options?: fs.StatSyncOptions) => Object.assign(lstat(root, options)!, {
+      uid: options?.bigint ? BigInt(UID) : UID, mode: options?.bigint ? BigInt(mode) : mode,
+    });
     const modeledPaths = new Set<string>();
     vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
       const name = path.resolve(String(file));
-      if (name === path.resolve(root)) { modeledPaths.add(name); return modeled(0o040000 | rootMode); }
+      if (name === path.resolve(root)) { modeledPaths.add(name); return modeled(0o040000 | rootMode, options); }
       if (path.resolve(root).startsWith(name) || fs.realpathSync(root).startsWith(name)) {
         modeledPaths.add(name);
-        return modeled(0o040755); // every ancestor: owned by the modeled uid, not group/other writable
+        return modeled(0o040755, options); // every ancestor: owned by the modeled uid, not group/other writable
       }
       return lstat(file, options);
     }) as typeof fs.lstatSync);

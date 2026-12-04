@@ -446,7 +446,7 @@ export class EventLog {
     const fd = fs.openSync(file, process.platform === "win32" ? "r+" : "r");
     try {
       fs.fsyncSync(fd);
-      const receipt = fs.fstatSync(fd);
+      const receipt = fs.fstatSync(fd, { bigint: true });
       if (durable) syncPathNamespaceDurable(file, receipt, meshEventsNotDurable);
       else if (syncNamespace) syncNamespace(file, fd, receipt);
       else syncPathNamespace(file, receipt);

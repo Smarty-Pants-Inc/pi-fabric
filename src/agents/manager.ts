@@ -170,6 +170,7 @@ import {
   type TempRunSweepRequest,
 } from "../storage/retention.js";
 import { retentionV2Enabled } from "../storage/retention-platform.js";
+import { ownedIdentityStat } from "../core/file-identity.js";
 import { boundedRunTree, RetentionReferenceScan } from "../storage/reference-scan.js";
 import { resolveSessionExportDir, sessionExportFileFor } from "./session-export.js";
 
@@ -5138,7 +5139,7 @@ export class AgentManager {
         let entry: fs.Dirent | null;
         while ((entry = directory.readSync())) {
           if (!(this.#managedTempRoot && entry.name === ".fabric-owner.json") && !this.#runs.has(entry.name) && !this.#queued.has(entry.name)) {
-            const run = path.join(this.#runRoot, entry.name), stat = ownedStat(run);
+            const run = path.join(this.#runRoot, entry.name), stat = ownedIdentityStat(run);
             if (!entry.isDirectory() || !stat?.isDirectory()) protect("*");
             else {
               const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.ctimeMs}`;

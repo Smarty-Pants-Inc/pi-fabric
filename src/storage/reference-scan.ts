@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { lstatIdentitySync } from "../core/file-identity.js";
 import { ownedStat } from "./scratch.js";
 
 /** Bound even a single safety unit before predicates that use readdirSync.
@@ -38,7 +39,7 @@ export class RetentionReferenceScan {
 
   static directoryGeneration(root: string): string {
     try {
-      const stat = fs.lstatSync(root);
+      const stat = lstatIdentitySync(root);
       if (!ownedStat(root)?.isDirectory()) return "unsafe";
       return `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}`;
     } catch (error) {

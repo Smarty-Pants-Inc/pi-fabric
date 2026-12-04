@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { lstatIdentitySync, ownedIdentityStat } from "../core/file-identity.js";
 import { retentionV2Enabled } from "./retention-platform.js";
 import { retainCleanupRoot } from "../agents/worktree-manager.js";
 import path from "node:path";
@@ -942,7 +943,7 @@ export const registryReferences = (actorRoots: readonly string[], options: { req
         const file = path.join(root, "actors.json");
         // The per-delete cost: one lstat of actors.json while it is unchanged. The full checks run on a change.
         const cached = cache.get(root);
-        const quick = cached && fs.lstatSync(file, { throwIfNoEntry: false });
+        const quick = cached && lstatIdentitySync(file, { throwIfNoEntry: false });
         if (cached && quick && quick.isFile() && quick.nlink === 1 && (uid === undefined || quick.uid === uid) &&
             `${quick.dev}:${quick.ino}:${quick.size}:${quick.mtimeMs}:${quick.ctimeMs}` === cached.stamp) {
           for (const id of cached.ids) refs.add(id);
@@ -953,7 +954,7 @@ export const registryReferences = (actorRoots: readonly string[], options: { req
         if (!ownedStat(root)?.isDirectory()) throw new Error("Unsafe actor root");
         try { fs.lstatSync(file); }
         catch (error) { if (!options.requireRegistries && (error as NodeJS.ErrnoException).code === "ENOENT") { cache.delete(root); continue; } throw error; }
-        const stat = ownedStat(file);
+        const stat = ownedIdentityStat(file);
         if (!stat?.isFile()) throw new Error("Unsafe actor registry");
         // Taken before the read: a change during the read gives a new stamp, so the next check re-parses.
         const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;

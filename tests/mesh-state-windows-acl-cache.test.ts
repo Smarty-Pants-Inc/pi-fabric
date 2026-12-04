@@ -42,6 +42,9 @@ const trustedDacl = (): Ace[] => [allow(USER, FULL, 3), allow(SYSTEM, FULL, 3), 
 // Timestamps are decoys: neither nanosecond nor millisecond ctime may participate in cache admission.
 const fakeStat = (ino: bigint, directory: boolean): fs.BigIntStats => ({
   dev: 7n, ino, ctimeNs: 1_700_000_000_000_000_000n, ctimeMs: 1_700_000_000_000n,
+  atimeNs: 1_700_000_000_000_000_000n, mtimeNs: 1_700_000_000_000_000_000n, birthtimeNs: 1_700_000_000_000_000_000n,
+  atimeMs: 1_700_000_000_000n, mtimeMs: 1_700_000_000_000n, birthtimeMs: 1_700_000_000_000n,
+  size: 0n, uid: 0n, gid: 0n, mode: directory ? 0o40700n : 0o100600n, nlink: 1n, rdev: 0n, blksize: 4096n, blocks: 0n,
   isSymbolicLink: () => false, isDirectory: () => directory, isFile: () => !directory,
 } as fs.BigIntStats);
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -65,7 +68,17 @@ afterEach(() => {
 
 const fixture = async (owner = USER, withGate = false) => {
   // Load before installing the filesystem seam, so the module loader never consumes fake Windows stats.
-  const { windowsStateAclRefusal } = await import("../src/mesh/windows-state-acl.js");
+  const acl = await import("../src/mesh/windows-state-acl.js");
+  // `rawUnreadable` models unavailable IDs in the optional ACL admission cache,
+  // not failure of the gate's mandatory file-type/integrity observation. Both
+  // now ask for bigint stats, so scope this injected fault to its actual layer.
+  let readingAdmission = false;
+  const readAcl = acl.windowsStateAclRefusal;
+  vi.spyOn(acl, "windowsStateAclRefusal").mockImplementation((...args) => {
+    readingAdmission = true;
+    try { return readAcl(...args); } finally { readingAdmission = false; }
+  });
+  const { windowsStateAclRefusal } = acl;
   const gate = withGate ? await import("../src/mesh/state-gate.js") : undefined;
   if (withGate) {
     // Decision C: process.platform does not change Linux Node's default path dialect. Only mocked drive paths
@@ -146,7 +159,7 @@ const fixture = async (owner = USER, withGate = false) => {
     const name = String(file);
     if (!/^[a-z]:[\\/]/i.test(name)) return actualLstat(file, options);
     if (!PLAN.some(target => key(target) === key(name))) throw new Error(`unexpected mocked Windows path: ${name}`);
-    if (unreadable.has(key(name)) || (options?.bigint === true && rawUnreadable.has(key(name)))) {
+    if (unreadable.has(key(name)) || (readingAdmission && options?.bigint === true && rawUnreadable.has(key(name)))) {
       throw Object.assign(new Error("mocked lstat denied"), { code: "EACCES" });
     }
     state.beforeLstat(name, options);

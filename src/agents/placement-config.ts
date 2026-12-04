@@ -1,6 +1,7 @@
 import { diagnostics } from "../core/diagnostics.js";
 import path from "node:path";
 import fs from "node:fs";
+import { statIdentitySync } from "../core/atomic-write.js";
 import { AgentInputError, normalizeAgentCapabilityTokens } from "../host-compatibility.js";
 
 export interface AgentPlacementConfig {
@@ -105,7 +106,7 @@ export const liveAgentPlacement = (file: string, initial?: AgentPlacementConfig)
     try {
       let next: string;
       try {
-        const stat = fs.statSync(file);
+        const stat = statIdentitySync(file);
         // Include identity and ctime/size for atomic replacement and coarse mtime filesystems.
         next = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
       } catch (error) {

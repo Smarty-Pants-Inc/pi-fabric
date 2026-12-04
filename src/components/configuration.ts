@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { statIdentitySync } from "../core/file-identity.js";
 import { diagnostics } from "../core/diagnostics.js";
 import path from "node:path";
 import { writeJsonAtomic } from "../config.js";
@@ -122,7 +123,7 @@ export function watchComponentConfiguration(paths: readonly string[], changed: (
     let link = "";
     try { link = fs.readlinkSync(file); } catch {}
     try {
-      const stat = fs.statSync(file);
+      const stat = statIdentitySync(file);
       return `${link}|${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     } catch {
       return `${link}|missing`;
@@ -130,7 +131,7 @@ export function watchComponentConfiguration(paths: readonly string[], changed: (
   };
   const identity = (directory: string): string | undefined => {
     try {
-      const stat = fs.statSync(directory);
+      const stat = statIdentitySync(directory);
       return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : undefined;
     } catch {
       return undefined;

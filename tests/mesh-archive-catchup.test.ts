@@ -18,6 +18,11 @@ import { RootInbox, type RootInboxSession } from "../src/topology/root-inbox.js"
 const from: MeshIdentity = { id: "session:archive-catchup", name: "archive-catchup", kind: "main" };
 const all = () => true;
 const MAX = Number.MAX_SAFE_INTEGER;
+// Freeze both stat interfaces without rounding the captured native identity.
+const frozenTimes = (exact: fs.BigIntStats, numeric: fs.Stats): fs.BigIntStats => Object.assign(Object.create(Object.getPrototypeOf(exact)), exact, {
+  mtimeMs: BigInt(Math.trunc(numeric.mtimeMs)), ctimeMs: BigInt(Math.trunc(numeric.ctimeMs)),
+  mtimeNs: BigInt(numeric.mtimeMs) * 1_000_000n, ctimeNs: BigInt(numeric.ctimeMs) * 1_000_000n,
+});
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const json = <T>(file: string): T | undefined => {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) as T; }
@@ -335,7 +340,7 @@ describe("lossless archived-history catch-up", () => {
     const f = setup(), day = "2026/01/01";
     const a = segment(f.dir, day, "fleet.work.a", [event(90, "fleet.work.a")]);
     const directory = path.dirname(a), stat = fs.statSync, readdir = fs.readdirSync;
-    const frozen = stat(directory), tick = Math.floor(Date.now() / 2000) * 2000;
+    const frozen = stat(directory), exactFrozen = stat(directory, { bigint: true }), tick = Math.floor(Date.now() / 2000) * 2000;
     let now = tick + 100;
     frozen.mtimeMs = frozen.ctimeMs = tick;
     const trace: string[] = [];
@@ -343,7 +348,7 @@ describe("lossless archived-history catch-up", () => {
     vi.spyOn(fs, "statSync").mockImplementation(((...args: Parameters<typeof fs.statSync>) => {
       if (String(args[0]) !== directory) return stat(...args);
       trace.push("stat");
-      return frozen; // Force dev/ino/size/mtime/ctime to survive real additions unchanged.
+      return (args[1] as fs.StatSyncOptions | undefined)?.bigint ? frozenTimes(exactFrozen, frozen) : frozen; // Force all metadata to survive additions.
     }) as typeof fs.statSync);
     vi.spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
       if (String(args[0]) === directory) trace.push("names");
@@ -380,13 +385,13 @@ describe("lossless archived-history catch-up", () => {
     const f = setup(), day = "2026/01/01";
     const a = segment(f.dir, day, "fleet.work.a", [event(90, "fleet.work.a")]);
     const directory = path.dirname(a), stat = fs.statSync, readdir = fs.readdirSync;
-    const frozen = stat(directory), now = Date.now();
+    const frozen = stat(directory), exactFrozen = stat(directory, { bigint: true }), now = Date.now();
     // Either recent timestamp must disable identity-only validation, independently.
     frozen.mtimeMs = boundary === "enumeration" ? now : now - 10_000;
     frozen.ctimeMs = boundary === "fence" ? now : now - 10_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(fs, "statSync").mockImplementation(((...args: Parameters<typeof fs.statSync>) =>
-      String(args[0]) === directory ? frozen : stat(...args)) as typeof fs.statSync);
+      String(args[0]) === directory ? ((args[1] as fs.StatSyncOptions | undefined)?.bigint ? frozenTimes(exactFrozen, frozen) : frozen) : stat(...args)) as typeof fs.statSync);
     const trace: string[] = [];
     let additions = 0;
     const add = () => {
@@ -421,11 +426,11 @@ describe("lossless archived-history catch-up", () => {
     const f = setup(), day = "2026/01/01";
     const a = segment(f.dir, day, "fleet.work.a", [event(90, "fleet.work.a")]);
     const directory = path.dirname(a), stat = fs.statSync, readdir = fs.readdirSync;
-    const frozen = stat(directory), now = Date.now();
+    const frozen = stat(directory), exactFrozen = stat(directory, { bigint: true }), now = Date.now();
     frozen.mtimeMs = frozen.ctimeMs = now;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(fs, "statSync").mockImplementation(((...args: Parameters<typeof fs.statSync>) =>
-      String(args[0]) === directory ? frozen : stat(...args)) as typeof fs.statSync);
+      String(args[0]) === directory ? ((args[1] as fs.StatSyncOptions | undefined)?.bigint ? frozenTimes(exactFrozen, frozen) : frozen) : stat(...args)) as typeof fs.statSync);
     let additions = 0, busy = true;
     vi.spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
       const names = readdir(...args);

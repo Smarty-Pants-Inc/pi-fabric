@@ -1,4 +1,6 @@
-import fs from "node:fs";
+import type nativeFs from "node:fs";
+import { identityFs as fs, sameFileIdentity, type IdentityStats } from "../core/file-identity.js";
+type RemoveStats = nativeFs.Stats | IdentityStats;
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -42,7 +44,7 @@ import { fileURLToPath } from "node:url";
 
 export type VerifiedRemoveResult = { removed: true; bytes: number } | { removed: false; reason: string; graveyard?: string };
 /** The judged state of one tree entry. `children` (directories only) is the exact name set seen at judgment. */
-type Snap = { dev: number; ino: number; uid: number; kind: string; mtimeMs: number; children?: Map<string, Snap> | undefined };
+type Snap = { dev: number | bigint; ino: number | bigint; uid: number; kind: string; mtimeMs: number; children?: Map<string, Snap> | undefined };
 
 /** Per-deleter counts for the retention CLI's report: removed (or, in a dry run, would be), bytes, refusals by reason.
  * ponytail: a module-level tally the one-shot CLI turns on; in-process sweeps leave it off and pay nothing. */
@@ -117,18 +119,18 @@ class Refusal extends Error {}
 const refuse = (reason: string): never => { throw new Refusal(reason); };
 
 /** fstat through an O_PATH|O_NOFOLLOW fd. A symbolic link is opened as itself, never followed. */
-const fdStat = (file: string, directory: boolean): fs.Stats => {
+const fdStat = (file: string, directory: boolean): IdentityStats => {
   let fd: number;
   try { fd = fs.openSync(file, O_PATH | NOFOLLOW | (directory ? DIRECTORY : 0)); }
   catch (error) { return refuse(code(error) === "ENOTDIR" ? "type changed since judgment" : `open failed (${code(error)})`); }
   try { return fs.fstatSync(fd); } finally { fs.closeSync(fd); }
 };
-const same = (a: fs.Stats, b: fs.Stats): boolean => a.dev === b.dev && a.ino === b.ino;
+const same = sameFileIdentity;
 /** No other uid can change a directory's entries: ours (checked by callers) and not group/other-writable. Write
  * permission is checked against the CURRENT mode at each create/unlink/rename, also through a descriptor opened
  * earlier, and only the owner or root can change the mode. A POSIX ACL that grants another user write shows as the
  * group write bit (the ACL mask), so it is refused too. (pi-fabric#850 round 1 P1.) */
-const closed = (stat: fs.Stats): boolean => (stat.mode & 0o022) === 0;
+const closed = (stat: RemoveStats): boolean => (stat.mode & 0o022) === 0;
 /** pi-fabric#1014 round 1 P1: EVERY entry kind must be closed, not only directories. Another uid may open a group/other-
  * writable regular file (or FIFO, socket, device node) for write, and that descriptor writes after the final mtime check,
  * so deleting it would delete new data. Refused at judgment, at each no-delete recheck and right before each unlink:
@@ -136,7 +138,7 @@ const closed = (stat: fs.Stats): boolean => (stat.mode & 0o022) === 0;
  * an earlier mode allowed it (chmod does not revoke open descriptors); that last-check window is #10678's design cut,
  * not an atomic claim. A symbolic link IN the tree is exempt (owner decision); a symbolic link as the target is still
  * refused (`verify`). Never chmod-healed. */
-const entryClosed = (stat: fs.Stats): void => {
+const entryClosed = (stat: RemoveStats): void => {
   // ponytail: a symlink's 0777 mode means nothing on Linux, and the dirfd unlink removes only the link (never followed), so no other-uid writer can reach target data through it.
   if (stat.isSymbolicLink() || closed(stat)) return;
   refuse(stat.isDirectory() ? "a directory in the tree is writable by group or others"
@@ -160,9 +162,9 @@ const located = (grave: number, entryName: string): string | undefined => {
     return container() ? file : undefined;
   } catch { return undefined; }
 };
-const kind = (stat: fs.Stats): string => stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other";
+const kind = (stat: RemoveStats): string => stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other";
 /** The judged inode, ours, same type, same mtime (also after the graveyard move: a rename keeps the mtime). */
-const verify = (file: string, judged: fs.Stats, uid: number): void => {
+const verify = (file: string, judged: RemoveStats, uid: number): void => {
   // The judged stat too: a root judged writable and chmod-closed before the open may still be held open for write by
   // another uid (chmod does not revoke a descriptor), so the current mode alone is not enough.
   if (judged.isSymbolicLink()) refuse("target is a symbolic link");
@@ -179,13 +181,13 @@ const open = (file: string): number => {
   try { return fs.openSync(file, O_PATH | NOFOLLOW | DIRECTORY); }
   catch (error) { return refuse(`open failed (${code(error)})`); }
 };
-const snapOf = (stat: fs.Stats, children?: Map<string, Snap>): Snap =>
+const snapOf = (stat: RemoveStats, children?: Map<string, Snap>): Snap =>
   ({ dev: stat.dev, ino: stat.ino, uid: stat.uid, kind: kind(stat), mtimeMs: stat.mtimeMs, children });
 /** Closed mode first (throws a Refusal with the writable category, also when dev/ino/mtime match), then identity,
  * owner and type; with `mtime` also the judged mtime. Every last check before an unlink or rmdir goes through here. */
-const matches = (stat: fs.Stats, snap: Snap, mtime = true): boolean => {
+const matches = (stat: RemoveStats, snap: Snap, mtime = true): boolean => {
   entryClosed(stat);
-  return stat.dev === snap.dev && stat.ino === snap.ino &&
+  return sameFileIdentity(stat, snap) &&
     stat.uid === snap.uid && kind(stat) === snap.kind && (!mtime || stat.mtimeMs === snap.mtimeMs);
 };
 const sameNames = (names: string[], children: Map<string, Snap>): void => {
@@ -297,8 +299,8 @@ const findWindowsRemoveHelper = (): string | undefined => {
   return undefined;
 };
 /** The tree below a judged target, children first, by lstat with exact (bigint) ids; no reparse point is entered. */
-const windowsEntries = (target: string, judged: fs.Stats): Array<{ file: string; stat: fs.BigIntStats }> => {
-  const entries: Array<{ file: string; stat: fs.BigIntStats }> = [];
+const windowsEntries = (target: string, judged: RemoveStats): Array<{ file: string; stat: nativeFs.BigIntStats }> => {
+  const entries: Array<{ file: string; stat: nativeFs.BigIntStats }> = [];
   const walk = (file: string, depth: number): void => {
     if (depth > MAX_DEPTH) refuse("tree is too deep");
     const stat = fs.lstatSync(file, { bigint: true });
@@ -310,18 +312,19 @@ const windowsEntries = (target: string, judged: fs.Stats): Array<{ file: string;
   };
   walk(target, 0);
   const top = entries.at(-1)!.stat;
-  // The judged stat's ino is a double (a 64-bit NTFS index may round): the exact id goes to the helper from here.
-  if (Number(top.dev) !== judged.dev || Number(top.ino) !== judged.ino) refuse("target inode was replaced since judgment");
+  // Never admit a rounded Number identity as proof for an exact native handle.
+  if (!sameFileIdentity(top, judged)) refuse("target inode was replaced since judgment");
   if (kind(judged) !== (top.isDirectory() ? "directory" : "file")) refuse("type changed since judgment");
-  // A bigint stat's mtimeMs is whole milliseconds; NTFS keeps 100 ns: compare the judged double with a plain lstat.
+  // BigIntStats.mtimeMs is whole milliseconds; retain NTFS's fractional precision
+  // through the numeric-metadata adapter when comparing the judged double.
   if (fs.lstatSync(target).mtimeMs !== judged.mtimeMs) refuse("target was modified since judgment");
   return entries;
 };
 /** The judged last-write time as a Windows FILETIME (100 ns since 1601): libuv derives mtimeNs from it exactly. */
-const fileTime = (stat: fs.BigIntStats): string => (stat.mtimeNs / 100n + 116_444_736_000_000_000n).toString(16);
+const fileTime = (stat: nativeFs.BigIntStats): string => (stat.mtimeNs / 100n + 116_444_736_000_000_000n).toString(16);
 /** The helper kept an entry refreshed after its judgment (same id, new time or size): a final-check keep. */
 class Kept extends Refusal {}
-const windowsRemove = (helper: string, entries: Array<{ file: string; stat: fs.BigIntStats }>, dryRun: boolean): void => {
+const windowsRemove = (helper: string, entries: Array<{ file: string; stat: nativeFs.BigIntStats }>, dryRun: boolean): void => {
   // pi-fabric#913 round 4: the judged time and size go along, and the helper compares them on its handle.
   const args = entries.flatMap(({ file, stat }) => [stat.isDirectory() ? "d" : "f", stat.dev.toString(16), stat.ino.toString(16),
     fileTime(stat), stat.size.toString(16), path.toNamespacedPath(file)]);
@@ -338,7 +341,7 @@ const windowsRemove = (helper: string, entries: Array<{ file: string; stat: fs.B
 
 /** Windows: `file` (its exact id from a bigint stat) is a private record, proven on a handle by the verified helper:
  * ours, not a reparse point, and no SID but ours, SYSTEM or Administrators may write it (pi-fabric#913 P1). */
-export const windowsPrivate = (file: string, stat: fs.BigIntStats): boolean => {
+export const windowsPrivate = (file: string, stat: nativeFs.BigIntStats): boolean => {
   const helper = windowsRemoveHelper();
   if (!helper || !stat.isFile()) return false;
   const result = spawnSync(helper, ["--private", stat.dev.toString(16), stat.ino.toString(16), path.toNamespacedPath(file)],
@@ -346,7 +349,7 @@ export const windowsPrivate = (file: string, stat: fs.BigIntStats): boolean => {
   return result.status === 0 && /^ok 1 private/.test(result.stdout ?? "");
 };
 
-export const verifiedRemove = (target: string, judged: fs.Stats | undefined, options: {
+export const verifiedRemove = (target: string, judged: RemoveStats | undefined, options: {
   /** The deleter's name, for the report. */
   deleter: string;
   dryRun?: boolean;
@@ -430,7 +433,7 @@ export const verifiedRemove = (target: string, judged: fs.Stats | undefined, opt
   const name = path.basename(target);
   if (!name || name === "." || name === ".." || path.dirname(target) === target) return no("invalid target name");
   let parent: number | undefined, grave: number | undefined, graveName: string | undefined, moved: string | undefined;
-  let graveStat: fs.Stats | undefined, parentStat: fs.Stats | undefined;
+  let graveStat: IdentityStats | undefined, parentStat: IdentityStats | undefined;
   /** The held parent is still ours, a directory and closed (no group/other write): rechecked on the fd right before
    * each step that changes its namespace after proceed() (rollback, container cleanup), so a chmod since the open
    * stops them. It does not exclude our own uid or root (not atomic with the name operation). */

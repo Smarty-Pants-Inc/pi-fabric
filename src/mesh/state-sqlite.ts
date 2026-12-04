@@ -103,6 +103,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { lstatIdentitySync, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import { MeshLockTimeoutError } from "../core/atomic-write.js";
 import { diagnostics } from "../core/diagnostics.js";
@@ -2203,7 +2204,7 @@ export const tryLockFile = (file: string, staleMs: number, token: string, hooks:
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
-      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      const stat = lstatIdentitySync(file, { throwIfNoEntry: false });
       if (!stat) continue;
       let record: string;
       try { record = fs.readFileSync(file, "utf8"); } catch { continue; }
@@ -2216,7 +2217,7 @@ export const tryLockFile = (file: string, staleMs: number, token: string, hooks:
       if (!tryLockFile(claim, staleMs, token)) return false; // another live reclaimer has this dead record
       try {
         hooks.afterClaim?.();
-        const current = fs.lstatSync(file, { throwIfNoEntry: false });
+        const current = lstatIdentitySync(file, { throwIfNoEntry: false });
         let currentRecord: string | undefined;
         try { currentRecord = fs.readFileSync(file, "utf8"); } catch { /* gone: already reclaimed */ }
         if (current === undefined || current.ino !== stat.ino || current.dev !== stat.dev || current.mtimeMs !== stat.mtimeMs
@@ -2280,7 +2281,7 @@ export const checkpointFlagRaised = (root: string): boolean => {
   for (const name of names) {
     if (name.startsWith(".retention-graveyard-")) continue; // verifiedRemove's transient graveyard is not a flag
     const flag = path.join(dir, name);
-    const stat = fs.lstatSync(flag, { throwIfNoEntry: false });
+    const stat = lstatIdentitySync(flag, { throwIfNoEntry: false });
     if (!stat) continue;
     if (now - stat.mtimeMs < CHECKPOINT_FLAG_STALE_MS) { raised = true; continue; }
     removeDeadFlag(dir, name, stat);
@@ -2293,7 +2294,7 @@ export const checkpointFlagRaised = (root: string): boolean => {
 // start time keep it. The state root is on a local filesystem (filesystemRefusal), so its holders share this host.
 // The removal is tryLockFile's reclaim: an exclusive claim keyed by the dead record (outside the flag directory,
 // so it never reads as a flag), then the same inode and mtime again; a flag replaced or refreshed meanwhile stays.
-const removeDeadFlag = (dir: string, name: string, stat: fs.Stats): void => {
+const removeDeadFlag = (dir: string, name: string, stat: IdentityStats): void => {
   const holder = lockHolder(name);
   if (holder?.started === undefined || residentProcessAlive(holder.pid, holder.started)) return;
   const token = ownerToken();
@@ -2301,7 +2302,7 @@ const removeDeadFlag = (dir: string, name: string, stat: fs.Stats): void => {
   if (!tryLockFile(claim, CHECKPOINT_FLAG_CLAIM_STALE_MS, token)) return;
   try {
     const flag = path.join(dir, name);
-    const current = fs.lstatSync(flag, { throwIfNoEntry: false });
+    const current = lstatIdentitySync(flag, { throwIfNoEntry: false });
     // smarty-dev#8907: removes only the flag inode judged stale and dead (`stat`, from before the age judgment); a refusal
     // keeps it (ignored as stale). Off Linux: main's unlink, behind the re-check above.
     if (current?.ino === stat.ino && current.dev === stat.dev && current.mtimeMs === stat.mtimeMs) {

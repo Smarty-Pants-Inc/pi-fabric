@@ -37,7 +37,7 @@ const unchanged = (prepared: ReceiptNamespace | undefined, directory: string): p
 const syncLeaf = (prepared: ReceiptNamespace): boolean => {
   const fd = fs.openSync(prepared.directory, fs.constants.O_RDONLY);
   try {
-    const opened = fs.fstatSync(fd), named = fs.statSync(prepared.directory);
+    const opened = fs.fstatSync(fd, { bigint: true }), named = fs.statSync(prepared.directory, { bigint: true });
     if (!opened.isDirectory() || opened.dev !== named.dev || opened.ino !== named.ino) return false;
     fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
@@ -64,7 +64,7 @@ export interface KeyedPublishPrefix {
   } | undefined;
 }
 type IdentitySnapshot = ReturnType<typeof namespaceIdentitySnapshot>;
-type Mount = { id: string; dev: number };
+type Mount = { id: string; dev: bigint };
 const canonical = (directory: string): boolean => path.isAbsolute(directory) && path.resolve(directory) === directory;
 const below = (directory: string, ancestor: string): boolean => directory === ancestor || directory.startsWith(ancestor + path.sep);
 const sameDirectory = (left: IdentitySnapshot["directories"][number], right: IdentitySnapshot["directories"][number]): boolean =>
@@ -73,7 +73,7 @@ const sameDirectory = (left: IdentitySnapshot["directories"][number], right: Ide
 // Only a missing/unsupported capability denies eligibility. In particular EIO is never absence.
 const capabilityAbsent = (error: unknown): boolean => ["ENOENT", "ENOTDIR", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EACCES"].includes(
   String((error as NodeJS.ErrnoException)?.code));
-const openedMount = (fd: number, dev: number): Mount | undefined => {
+const openedMount = (fd: number, dev: bigint): Mount | undefined => {
   try {
     // These paths inspect ONLY this invocation's own open descriptor. mnt_id is not a generation.
     const ids = [...fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8").matchAll(/^mnt_id:\s*(\d+)\s*$/gm)];
@@ -117,7 +117,7 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
     for (const expected of snapshot.directories.slice(first).reverse()) {
       const fd = fs.openSync(expected.directory, fs.constants.O_RDONLY);
       try {
-        const opened = fs.fstatSync(fd);
+        const opened = fs.fstatSync(fd, { bigint: true });
         if (!opened.isDirectory() || opened.dev !== expected.dev || opened.ino !== expected.ino) return undefined;
         const actualMount = openedMount(fd, opened.dev);
         if (!actualMount || (expectedMount && (actualMount.id !== expectedMount.id || actualMount.dev !== expectedMount.dev))) return undefined;
@@ -147,7 +147,7 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
       if (!stat.isFile() || stat.dev !== live.receipt.dev || stat.ino !== live.receipt.ino) return false;
       if (!mount) return true;
       const actual = openedMount(live.fd, mount.dev);
-      return !!actual && actual.id === mount.id && stat.dev === (typeof stat.dev === "bigint" ? BigInt(mount.dev) : mount.dev);
+      return !!actual && actual.id === mount.id && stat.dev === mount.dev;
     };
     if (!liveMatches()) return false;
     const mount = visit(currentPrepared, common);

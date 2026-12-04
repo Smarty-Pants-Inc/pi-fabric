@@ -4,6 +4,7 @@ import { appendStateJournal, prepareStateJournal, journalBase, journalCursorOf, 
   readStateWitness, sameWitnessTuple, stateWitnessOf, type JournalBase, type JournalCursor, type JournalEndpoint, type StateWitness } from "./read-journal.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { statIdentitySync, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import childProcess from "node:child_process";
 import { readFileRetrying, writeFileAtomic, renameAtomic, isMeshIncarnationPending, MeshLockTimeoutError,
@@ -358,11 +359,11 @@ const encodeState = (state: MeshStateFile, reuse?: Map<string, EncodedStateEntry
 };
 const EMPTY_DIGEST = digestEntries([]);
 const sortedKeys = (keys: string[]): string[] => keys.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-const stampOf = (stat: fs.Stats): string =>
+const stampOf = (stat: IdentityStats): string =>
   `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 const statStamp = (filePath: string): string | undefined => {
   try {
-    return stampOf(fs.statSync(filePath));
+    return stampOf(statIdentitySync(filePath));
   } catch {
     return undefined;
   }
@@ -397,7 +398,7 @@ export const assertMeshStateReadable = (root: string, maxBytes = DEFAULT_MAX_STA
   let readable = false;
   const state = readState(file, maxBytes, false, () => { readable = true; });
   if (identity !== undefined && stateReadIdentity(file, maxBytes) === identity) {
-    const stat = fs.statSync(file);
+    const stat = statIdentitySync(file);
     rememberReadSnapshot(file, { device: stat.dev, inode: stat.ino, size: stat.size, modifiedAt: stat.mtimeMs,
       stamp: stampOf(stat), parsedAt: Date.now(), state, generation: generationOf(state), identity,
       canonicalReadable: readable });
@@ -597,7 +598,7 @@ export class MeshBatchConflictError extends Error {
 }
 
 interface ParsedStateSnapshot {
-  device: number; inode: number; size: number; modifiedAt: number; stamp: string; parsedAt: number; state: MeshStateFile;
+  device: bigint; inode: bigint; size: number; modifiedAt: number; stamp: string; parsedAt: number; state: MeshStateFile;
   generation: string | undefined;
   identity: string | undefined;
   canonicalReadable: boolean;
@@ -1518,7 +1519,7 @@ export class StateFile implements StateBackend {
    */
   stateStamp(): string | undefined {
     try {
-      const stat = fs.statSync(this.#statePath);
+      const stat = statIdentitySync(this.#statePath);
       return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
     } catch {
       return undefined;
@@ -1568,7 +1569,7 @@ export class StateFile implements StateBackend {
     let beforeIdentity: string | undefined;
     let replayFailed = false;
     try {
-      const observed = fs.statSync(this.#statePath);
+      const observed = statIdentitySync(this.#statePath);
       if (observed.size > this.#maxStateBytes) throw new Error(`Failed to read Fabric mesh state: state exceeds ${this.#maxStateBytes} bytes`);
       before = stampOf(observed);
       const identity = beforeIdentity = stateReadIdentity(this.#statePath, this.#maxStateBytes);
@@ -1674,7 +1675,7 @@ export class StateFile implements StateBackend {
   // The entry is labelled with the payload's own canonical generation.
   #cacheState(state: MeshStateFile, expectedStamp: string | undefined, canonicalReadable = true, expectedIdentity?: string): boolean {
     try {
-      const stat = fs.statSync(this.#statePath);
+      const stat = statIdentitySync(this.#statePath);
       if (expectedStamp !== undefined && stampOf(stat) !== expectedStamp) return false;
       const identity = stateReadIdentity(this.#statePath, this.#maxStateBytes);
       // Pin both physical endpoints: a same-marker replacement during a full parse must

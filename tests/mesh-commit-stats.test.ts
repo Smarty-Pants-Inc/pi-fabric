@@ -35,7 +35,7 @@ describe("PI_FABRIC_COMMIT_STATS", () => {
     // generation-local, including its core agent-dir dependency and lazy log module.
     const copies = ["release-a", "release-b"].map(release => {
       for (const module of ["mesh/commit-stats.ts", "storage/verified-remove.ts",
-        "core/diagnostics.ts", "core/diagnostics-log.ts", "core/agent-dir.ts"]) {
+        "core/diagnostics.ts", "core/diagnostics-log.ts", "core/agent-dir.ts", "core/file-identity.ts", "core/atomic-write.ts", "core/retry-backoff.ts"]) {
         fs.mkdirSync(path.dirname(path.join(root, release, module)), { recursive: true });
         fs.copyFileSync(fileURLToPath(new URL(`../src/${module}`, import.meta.url)), path.join(root, release, module));
       }

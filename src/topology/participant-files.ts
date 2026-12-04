@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { statIdentitySync, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import { ownProcessIncarnation, processIncarnation, validProcessIncarnation, readFileRetrying, renameAtomic, AtomicFileWriter, MeshLockTimeoutError,
   namespaceBarrierAvailable } from "../core/atomic-write.js";
@@ -509,11 +510,11 @@ const entryOf = (text: string, name: string): MeshStateEntry | undefined => {
   }
 };
 
-interface Slot { ino: number; mtimeMs: number; size: number; entry: MeshStateEntry | undefined }
+interface Slot { ino: bigint; mtimeMs: number; size: number; entry: MeshStateEntry | undefined }
 // complete: every file in the listing was read. An incomplete scan is never reused as current: a
 // file that failed to read is retried by the next read (review/astra F2 on #142).
 interface DirCache {
-  slots: Map<string, Slot>; mtimeMs: number; ino: number; scannedAt: number; entries: MeshStateEntry[]; complete: boolean;
+  slots: Map<string, Slot>; mtimeMs: number; ino: bigint; scannedAt: number; entries: MeshStateEntry[]; complete: boolean;
 }
 
 // Parsed files by directory, reused while their metadata is unchanged.
@@ -524,7 +525,7 @@ const cache = new Map<string, DirCache>();
 const DIR_TICK_MS = 100;
 
 const readSlot = (
-  dir: string, name: string, stat: fs.Stats, slot: Slot | undefined,
+  dir: string, name: string, stat: IdentityStats, slot: Slot | undefined,
 ): { slot: Slot | undefined; read: boolean } => {
   if (slot && slot.ino === stat.ino && slot.mtimeMs === stat.mtimeMs && slot.size === stat.size) return { slot, read: true };
   let text: string;
@@ -549,9 +550,9 @@ export const readParticipantFiles = (
   // read cache (RUNTIME_MESH_READ_CACHE_MS): a busy fleet changes some record several times a second.
   const recent = cache.get(dir);
   if (recent?.complete && options.maxAgeMs && Date.now() - recent.scannedAt < options.maxAgeMs) return recent.entries;
-  let dirStat: fs.Stats;
+  let dirStat: IdentityStats;
   try {
-    dirStat = fs.statSync(dir);
+    dirStat = statIdentitySync(dir);
   } catch {
     cache.delete(dir);
     return [];
@@ -573,9 +574,9 @@ export const readParticipantFiles = (
   let complete = true;
   for (const name of names) {
     if (!NAME.test(name)) continue;
-    let stat: fs.Stats;
+    let stat: IdentityStats;
     try {
-      stat = fs.statSync(path.join(dir, name));
+      stat = statIdentitySync(path.join(dir, name));
     } catch (error) {
       if ((error as { code?: unknown }).code !== "ENOENT") complete = false;   // else removed since the listing
       continue;
@@ -597,9 +598,9 @@ export const readParticipantFiles = (
 export const readParticipantFile = (meshRoot: string, key: string): MeshStateEntry | undefined => {
   const file = fileOf(meshRoot, key);
   if (!file) return undefined;
-  let stat: fs.Stats;
+  let stat: IdentityStats;
   try {
-    stat = fs.statSync(file);
+    stat = statIdentitySync(file);
   } catch {
     return undefined;
   }
@@ -631,7 +632,7 @@ export const participantFilePresent = (meshRoot: string, key: string): boolean =
 /** Changes whenever a participant file is added, replaced or removed (not on Windows: see above). */
 export const participantFilesStamp = (meshRoot: string): string | undefined => {
   try {
-    const stat = fs.statSync(path.join(meshRoot, DIR));
+    const stat = statIdentitySync(path.join(meshRoot, DIR));
     return `${stat.ino}:${stat.mtimeMs}`;
   } catch {
     return undefined;

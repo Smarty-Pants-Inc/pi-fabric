@@ -9,7 +9,7 @@ import { appendDeliveryOutcome } from "../src/mesh/delivery-outcomes.js";
 import { censusHostSlug, pruneDeadCensusRecords } from "../src/mesh/store.js";
 import { censusSync } from "../src/mesh/writer-census.js";
 
-type Call = { target: string; deleter: string; ino: number | undefined; removed: boolean; reason?: string };
+type Call = { target: string; deleter: string; ino: number | bigint | undefined; removed: boolean; reason?: string };
 const probe = vi.hoisted(() => ({ dryRun: true, calls: [] as Call[] }));
 vi.mock("../src/storage/verified-remove.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/storage/verified-remove.js")>();

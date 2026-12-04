@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { parseAgentNice } from "../agents/priority.js";
 import { PARTICIPANT_NAME_PATTERN as ACTOR_NAME_PATTERN } from "../topology/participant-name.js";
 import fs from "node:fs";
+import { statIdentitySync } from "../core/file-identity.js";
 import path from "node:path";
 import type { FabricCapabilityRequirement } from "../components/types.js";
 import { writeJsonAtomic } from "../core/atomic-write.js";
@@ -488,7 +489,7 @@ export class GlobalActorRegistry {
 
   #stat(): string | undefined {
     try {
-      const stat = fs.statSync(this.#path);
+      const stat = statIdentitySync(this.#path);
       return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
     } catch {
       return undefined;

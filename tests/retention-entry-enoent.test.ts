@@ -112,7 +112,7 @@ const failLstat = (file: string, code: string, times = Infinity) => {
 const recorded = (actors: string, options: {
   extra?: (n: number) => string[];
   fail?: (name: string, n: number) => string | undefined;
-  stat?: (name: string, n: number) => fs.Stats | undefined;
+  stat?: (name: string, n: number, options?: fs.StatSyncOptions) => fs.Stats | fs.BigIntStats | undefined;
 } = {}) => {
   const deep = () => { const limit = Error.stackTraceLimit; Error.stackTraceLimit = 100; try { return inEntries(); } finally { Error.stackTraceLimit = limit; } };
   const list = fs.readdirSync as (...args: unknown[]) => string[], stat = fs.lstatSync as (...args: unknown[]) => fs.Stats;
@@ -132,7 +132,7 @@ const recorded = (actors: string, options: {
     else if (path.dirname(file) === actors && deep()) {
       const code = options.fail?.(path.basename(file), n);
       if (code) { calls.at(-1)!.failures++; throw Object.assign(new Error(`${code}: ${file}`), { code }); }
-      const fake = options.stat?.(path.basename(file), n);
+      const fake = options.stat?.(path.basename(file), n, rest[0] as fs.StatSyncOptions | undefined);
       if (fake) return fake;
     }
     return stat(target, ...rest);
@@ -141,9 +141,9 @@ const recorded = (actors: string, options: {
 };
 /** A copy of a real file's lstat with another inode (read past the spies). */
 const realLstat = fs.lstatSync;
-const withIno = (file: string, ino: number): fs.Stats => {
-  const real = realLstat(file);
-  return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { ino });
+const withIno = (file: string, ino: number, options?: fs.StatSyncOptions): fs.Stats | fs.BigIntStats => {
+  const real = options?.bigint ? realLstat(file, { bigint: true }) : realLstat(file);
+  return Object.assign(Object.create(Object.getPrototypeOf(real)), real, { ino: options?.bigint ? BigInt(ino) : ino });
 };
 const uncertain = (root: string) => ({ path: path.join(root, "actors"), reason: expect.stringMatching(/registry roots are uncertain/) });
 const sweep = (root: string) => sweepMeshRetention(root, { now: NOW, dryRun: true, runRetentionMs: 7 * DAY, residentRunRetentionMs: DAY });
@@ -175,7 +175,7 @@ describe.skipIf(process.platform !== "linux")("ENOENT-aware actors/ entry listin
     const fs_ = recorded(m.actors, {
       extra: n => n >= 2 ? ["n"] : [],
       fail: (name, n) => name === "s" && n === 2 ? "ENOENT" : undefined,
-      stat: (name, n) => name === "n" ? withIno(m.entry, n === 2 ? 900001 : 900002) : undefined,
+      stat: (name, n, options) => name === "n" ? withIno(m.entry, n === 2 ? 900001 : 900002, options) : undefined,
     });
     const plan = await sweep(m.root);
     expect(fs_.calls()[1]).toEqual({ listings: 2, failures: 1 });
@@ -189,7 +189,7 @@ describe.skipIf(process.platform !== "linux")("ENOENT-aware actors/ entry listin
     const fs_ = recorded(m.actors, {
       extra: n => n >= 2 ? ["n"] : [],
       fail: (name, n) => name === "s" && n === 2 ? "ENOENT" : undefined,
-      stat: name => name === "n" ? withIno(m.entry, 900001) : undefined,
+      stat: (name, _n, options) => name === "n" ? withIno(m.entry, 900001, options) : undefined,
     });
     const plan = await sweep(m.root);
     expect(fs_.calls()[1]).toEqual({ listings: 2, failures: 1 });

@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { identityFs as fs, ownedIdentityStat, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ActorRegistryStore } from "../actors/registry-store.js";
@@ -76,8 +76,8 @@ const applyRefusal = (meshRoot: string): string | undefined => {
 let validatedState: string | undefined;
 const meshStateDoubt = (meshRoot: string): string | undefined => {
   const file = path.join(meshRoot, "state.json");
-  const stamp = (stat: fs.Stats | undefined) => stat && `${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  const before = stamp(ownedStat(file));
+  const stamp = (stat: IdentityStats | undefined) => stat && `${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  const before = stamp(ownedIdentityStat(file));
   if (before !== undefined && before === validatedState) return undefined;
   let value: unknown;
   try { value = readPrivate(file, 256 * 1024 * 1024); }
@@ -88,7 +88,7 @@ const meshStateDoubt = (meshRoot: string): string | undefined => {
   }
   const problem = meshStateDocumentProblem(value);
   if (problem !== undefined) return `state.json: ${problem}`;
-  if (before !== undefined && stamp(ownedStat(file)) === before) validatedState = before;
+  if (before !== undefined && stamp(ownedIdentityStat(file)) === before) validatedState = before;
   return undefined;
 };
 const readPrivate = (file: string, maxBytes = 64 * 1024): Record<string, unknown> => {
@@ -236,7 +236,7 @@ const sweep = async (meshRoot: string, options: {
   const actorsRoot = path.join(meshRoot, "actors");
   // #9160: each direct actors/ entry's lstat type, dev and ino (never mtime: actor activity must not stop the sweep),
   // taken before discovery so a swap during or after the walk differs. undefined: unknown listing or stat (fail closed).
-  const entryKind = (stat: fs.Stats): string => stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other";
+  const entryKind = (stat: IdentityStats): string => stat.isDirectory() ? "directory" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "symlink" : "other";
   // CODE-P1 (smarty-dev#9058): the project registry actors/actors.json is saved by ActorRegistryStore's renameAtomic, so a
   // normal save is a new inode. While it is a regular, single-link file owned by this uid, not writable by others, its identity is kind+dev+uid
   // (not the inode): such a generation is not a replacement. This proves no writer provenance; it accepts a safe regular
@@ -247,7 +247,7 @@ const sweep = async (meshRoot: string, options: {
   // owned private actual directory, empty or holding only an owned private single-link regular `owner` with a valid
   // token/pid/time(/start[/label]) record read through O_NOFOLLOW, earns the kind+dev+uid role. Safe shape with missing, torn or
   // malformed content: undefined (unknown, no identity recorded). Any physically unsafe shape: the exact raw identity.
-  const lockIdentity = (stat: fs.Stats): string | undefined | false => {
+  const lockIdentity = (stat: IdentityStats): string | undefined | false => {
     const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
     const lockDir = path.join(actorsRoot, "actors.json.lock");
     if (process.platform === "win32" || uid === undefined || !stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) return false;
@@ -287,11 +287,11 @@ const sweep = async (meshRoot: string, options: {
     return fields && Number.isSafeInteger(Number(fields[1])) && Number.isSafeInteger(Number(fields[2]))
       ? `directory\0${stat.dev}\0uid:${uid}\0project-registry-lock` : undefined;
   };
-  const entryIdentity = (name: string, stat: fs.Stats): string | undefined => {
+  const entryIdentity = (name: string, stat: IdentityStats): string | undefined => {
     if (name === "actors.json.lock") { const role = lockIdentity(stat); if (role !== false) return role; }
     return entryIdentityRaw(name, stat);
   };
-  const entryIdentityRaw = (name: string, stat: fs.Stats): string =>
+  const entryIdentityRaw = (name: string, stat: IdentityStats): string =>
     name === "actors.json" && stat.isFile() && stat.nlink === 1 && (stat.mode & 0o022) === 0 &&
       typeof process.getuid === "function" && stat.uid === process.getuid()
       ? `file\0${stat.dev}\0uid:${stat.uid}\0project-registry`
@@ -310,7 +310,7 @@ const sweep = async (meshRoot: string, options: {
         const current = new Map<string, string>();
         let vanished = false;
         for (const name of fs.readdirSync(actorsRoot)) {
-          let stat: fs.Stats;
+          let stat: IdentityStats;
           try { stat = fs.lstatSync(path.join(actorsRoot, name)); }
           catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;

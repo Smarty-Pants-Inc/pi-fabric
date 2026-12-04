@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 // rm/unlink/rmdir are recorded probes that move their target into a trash directory (a rename), and verifiedRemove runs
 // the real verifier as a dry run whose "removal" is emulated the same way (the off-Linux case runs main's fallback,
 // whose primitives are the same probes). `swapAt` replaces the target at the first deletion point after the judgment.
-type Call = { target: string; ino: number | undefined; removed: boolean; reason?: string };
+type Call = { target: string; ino: number | bigint | undefined; removed: boolean; reason?: string };
 const calls: Call[] = [];
 let dryRun = true;
 let unpinned = false;

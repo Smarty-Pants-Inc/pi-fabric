@@ -227,7 +227,13 @@ export const renameAtomic = (
 };
 
 type Inode = Pick<fs.Stats, "dev" | "ino"> | Pick<fs.BigIntStats, "dev" | "ino">;
-const sameInode = (left: Inode, right: Inode): boolean => left.dev === right.dev && left.ino === right.ino;
+const sameInode = (left: Inode, right: Inode): boolean => {
+  // Legacy safe Number receipts are exact too; rounded identities never authorize a barrier.
+  const exact = (value: number | bigint): bigint | undefined => typeof value === "bigint" ? value
+    : Number.isSafeInteger(value) ? BigInt(value) : undefined;
+  const dev = exact(left.dev), ino = exact(left.ino);
+  return dev !== undefined && ino !== undefined && dev === exact(right.dev) && ino === exact(right.ino);
+};
 
 /** Confirm the complete reopenable namespace, not just realpath's collapsed endpoint.
  * Every symlink's parent and the endpoint's directory owe barriers through the root.
@@ -240,12 +246,13 @@ const namespaceSnapshot = (target: string, receipt?: Inode) => {
     let current = path.parse(absolute).root;
     let pending = split(absolute.slice(current.length)).filter(Boolean);
     const entries: string[] = [];
-    const directories = new Map<string, fs.Stats>();
+    const directories = new Map<string, IdentityStats>();
     const parents: string[] = [];
     const seen = new Set<string>();
     let hops = 0;
-    const record = (file: string, stat: fs.Stats, link?: string) => {
-      entries.push(JSON.stringify([file, stat.dev, stat.ino, stat.mode & fs.constants.S_IFMT,
+    const observe = (file: string): IdentityStats => numericIdentityMetadata(fs.lstatSync(file, { bigint: true }));
+    const record = (file: string, stat: IdentityStats, link?: string) => {
+      entries.push(JSON.stringify([file, String(stat.dev), String(stat.ino), stat.mode & fs.constants.S_IFMT,
         // A removed/recreated link can reuse its inode number; include its change time.
         stat.isSymbolicLink() ? stat.ctimeMs : undefined, link]));
       if (stat.isDirectory()) {
@@ -254,19 +261,19 @@ const namespaceSnapshot = (target: string, receipt?: Inode) => {
         directories.set(file, stat);
       }
     };
-    record(current, fs.lstatSync(current));
+    record(current, observe(current));
     while (pending.length) {
       const component = pending.shift()!;
       if (component === ".") continue;
       if (component === "..") { current = path.dirname(current); continue; }
       const file = path.join(current, component);
-      const stat = fs.lstatSync(file);
+      const stat = observe(file);
       if (stat.isSymbolicLink()) {
         const state = JSON.stringify([file, pending]);
         if (++hops > 40 || seen.has(state)) throw new Error("Namespace symlink loop or hop limit exceeded");
         seen.add(state);
         const link = fs.readlinkSync(file);
-        const checked = fs.lstatSync(file);
+        const checked = observe(file);
         if (!checked.isSymbolicLink() || !sameInode(stat, checked) || stat.ctimeMs !== checked.ctimeMs) {
           throw new Error("Namespace link changed during resolution");
         }
@@ -275,7 +282,7 @@ const namespaceSnapshot = (target: string, receipt?: Inode) => {
         // Do not normalize '..' before following symlinks in the target itself.
         if (path.isAbsolute(link)) {
           current = path.parse(link).root;
-          record(current, fs.lstatSync(current));
+          record(current, observe(current));
           pending = [...split(link.slice(current.length)).filter(Boolean), ...pending];
         } else pending = [...split(link).filter(Boolean), ...pending];
       } else {
@@ -284,12 +291,10 @@ const namespaceSnapshot = (target: string, receipt?: Inode) => {
         current = file;
       }
     }
-    const endpoint = fs.lstatSync(current);
+    const endpoint = observe(current);
     record(current, endpoint);
-    // Archive receipts on Windows carry exact 64-bit file IDs. Do not round them
-    // back to Number when binding the reopened endpoint; numeric callers are unchanged.
-    const identity = typeof receipt?.ino === "bigint" ? fs.lstatSync(current, { bigint: true }) : endpoint;
-    if (receipt && !sameInode(receipt, identity)) throw new Error("Session receipt inode changed during namespace confirmation");
+    // Every path snapshot and the opened receipt retain exact device/inode IDs.
+    if (receipt && !sameInode(receipt, endpoint)) throw new Error("Session receipt inode changed during namespace confirmation");
     parents.push(endpoint.isDirectory() ? current : path.dirname(current));
     return { entries, directories, parents, hasSymlinks: hops !== 0 };
 };
@@ -346,7 +351,7 @@ export const syncPathNamespace = (target: string, receipt?: Inode): void => {
         if (!synced.has(current)) {
           const fd = fs.openSync(current, fs.constants.O_RDONLY);
           try {
-            const opened = fs.fstatSync(fd);
+            const opened = fs.fstatSync(fd, { bigint: true });
             const expected = before.directories.get(current);
             if (!opened.isDirectory() || !expected || !sameInode(opened, expected)) throw new Error("Namespace directory changed before barrier");
             fs.fsyncSync(fd);
@@ -371,7 +376,7 @@ export const syncPathNamespaceAsync = async (target: string, receipt: Inode): Pr
     for (const [directory, expected] of [...before.directories].reverse()) {
       const handle = await fs.promises.open(directory, fs.constants.O_RDONLY);
       try {
-        const opened = await handle.stat();
+        const opened = await handle.stat({ bigint: true });
         if (!opened.isDirectory() || !sameInode(opened, expected)) throw new Error("Namespace directory changed before barrier");
         await handle.sync();
       } finally { await handle.close(); }
@@ -484,6 +489,29 @@ export const writeFileAtomic = (
   }
 };
 
+/** Exact kernel identity with historical numeric metadata, from one syscall.
+ * Kept beside AtomicFileWriter's stamp so the eager graph needs no new chunk. */
+export type IdentityStats = Omit<fs.Stats, "dev" | "ino"> & Pick<fs.BigIntStats, "dev" | "ino">;
+
+// Match Node/libuv Number-stat milliseconds, including fractional milliseconds.
+// Number(stat.mtimeMs) truncates them and changes persisted Linux keys.
+const milliseconds = (ns: bigint): number => Number(ns / 1_000_000_000n) * 1_000 + Number(ns % 1_000_000_000n) / 1_000_000;
+export const numericIdentityMetadata = (stat: fs.BigIntStats): IdentityStats => {
+  const result = Object.assign(Object.create(fs.Stats.prototype), stat) as IdentityStats;
+  for (const key of ["mode", "nlink", "uid", "gid", "rdev", "blksize", "size", "blocks"] as const) result[key] = Number(stat[key]);
+  for (const key of ["atime", "mtime", "ctime", "birthtime"] as const) result[`${key}Ms`] = milliseconds(stat[`${key}Ns`]);
+  return result;
+};
+
+export function statIdentitySync(file: fs.PathLike, options: { bigint: true; throwIfNoEntry: false }): fs.BigIntStats | undefined;
+export function statIdentitySync(file: fs.PathLike, options: { bigint: true }): fs.BigIntStats;
+export function statIdentitySync(file: fs.PathLike): IdentityStats;
+export function statIdentitySync(file: fs.PathLike, options: { throwIfNoEntry: false }): IdentityStats | undefined;
+export function statIdentitySync(file: fs.PathLike, options?: { bigint?: boolean; throwIfNoEntry?: boolean }): IdentityStats | fs.BigIntStats | undefined {
+  const stat = options?.throwIfNoEntry === false ? fs.statSync(file, { bigint: true, throwIfNoEntry: false }) : fs.statSync(file, { bigint: true });
+  return stat && (options?.bigint ? stat : numericIdentityMetadata(stat));
+}
+
 /** A single-owner writer (or used under its protocol lock). Equal bytes may skip
  * only a soft-state replacement; durable writes always establish fresh barriers.
  */
@@ -491,7 +519,7 @@ export class AtomicFileWriter {
   constructor(readonly file: string) {}
 
   #stamp(): string {
-    const stat = fs.statSync(this.file);
+    const stat = statIdentitySync(this.file);
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   }
 

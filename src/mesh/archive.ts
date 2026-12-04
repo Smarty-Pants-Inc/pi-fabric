@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { ArchiveSha256, type Sha256State } from "./archive-sha256.js";
-import fs from "node:fs";
+import { identityFs as fs, type IdentityStats } from "../core/file-identity.js";
 import os from "node:os";
 import path from "node:path";
 import { MeshSnapshotRetriesExhaustedError, writeFileAtomic } from "../core/atomic-write.js";
@@ -145,7 +145,7 @@ interface ArchiveDayNamesSnapshot { identity: string; names: string[]; readAt: n
 // Multiple name changes can share one coarse directory timestamp. A listing must be
 // outside that tick both when read and when reused; merely aging a recent entry is unsafe.
 const ARCHIVE_DAY_NAMES_SETTLE_MS = 2000;
-const dayNamesSettled = (stat: fs.Stats, readAt: number): boolean =>
+const dayNamesSettled = (stat: IdentityStats, readAt: number): boolean =>
   Math.max(stat.mtimeMs, stat.ctimeMs) < Math.min(readAt, Date.now()) - ARCHIVE_DAY_NAMES_SETTLE_MS;
 const dayNamesCache = new Map<string, ArchiveDayNamesSnapshot & { bytes: number }>();
 let dayNamesCacheBytes = 0;
@@ -185,7 +185,7 @@ const rangeOutside = (min: number | null, max: number | null, after: number, thr
 
 // Shared by all files/days touched by a sealing pass, not a per-file allowance.
 export const ARCHIVE_DIGEST_SLICE_BYTES = 64 * 1024;
-const fileIdentity = (stat: fs.Stats): string =>
+const fileIdentity = (stat: IdentityStats): string =>
   `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 
 // Growth is NOT append proof: the same inode can be truncated, rewritten and regrown.
@@ -1100,7 +1100,7 @@ export class MeshArchive {
     return { ...index, checksum: rangeChecksum(index) };
   }
 
-  #readRangeIndex(relative: string, stat: fs.Stats): ArchiveRangeIndex | undefined {
+  #readRangeIndex(relative: string, stat: IdentityStats): ArchiveRangeIndex | undefined {
     const identity = fileIdentity(stat);
     const cached = this.#readRanges.get(relative);
     if (cached?.identity === identity) return cached;
@@ -1347,7 +1347,7 @@ export class MeshArchive {
     return `${path.posix.dirname(relative)}/.digest-${createHash("sha256").update(path.posix.basename(relative)).digest("hex")}.json`;
   }
 
-  #loadDigest(relative: string, stat: fs.Stats): DigestCheckpoint {
+  #loadDigest(relative: string, stat: IdentityStats): DigestCheckpoint {
     // A plain (smarty-dev#8305) checkpoint may be missing, stale or torn after a power loss:
     // it is a cache of the segment's own bytes, so anything unreadable is rebuilt from them.
     let saved: DigestCheckpoint | undefined;
@@ -1410,7 +1410,7 @@ export class MeshArchive {
     this.#countLine(digest, entry.event);
   }
 
-  #saveDigest(relative: string, digest: DigestCheckpoint, stat: fs.Stats, durable = true): void {
+  #saveDigest(relative: string, digest: DigestCheckpoint, stat: IdentityStats, durable = true): void {
     digest.identity = fileIdentity(stat);
     writeFileAtomic(path.join(this.dir, this.#digestPath(relative)), `${JSON.stringify(digest)}\n`, { durable });
   }

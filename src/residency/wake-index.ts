@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { lstatIdentitySync, fstatIdentitySync, type IdentityStats } from "../core/file-identity.js";
 import path from "node:path";
 import { writeFileAtomic, syncPathNamespace } from "../core/atomic-write.js";
 import type { MeshEvent } from "../mesh/event-log.js";
@@ -147,8 +148,8 @@ class WakeIndex {
   #stamp = "";
   constructor(readonly file: string, readonly meshRoot: string) {}
   refresh(): void {
-    let stat: fs.Stats;
-    try { stat = fs.lstatSync(this.file); }
+    let stat: IdentityStats;
+    try { stat = lstatIdentitySync(this.file); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       this.pending.clear(); this.#stamp = ""; return;
@@ -160,7 +161,7 @@ class WakeIndex {
     const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     let text: string;
     try {
-      const opened = fs.fstatSync(fd);
+      const opened = fstatIdentitySync(fd);
       if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev ||
           opened.size > RESIDENT_WAKE_INDEX_MAX_BYTES || (process.getuid && opened.uid !== process.getuid()))
         throw new Error("Resident wake index changed during bounded read");

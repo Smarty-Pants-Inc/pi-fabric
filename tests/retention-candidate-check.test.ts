@@ -871,9 +871,9 @@ describe.skipIf(process.platform !== "linux")("E1 live mesh: transient registry 
         return real();
       },
       onLstat: (file, real) => {
-        const stat = real();
-        if (fakeUid && mutated && !restored && file === lock && stat instanceof fs.Stats)
-          return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 });
+        const stat = real() as fs.Stats | fs.BigIntStats | undefined;
+        if (fakeUid && mutated && !restored && file === lock && stat && typeof stat.isDirectory === "function")
+          return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: typeof stat.uid === "bigint" ? stat.uid + 1n : stat.uid + 1 });
         return stat;
       } });
     const plan = await sweep(m.root);

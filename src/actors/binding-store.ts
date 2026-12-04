@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { statIdentitySync } from "../core/file-identity.js";
 import path from "node:path";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import { verifiedRemove } from "../storage/verified-remove.js";
@@ -179,7 +180,7 @@ export class ActorBindingStore {
   #currentFingerprint(): string | undefined {
     if (!this.filePath) return undefined;
     try {
-      const stat = fs.statSync(this.filePath);
+      const stat = statIdentitySync(this.filePath);
       return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
     } catch {
       return undefined;

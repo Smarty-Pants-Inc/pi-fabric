@@ -17,6 +17,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run build
+      - name: Volume and directory identity census
+        shell: pwsh
+        run: |
+          fsutil fsinfo volumeinfo D: | Select-String -Pattern 'File System Name|Volume Name|Supports' | Select-Object -First 8
+          fsutil fsinfo volumeinfo C: | Select-String -Pattern 'File System Name' 
+          Get-Volume | Format-Table DriveLetter,FileSystemType,FileSystemLabel,Size -AutoSize
+          node -e "const fs=require('fs'),p=require('path'),os=require('os');for(const base of [process.env.RUNNER_TEMP, os.tmpdir(), 'C:\\Users\\runneradmin\\AppData\\Local\\Temp']){try{const r=fs.mkdtempSync(p.join(base,'idc-'));let mx=0n,mn=null,big=0;for(let i=0;i<2000;i++){const d=p.join(r,'d'+i);fs.mkdirSync(d);const f=p.join(d,'f');fs.writeFileSync(f,'x');for(const x of [d,f]){const s=fs.statSync(x,{bigint:true});if(s.ino>mx)mx=s.ino;if(mn===null||s.ino<mn)mn=s.ino;if(s.ino>9007199254740991n)big++;}}console.log('IDCENSUS',JSON.stringify({base,min:String(mn),max:String(mx),aboveSafe:big}));}catch(e){console.log('IDCENSUS',base,String(e))}}"
       - name: Real-file identity diagnostic (REPRO lines)
         shell: bash
         run: |

@@ -76,7 +76,7 @@ function fixture() {
   const sources = new Map<string, string>();
   let unsettled = false;
   const agents = { config: DEFAULT_FABRIC_CONFIG.agents, resolveKernel: () => undefined, defaultModel: () => undefined,
-    assertModelAllowed, resolveModelReasonPolicy, actorArchiveSources: () => sources, retentionCustodyVeto: () => unsettled,
+    assertModelAllowed, resolveModelReasonPolicy, actorArchiveSources: () => sources, actorArchiveSource: (_actor: string, _session: string, runId: string) => sources.get(runId), retentionCustodyVeto: () => unsettled,
     run: () => { throw new Error("No worker in this fixture"); }, close: async () => {} } as unknown as AgentManager;
   const open = () => {
     const directory = new ActorDirectory(["alpha", identity, mesh, DEFAULT_FABRIC_CONFIG.mesh, agents, () => {}, {

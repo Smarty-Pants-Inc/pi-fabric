@@ -9362,7 +9362,7 @@ export class ActorManager {
       const runId = actor.lastRunId;
       if (!runId || this.#closing || this.#releaseStrict || this.#canConsumeMesh?.() === false ||
           this.#draining.has(actor.id) || actor.abortController || !this.#canManage(actor.id) || !this.#slotCurrent(actor) ||
-          !this.agents.actorArchiveSources(actor.id, actor.sessionFile).has(runId) ||
+          !this.agents.actorArchiveSource(actor.id, actor.sessionFile, runId) ||
           !this.#nonCompletedActorWorker(actor, runId)) return;
       let recovery = this.#runReconciliations.get(actor.id);
       if (!recovery || recovery.runId !== runId) {

@@ -103,7 +103,7 @@ function open(root = fs.mkdtempSync(path.join(os.tmpdir(), "actor-slot-manager-"
   const actorRoots = { project: path.join(root, "actors"), session: path.join(root, "actors", "alpha") };
   runner = vi.fn(() => { throw new Error("A worker must not launch in this safe suite"); });
   const agents = { config: DEFAULT_FABRIC_CONFIG.agents, resolveKernel: () => undefined, defaultModel: () => undefined,
-    assertModelAllowed, resolveModelReasonPolicy, run: runner, actorArchiveSources: () => new Map(), close: async () => {} } as unknown as AgentManager;
+    assertModelAllowed, resolveModelReasonPolicy, run: runner, actorArchiveSources: () => new Map(), actorArchiveSource: () => undefined, close: async () => {} } as unknown as AgentManager;
   const directory = new ActorDirectory(["alpha", identity, mesh, DEFAULT_FABRIC_CONFIG.mesh, agents, () => {}, {
     persistent: true, rootId: identity.id, claimResidency: "session", releasePaused: true,
     resolvePiModel: model => resolveModel(model),

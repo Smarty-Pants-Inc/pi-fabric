@@ -1,0 +1,26 @@
+name: fv2 win identity repro (diagnostic, pi-fabric#2065)
+
+on:
+  push:
+    branches: ['fv2/win-repeat-identity-**']
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Real-file identity diagnostic (REPRO lines)
+        shell: bash
+        run: |
+          set +e
+          for i in 1 2 3; do node scripts/diag/win-identity-repro.mjs 2>&1 | tee -a repro.log; done
+          grep '^REPRO' repro.log | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0

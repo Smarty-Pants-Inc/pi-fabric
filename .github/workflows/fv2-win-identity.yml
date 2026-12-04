@@ -38,6 +38,14 @@ jobs:
           set +e
           bunx vitest run tests/mesh-store.test.ts -t "recovery-first empty successor" --retry=0 2>&1 | grep -E "Initializer entered|✓|×|FAIL|passed|failed" | head -20
           exit 0
+      - name: COLLIDE run 1 (two live dirs, rmdir-churned, same Number ino?)
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs'),p=require('path');const r=fs.mkdtempSync(p.join(process.env.RUNNER_TEMP,'col-'));const a=p.join(r,'.lock'),b=p.join(r,'.lock2');const t=Date.now();let n=0;for(;n<16600;n++){fs.mkdirSync(a);fs.mkdirSync(b);fs.rmdirSync(a);fs.rmdirSync(b);}fs.mkdirSync(a);fs.mkdirSync(b);const A=fs.lstatSync(a,{bigint:true}),B=fs.lstatSync(b,{bigint:true}),An=fs.lstatSync(a),Bn=fs.lstatSync(b);console.log('COLLIDE',JSON.stringify({run:'1',cycles:n,ms:Date.now()-t,a:{ino:String(A.ino),seq:String(A.ino>>48n),rec:String(A.ino&0xffffffffffffn),numberIno:An.ino},b:{ino:String(B.ino),seq:String(B.ino>>48n),rec:String(B.ino&0xffffffffffffn),numberIno:Bn.ino},bigintEqual:A.ino===B.ino,numberEqual:An.ino===Bn.ino&&An.dev===Bn.dev}));"
+      - name: COLLIDE run 2 (two live dirs, rmdir-churned, same Number ino?)
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs'),p=require('path');const r=fs.mkdtempSync(p.join(process.env.RUNNER_TEMP,'col-'));const a=p.join(r,'.lock'),b=p.join(r,'.lock2');const t=Date.now();let n=0;for(;n<16600;n++){fs.mkdirSync(a);fs.mkdirSync(b);fs.rmdirSync(a);fs.rmdirSync(b);}fs.mkdirSync(a);fs.mkdirSync(b);const A=fs.lstatSync(a,{bigint:true}),B=fs.lstatSync(b,{bigint:true}),An=fs.lstatSync(a),Bn=fs.lstatSync(b);console.log('COLLIDE',JSON.stringify({run:'2',cycles:n,ms:Date.now()-t,a:{ino:String(A.ino),seq:String(A.ino>>48n),rec:String(A.ino&0xffffffffffffn),numberIno:An.ino},b:{ino:String(B.ino),seq:String(B.ino>>48n),rec:String(B.ino&0xffffffffffffn),numberIno:Bn.ino},bigintEqual:A.ino===B.ino,numberEqual:An.ino===Bn.ino&&An.dev===Bn.dev}));"
       - name: Real-file identity diagnostic (REPRO lines)
         shell: bash
         run: |

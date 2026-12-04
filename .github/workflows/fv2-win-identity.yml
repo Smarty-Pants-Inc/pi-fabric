@@ -28,6 +28,16 @@ jobs:
         shell: pwsh
         run: |
           node -e "const fs=require('fs'),p=require('path');const r=fs.mkdtempSync(p.join(process.env.RUNNER_TEMP,'seq-'));const f=p.join(r,'x');let first=null;for(let i=0;i<4000;i++){fs.writeFileSync(f,'x');const s=fs.statSync(f,{bigint:true});if(first===null)first=s.ino;const seq=s.ino>>48n, rec=s.ino&0xffffffffffffn;if(i%250===0||s.ino>9007199254740991n&&i%25===0)console.log('SEQCHURN',JSON.stringify({i,ino:String(s.ino),seq:String(seq),rec:String(rec),aboveSafe:s.ino>9007199254740991n,numberIno:Number(s.ino)}));fs.unlinkSync(f);}"
+      - name: Object census for the 12-01 '.lock' value (dir create/rename-away/recreate, roots)
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs'),p=require('path');const S=x=>{try{const s=fs.lstatSync(x,{bigint:true});return {path:x,dev:String(s.dev),ino:String(s.ino),seq:String(s.ino>>48n),aboveSafe:s.ino>9007199254740991n,dir:s.isDirectory(),link:s.isSymbolicLink()}}catch(e){return {path:x,err:String(e.code)}}};for(const x of ['D:\\','D:\\a','D:\\a\\_temp',process.env.RUNNER_TEMP])console.log('OBJ',JSON.stringify(S(x)));const root=fs.mkdtempSync(p.join(process.env.RUNNER_TEMP,'lockc-'));const lock=p.join(root,'.lock');for(let i=0;i<300;i++){fs.mkdirSync(lock);fs.writeFileSync(p.join(lock,'owner'),'x');const s=S(lock);if(i<3||i%50===0||s.aboveSafe)console.log('LOCKDIR',i,JSON.stringify(s));fs.renameSync(lock,p.join(root,'.lock.dead.'+i));}"
+      - name: Run the real 12-01 failing case once, print the object it stats
+        shell: bash
+        run: |
+          set +e
+          bunx vitest run tests/mesh-store.test.ts -t "recovery-first empty successor" --retry=0 2>&1 | grep -E "Initializer entered|✓|×|FAIL|passed|failed" | head -20
+          exit 0
       - name: Real-file identity diagnostic (REPRO lines)
         shell: bash
         run: |

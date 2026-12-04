@@ -86,7 +86,7 @@ describe("bridge-nats contract ids", () => {
 
   it("states the destination class table from the entry alone", () => {
     expect(bridgeNatsDestinationClass({ kind: "root", side: "nats", principal: "Kate" })).toBe("seat");
-    expect(bridgeNatsDestinationClass({ kind: "root", side: "file", principal: "Paul" })).toBe("seat");
+    expect(bridgeNatsDestinationClass({ kind: "root", side: "file", principal: "Sam" })).toBe("seat");
     expect(bridgeNatsDestinationClass({ kind: "root", side: "nats" })).toBe("movedLead");
     expect(bridgeNatsDestinationClass({ kind: "root", side: "file" })).toBe("fileParticipant");
     expect(bridgeNatsDestinationClass({ kind: "actor", side: "file" })).toBe("fileParticipant");

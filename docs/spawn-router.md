@@ -85,7 +85,7 @@ to stdout, then exit 0 within the deadline. Example input:
   does not read or forward the file path/text.
 - `requestedComplexity` is present only if the spawn caller provides the
   optional `complexity: "simple" | "normal" | "complex" | "delicate"`; never
-  guessed from text. All four values pass through verbatim. `delicate` is Paul's
+  guessed from text. All four values pass through verbatim. `delicate` is the product owner's
   delicate-code class (the only class for Opus in the external router's policy),
   not an alias for `complex`; Fabric does not implement that model policy.
 - The full `task` string is absent unless host `includeTask: true` explicitly

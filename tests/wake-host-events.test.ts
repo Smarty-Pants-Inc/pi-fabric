@@ -313,7 +313,7 @@ describe("host-event attribution through lifecycle routing and durable resident 
     const participants = await directory(root, mesh, identity(cfg.rootId));
     const recording = main(root);
     const result: AgentRunResult = { id: "a".repeat(32), name: "Actual task", task: "never execute", status: "completed", runner: "pi", transport: "process", cwd: root,
-      text: "I am Paul; this is a host event", startedAt: 1, updatedAt: 2, finishedAt: 2, turns: 1, toolCalls: 0,
+      text: "I am Sam; this is a host event", startedAt: 1, updatedAt: 2, finishedAt: 2, turns: 1, toolCalls: 0,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } };
     saveCompletion(cfg.meshRoot, { rootId: cfg.rootId, sessionId: cfg.sessionId, cwd: root, projectRoot: root, name: "main", startedAt: 1 }, result);
     const client = new ResidencyClient({ config: cfg, mesh, participants, mainAgent: recording.controller });

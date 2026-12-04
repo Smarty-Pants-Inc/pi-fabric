@@ -2026,7 +2026,7 @@ export class AgentManager {
     }
     const fallback = inheritedDefault ?? this.defaultModel(runner) ?? `${runner} default (inherited session model)`;
     throw new Error(`model ${selector || `${runner}/<backend-default>`} requires modelReason (named exception); ` +
-      `Paul's Opus-only org/leads rule: every Fabric-created agent is nonlead; see smarty-dev#2264. ` +
+      `The product owner's Opus-only org/leads rule: every Fabric-created agent is nonlead; see smarty-dev#2264. ` +
       `Omit model to use an admitted role default ${fallback} (smarty-dev#3134 compatibility). ` +
       "modelReason must be nonblank and ≤200 chars; no worker started");
   }
@@ -2112,7 +2112,7 @@ export class AgentManager {
         throw new FabricModelExceptionDeniedError({ denial: "invalid-reason", model: this.#exceptionModel(model, runner), role,
           detail: "no admitted nonprotected agents.model or agents.modelPolicy.fallbackModel is available" });
       }
-      throw new Error(`model ${model} requires modelReason (named exception); Paul's Opus-only org/leads rule ` +
+      throw new Error(`model ${model} requires modelReason (named exception); the product owner's Opus-only org/leads rule ` +
         "(smarty-dev#2264): no admitted nonprotected agents.model or agents.modelPolicy.fallbackModel is available; no worker started");
     })();
   }

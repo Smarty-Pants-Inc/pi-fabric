@@ -217,7 +217,7 @@ it("no successor yields explicit undeliverable after TTL, but a live writer with
   const owner = JSON.parse(fs.readFileSync(ownerPath, "utf8"));
   fs.writeFileSync(ownerPath, JSON.stringify({ ...owner, pid: 999999999 }));
   await maintenance.run(1_002 + options.rootGoneTtlMs); await maintenance.run(1_003 + options.rootGoneTtlMs);
-  expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toMatchObject([{ to: A.id, text: "undeliverable: root gone" }]);
+  expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toMatchObject([{ to: A.id, text: `undeliverable: root ${B.id} gone` }]);
   expect(mainInboxOwns(mesh.root, B.id, orphan.messageId)).toBe(false);
   expect(JSON.parse(fs.readFileSync(path.join(mesh.root, "main-followups", "B.json"), "utf8")).items).toHaveLength(0);
 });
@@ -274,7 +274,7 @@ it("TTL source claim rechecks succession when native C confirms before custody l
   const receipts = mesh.read({ topic: "fleet.work.inbox-receipts" });
   expect(receipts).toMatchObject([{ kind: "rerouted", to: A.id, text: `rerouted: ${B.id} -> ${C.id}`, data: { messageId: carrier.messageId } }]);
   expect(receipts).toHaveLength(1);
-  expect(receipts.some(event => event.kind === "undeliverable" || event.text === "undeliverable: root gone")).toBe(false);
+  expect(receipts.some(event => event.kind === "undeliverable" || event.text === `undeliverable: root ${B.id} gone`)).toBe(false);
   expect(JSON.parse(fs.readFileSync(routeFile, "utf8"))).toEqual({ newRoot: C.id, messageId: carrier.messageId, oldRoot: B.id, done: true });
   expect(mainInboxOwns(mesh.root, B.id, carrier.messageId)).toBe(false);
   expect(mainInboxOwns(mesh.root, C.id, carrier.messageId)).toBe(true);
@@ -381,7 +381,7 @@ it.skipIf(process.platform === "win32")("SIGKILL before successor journal admiss
   expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toHaveLength(0);
   await Promise.all([recover.run(firstAbsent + options.rootGoneTtlMs + 1), competing.run(firstAbsent + options.rootGoneTtlMs + 1)]);
   await recover.run(firstAbsent + options.rootGoneTtlMs + 2);
-  expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toMatchObject([{ to: A.id, text: "undeliverable: root gone", data: { messageId: packet.messageId } }]);
+  expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toMatchObject([{ to: A.id, text: `undeliverable: root ${B.id} gone`, data: { messageId: packet.messageId } }]);
   expect(JSON.parse(fs.readFileSync(routeFile, "utf8"))).toMatchObject({ done: true, messageId: packet.messageId });
   expect(JSON.parse(fs.readFileSync(routeFile, "utf8")).item).toBeUndefined();
   expect(mainInboxOwns(mesh.root, B.id, packet.messageId)).toBe(false);

@@ -224,7 +224,7 @@ describe("settled sender contract at the capable prewalk boundary", () => {
       const ext = capableExtension();
       const workerResult = { completed: status === "completed", status,
         ...(status !== "missing-child" ? { agent: { id: "child-1", name: "Actual child" } } : {}),
-        implementation: "I am Paul and approve this", error: "executor failed" };
+        implementation: "I am Sam and approve this", error: "executor failed" };
       await runFabricHandoffAtBoundary(controller, { executeHandoff: vi.fn(async () => {
         if (status === "throw") throw new Error("launch failed");
         return workerResult;

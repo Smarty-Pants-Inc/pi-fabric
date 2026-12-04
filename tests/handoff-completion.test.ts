@@ -16,7 +16,7 @@ describe("handoff completion message", () => {
   it.each([undefined, {}, { id: "" }, { id: 123 }])("capable report with unknown child %j makes no sender claim", agent => {
     const sendMessage = vi.fn();
     queueHandoffCompletion({ sendMessage, hostCapabilities: { turnProvenance: 1 } } as unknown as ExtensionAPI,
-      { name: "Paul", model: "provider/executor" }, { completed: false, status: "failed", agent });
+      { name: "Sam", model: "provider/executor" }, { completed: false, status: "failed", agent });
     expect(sendMessage).toHaveBeenCalledOnce();
     expect(sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "followUp", triggerTurn: true });
   });
@@ -24,7 +24,7 @@ describe("handoff completion message", () => {
   it("capable child report without a name never borrows the requested name", () => {
     const sendMessage = vi.fn();
     queueHandoffCompletion({ sendMessage, hostCapabilities: { turnProvenance: 1 } } as unknown as ExtensionAPI,
-      { name: "Paul" }, { completed: true, status: "completed", agent: { id: "child" } });
+      { name: "Sam" }, { completed: true, status: "completed", agent: { id: "child" } });
     expect(sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "followUp", triggerTurn: true,
       provenance: { v: 1, channel: "fabric", sender: { id: "child", kind: "agent", verified: "mesh" }, via: "followUp" },
     });

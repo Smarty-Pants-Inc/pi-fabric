@@ -671,8 +671,8 @@ export class RootInbox {
   }
 
   /**
-   * Whether an event was acknowledged (smarty-dev#8962): its id is in the acked set, or its
-   * sequence is at or below its own high-water mark. Cached state only: native adoption/async
+   * Whether an event was acknowledged (smarty-dev#8962): an exact delivery receipt, an acked id,
+   * or a sequence at or below its own high-water mark. Cached state only: native adoption/async
    * reads warm original addressed ledgers before restored carriers enter context, never here.
    */
   acked(id: string, sequence?: number): boolean {
@@ -684,8 +684,11 @@ export class RootInbox {
     // An exact id receipt in any adopted ledger is positive proof, unlike an unrelated mark.
     if (!inbox) return this.#hasConsumedReceipt(id);
     if (!inbox.#state) return false;
-    if (status === "received" || status === "reserved") return inbox.#acks.has(id) || inbox.#delivered.has(eventReceipt(id));
-    return inbox.#acks.has(id) || (sequence !== undefined && sequence <= inbox.#mark());
+    // Commit prunes individual ack ids at the mark, but an authentic late copy can still be
+    // recognized by its exact receipt in this ledger without inferring anything from a sequence.
+    if (inbox.#acks.has(id) || inbox.#delivered.has(eventReceipt(id))) return true;
+    if (status === "received" || status === "reserved") return false;
+    return sequence !== undefined && sequence <= inbox.#mark();
   }
 
   /**

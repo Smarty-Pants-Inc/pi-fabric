@@ -56,6 +56,9 @@ const texts = (content: unknown): string[] => typeof content === "string" ? [con
     return typeof text === "string" ? [text] : [];
   }) : [];
 
+/** A superseded carrier can still have a summary of work not shown by either attempt. */
+export const rootInboxHasOverflow = (content: unknown): boolean => texts(content).some(text => OVERFLOW_COUNT.test(text));
+
 /** Pending summary counts are independent of shown-only ids and legacy sequence bounds. */
 const eventSequences = (content: unknown): { shown: Map<string, number>; overflowCount: number; overflowSequence?: number } => {
   const shown = new Map<string, number>();

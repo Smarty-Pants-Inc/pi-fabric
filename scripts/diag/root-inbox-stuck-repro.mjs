@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Run from this pi-fabric checkout after bun install --frozen-lockfile && bun run build:
-// node scripts/diag/root-inbox-stuck-repro.mjs "$TASK_OUT" [--expect-fixed] [idle-native boundary-control steer lost idle-seam]
+// node scripts/diag/root-inbox-stuck-repro.mjs "$TASK_OUT" [--expect-fixed] [idle-native boundary-control steer lost idle-seam over-horizon over-horizon-control]
 // Runs each requested arm twice in an isolated process. No Pi/Fabric sources are patched.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -12,8 +12,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const here = fileURLToPath(import.meta.url);
 const repo = path.resolve(path.dirname(here), '../..');
-const arms = ['idle-native', 'boundary-control', 'steer', 'lost', 'idle-seam'];
+const arms = ['idle-native', 'boundary-control', 'steer', 'lost', 'idle-seam', 'over-horizon', 'over-horizon-control'];
 const pressureTurns = 6;
+const lateHorizonMs = 30_000;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const write = (file, value) => fs.writeFileSync(file, json(value));
@@ -50,10 +51,11 @@ if (process.argv[2] === '--worker') {
       const scratch = fs.mkdtempSync(path.join(process.env.TMPDIR, `${label}-`));
       const dirs = Object.fromEntries(['home', 'tmp', 'mesh', 'profile', 'workspace', 'sessions'].map(name => [name, path.join(scratch, name)]));
       for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { mode: 0o700 });
-      // Do not inherit the user's Pi/smarty profile, mesh, token, provider, or auth environment.
+      // Do not inherit the user's Pi profile, mesh, token, provider, or auth environment.
       const env = { PATH: '/usr/bin:/bin', HOME: dirs.home, TMPDIR: dirs.tmp, LANG: 'C.UTF-8',
         PI_OFFLINE: '1', PI_CODING_AGENT_DIR: dirs.profile, PI_FABRIC_MESH_ROOT: dirs.mesh,
-        PI_FABRIC_MESH_STATE_BACKEND: 'file', PI_FABRIC_INBOX_WAKE_MS: '100', PI_FABRIC_INBOX_WAKE_COOLDOWN_MS: '0' };
+        PI_FABRIC_MESH_STATE_BACKEND: 'file', PI_FABRIC_INBOX_WAKE_MS: '100', PI_FABRIC_INBOX_WAKE_COOLDOWN_MS: '0',
+        ...(arm.startsWith('over-horizon') ? { PI_FABRIC_INBOX_HORIZON_MS: String(lateHorizonMs) } : {}) };
       const log = fs.openSync(path.join(outDir, 'worker.log'), 'w');
       let child;
       try {
@@ -88,7 +90,8 @@ async function run(arm, out, fixed) {
     triggeredMessageQueuesBehindPreflight: true, promptPendingVisible: true,
   };
   let session, mesh, manager, event, stateKey, result, driverPrompt, releaseHeld;
-  let activation = true, inferences = 0;
+  const late = arm.startsWith('over-horizon');
+  let activation = true, inferences = 0, runs = 0;
   const attempts = [], boundaries = [], seen = [], errors = [];
   try {
     write(path.join(agentDir, 'fabric.json'), { fullCodeMode: true, prewalk: { enabled: false }, components: [],
@@ -148,7 +151,8 @@ async function run(arm, out, fixed) {
               return send(message, options);
             }
             const dropped = arm === 'lost' && attempts.length === 0 && options?.deliverAs === 'followUp' && options?.triggerTurn === true;
-            const item = { dropped, ids: message.details.ids, nonce: message.details.nonce, options, inference: inferences };
+            const item = { dropped, ids: message.details.ids, nonce: message.details.nonce, options, inference: inferences,
+              streaming: session.isStreaming, late: String(message.content).includes('(delivered late:') };
             attempts.push(item);
             observed('sendMessage', item);
             if (!dropped) return send(message, options);
@@ -173,6 +177,7 @@ async function run(arm, out, fixed) {
     ({ session } = await createAgentSession({ cwd, agentDir, model, modelRuntime, resourceLoader, settingsManager, sessionManager: manager }));
     await session.bindExtensions({ onError: e => { errors.push(e); trace('extension-error', { error: e }); } });
     session.subscribe(e => {
+      if (e.type === 'agent_start' && !activation) trace('agent_start', { run: ++runs });
       if (e.type === 'agent_settled') observed('agent_settled', { outcome: e.outcome });
       if (e.type === 'tool_execution_end') trace('tool_execution_end', { tool: e.toolName, isError: e.isError });
     });
@@ -241,7 +246,7 @@ async function run(arm, out, fixed) {
         result = { outcome: 'native idle wake unavailable; manual turn acked', idle, state: observed('idle-manual-acked') };
       }
     } else {
-      const pressure = arm === 'boundary-control' ? 0 : pressureTurns;
+      const pressure = arm === 'boundary-control' || arm === 'over-horizon-control' ? 0 : pressureTurns;
       const gates = pressure + 1; // Last response has no new steer, so Pi gets a chance to drain followUps.
       const releases = new Map();
       faux.setResponses([...Array(gates)].map((_, index) => async context => {
@@ -260,7 +265,9 @@ async function run(arm, out, fixed) {
       const graceMs = 60_000;
       await sleep(Math.max(0, event.createdAt + graceMs + 100 - Date.now()));
       assert.ok(session.isStreaming);
-      observed('steer-grace-elapsed', { ageMs: Date.now() - event.createdAt, graceMs });
+      const ageMs = Date.now() - event.createdAt;
+      if (late) assert.ok(ageMs > lateHorizonMs);
+      observed('steer-grace-elapsed', { ageMs, graceMs, ...(late ? { horizonMs: lateHorizonMs } : {}) });
       for (let turn = 1; turn <= gates; turn++) {
         await waitFor(() => releases.has(turn), `gated faux inference ${turn}`);
         if (turn <= pressure) {
@@ -276,9 +283,10 @@ async function run(arm, out, fixed) {
       assert.ok(first && held(first), 'first turn_end never actually held the event in durable pending');
       assert.ok(first.issuer, 'could not observe the real per-session receipt issuer');
       assert.equal(attempts[0]?.options?.deliverAs, 'followUp');
-      assert.equal(attempts[0]?.options?.triggerTurn, true);
+      assert.equal(attempts[0]?.options?.triggerTurn, !late);
+      assert.equal(attempts[0]?.late, late);
       assert.equal(attempts[0]?.dropped, arm === 'lost');
-      for (let turn = 1; turn <= pressure; turn++) {
+      for (let turn = 1; !late && turn <= pressure; turn++) {
         const pre = boundaries.find(b => b.position === 'before-fabric' && b.inference === turn);
         const post = boundaries.find(b => b.position === 'after-fabric' && b.inference === turn);
         if (fixed) {
@@ -298,7 +306,37 @@ async function run(arm, out, fixed) {
         assert.equal(post.issuer.queued[event.id], post.issuer.turn);
         assert.equal(post.followUps.some(m => m.ids?.includes(event.id)), arm === 'steer');
       }
-      if (fixed && pressure) {
+      if (late) {
+        const beforeRelease = boundaries.find(b => b.position === 'before-fabric' && b.inference === pressure);
+        assert.ok(attempts.every(a => a.late && a.options.triggerTurn !== true &&
+          (a.options.deliverAs !== 'steer' || a.streaming)), 'late delivery must not wake an idle session');
+        if (pressure) {
+          assert.ok(beforeRelease?.preview?.some(m => m.role === 'user' || m.ids?.includes(event.id)),
+            'no competing queued work at the last steered boundary');
+          if (fixed) {
+            assert.ok(seen[0] <= pressure, 'late carrier must reach the model under steer pressure');
+            assert.ok(acked(beforeRelease), 'late carrier must be acknowledged before steering stops');
+          } else {
+            assert.ok(held(beforeRelease) && beforeRelease.receipts.length === 0 && !seen.some(turn => turn <= pressure),
+              'late answer did not stay pending under pressure');
+          }
+        } else {
+          await sleep(350); // Observe several wake intervals before sending the explicit next prompt.
+          assert.equal(inferences, 1, 'passive delivery started another inference');
+          assert.equal(attempts.length, 1, 'expected a single passive send');
+        }
+        assert.equal(runs, 1, 'late delivery must not start another run');
+        assert.ok(acked(firstClear), 'late carrier must be recorded and committed when the run settles');
+        if (!seen.length) {
+          observed('late-passive-before-next-prompt', { runs, inferences });
+          await session.prompt('Inspect the one passive answer on the next ordinary scratch prompt.');
+          assert.equal(runs, 2, 'only the explicit prompt may start another run');
+          assert.deepEqual(seen, [inferences], 'the next ordinary prompt must see the passive carrier');
+        }
+        result = { outcome: pressure ? (fixed ? 'late answer delivered and acked under steer pressure'
+          : 'late answer pending throughout steer pressure') : 'late answer delivered passively with no extra run',
+          pressure, beforeRelease, state: observed('late-delivered') };
+      } else if (fixed && pressure) {
         assert.equal(attempts.length, 2, 'exactly one promotion must be sent');
         const promotion = attempts[1];
         assert.equal(promotion.options.deliverAs, 'steer');
@@ -346,6 +384,7 @@ async function run(arm, out, fixed) {
           pressure, state: observed('delivered') };
       }
     }
+    assert.equal(counts().length, 1, 'expected one persisted transcript carrier for this event');
     assert.deepEqual(errors, [], 'unexpected Pi extension errors');
   } catch (error) {
     result = { error: error.stack ?? String(error) };
@@ -363,7 +402,7 @@ async function run(arm, out, fixed) {
       if (source && fs.existsSync(source)) fs.copyFileSync(source, path.join(out, target));
     }
     write(path.join(out, 'result.json'), { stateKey, eventId: event?.id, eventSequence: event?.sequence,
-      attempts, providerSawAnswerOn: seen, ...result });
+      attempts, runs, inferences, providerSawAnswerOn: seen, ...result });
     try { await session?._extensionRunner.emit({ type: 'session_shutdown', reason: 'exit' }); }
     finally { session?.dispose(); mesh?.closeState(); }
   }

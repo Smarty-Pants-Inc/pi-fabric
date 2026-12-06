@@ -591,20 +591,26 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     let second: string, third: string, inferences = 0, settled = 0;
     const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
     try {
-      faux.setResponses(Array.from({ length: 53 }, (_, index) => async () => {
+      // One initial turn, 50 user steers, and at most two carrier turns per later event
+      // (promotion and the original followUp, which drains without an event payload).
+      const steerTurns = 50, maxInferences = 1 + steerTurns + 4;
+      faux.setResponses(Array.from({ length: maxInferences }, (_, index) => async () => {
         const turn = index + 1; inferences++;
         expect(settled).toBe(0); // No fresh run or completed-settle escape hatch.
         if (turn === 1) second = missedWork("later work inside the same run");
-        if (turn === 25) third = missedWork("work behind the pending followUp");
+        if (turn === 25) third = missedWork("more work inside the busy run");
         if (turn >= 2) expect(cursor().after).toBeGreaterThanOrEqual(firstSequence);
-        if (turn <= 50) await session.steer(`continue busy work ${turn}`);
-        if (turn <= 51) expect(ids()).toEqual([first]);
-        if (turn === 52) expect(ids()).toEqual([first, second]);
-        if (turn === 53) expect(ids()).toEqual([first, second, third]);
+        if (turn <= steerTurns) await session.steer(`continue busy work ${turn}`);
+        if (turn === 10) expect(ids()).toEqual([first, second]);
+        if (turn === 35) {
+          expect(ids()).toEqual([first, second, third]);
+          expect(cursor().pending).toBeUndefined();
+        }
         return fauxAssistantMessage(`busy turn ${turn}`);
       }));
       await session.prompt("keep working");
-      expect(inferences).toBe(53);
+      expect(inferences).toBeGreaterThan(steerTurns);
+      expect(inferences).toBeLessThanOrEqual(maxInferences);
       expect(settled).toBe(1);
       expect(ids()).toEqual([first, second!, third!]);
       expect(new Set(ids()).size).toBe(3);

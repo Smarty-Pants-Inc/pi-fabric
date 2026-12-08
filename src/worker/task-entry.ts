@@ -116,6 +116,7 @@ if (process.env.PI_FABRIC_TERMINAL_TASK === "1") {
   if (!directory || !runId) throw new Error("Terminal task has no owned run identity");
   installTerminalControlFrameFence(process.stdin, directory, runId);
   const totals = { turns: 0, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } };
+  let lastAssistant: Extract<(typeof runtime.session.agent.state.messages)[number], { role: "assistant" }> | undefined;
   // IPC can overtake stdout during a large final answer. Keep native attempt
   // accounting ahead of the terminal listener so its immutable status remains
   // complete even when the worker has not consumed earlier stream frames yet.
@@ -123,19 +124,23 @@ if (process.env.PI_FABRIC_TERMINAL_TASK === "1") {
     if (event.type === "turn_end") totals.turns++;
     if (event.type === "tool_execution_start") totals.toolCalls++;
     if (event.type === "message_end" && event.message.role === "assistant") {
+      lastAssistant = event.message;
       const usage = event.message.usage;
       for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) totals.usage[key] += usage[key];
       totals.usage.cost += usage.cost.total;
     }
   });
-  installTerminalAnswerBoundary(runtime.session, directory, runId, receipt => {
-    const message = [...runtime.session.agent.state.messages].reverse().find(message => message.role === "assistant");
-    // Do not write around native RPC's serialized stdout queue: a large answer
-    // may still be flushing. IPC preserves this receipt frame independently.
+  installTerminalAnswerBoundary(runtime.session, directory, runId, (receipt, settled) => {
+    const message = settled ? lastAssistant : [...runtime.session.agent.state.messages].reverse().find(message => message.role === "assistant");
+    // This assistant is the latest usage delta for the worker's timestamp
+    // deduplication, not necessarily the source of the selected answer. A
+    // notice reply still incurs usage; never re-send the earlier answer's delta.
     const assistant = message?.role === "assistant" ? { usage: message.usage, model: message.model,
       provider: message.provider, timestamp: message.timestamp } : undefined;
-    process.send?.({ type: "fabric_final_answer", runId, receiptId: receipt.id, assistant,
-      totals: { ...totals, turns: totals.turns + 1 } });
+    // Do not write around native RPC's serialized stdout queue: a large answer
+    // may still be flushing. IPC preserves this receipt frame independently.
+    process.send?.({ type: "fabric_final_answer", runId, receiptId: receipt.id, assistant, ...settled,
+      totals: { ...totals, turns: totals.turns + (settled ? 0 : 1) } });
   }, process.env.PI_FABRIC_REPLY_FILE, process.env.PI_FABRIC_TASK_RESUMING === "1");
   process.channel?.unref();
 }

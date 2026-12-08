@@ -4,6 +4,7 @@ import type { Readable } from "node:stream";
 import { writeFileAtomic } from "../core/atomic-write.js";
 import { REPLY_TOOL_NAME } from "../core/reply-tool-identity.js";
 import { followUpFile, followUpState } from "../agents/follow-up-delivery.js";
+import { followUpAdmissionFailed, hasFollowUpBatch, shouldSkipFollowUpAnswer } from "./follow-up-answer.js";
 import { queuedTerminalControls, settleTerminalControl, terminalControlInputId } from "./terminal-controls.js";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { finalAssistantText, readFinalAnswerReceipt, saveFinalAnswerReceipt, type FinalAnswerReceipt } from "./terminal-answer.js";
@@ -51,15 +52,27 @@ export const installTerminalControlFrameFence = (input: Readable, runDirectory: 
   }) as typeof input.emit;
 };
 
+interface SettledAnswerSource {
+  sourceEntryId: string | undefined;
+  sourceAssistantOrdinal: number;
+}
+
 /** Task-only native boundary. AgentSession's awaited agent listener runs first:
  * extension message replacements and SessionManager.appendMessage complete before
  * this listener, while finishTurn and both queue drains have not started yet.
  * Actors deliberately never install this fence.
  */
 export const installTerminalAnswerBoundary = (session: AgentSession, runDirectory: string, runId: string,
-  recorded: (receipt: FinalAnswerReceipt) => void, replyFile?: string, resuming = false): void => {
+  recorded: (receipt: FinalAnswerReceipt, settled?: SettledAnswerSource) => void, replyFile?: string, resuming = false): void => {
   let receipt = readFinalAnswerReceipt(runDirectory, runId);
   const agent = session.agent;
+  // The worker gives every task attempt an identity, including SDKs without
+  // correlated ingress. Only an ingress-capable session can take path B.
+  const attempt = "submitUserMessage" in session && typeof session.submitUserMessage === "function"
+    ? process.env.PI_FABRIC_TRACKED_BATCH_ATTEMPT : undefined;
+  let assistantOrdinal = 0;
+  let leafBeforeAssistantEnd: string | null | undefined;
+  let deferred: { text: string; source: SettledAnswerSource } | undefined;
   // Only the worker's same-run replacement signal or an error observed in this
   // native attempt establishes recovery. Inherited parent transcript errors do
   // not authorize continuation of an ordinary task after its final answer.
@@ -125,20 +138,21 @@ export const installTerminalAnswerBoundary = (session: AgentSession, runDirector
   const queueFollowUp = agent.followUp.bind(agent);
   agent.followUp = (...args) => { if (receipt) { discard(args[0]); session.clearQueue(); return; } rememberQueued(args[0]); queueFollowUp(...args); };
   const finishTurn = agent.finishTurn;
-  const record = (text: string): void => {
+  const record = (text: string, settled?: SettledAnswerSource): void => {
     receipt = saveFinalAnswerReceipt(runDirectory, runId, text);
     session.clearQueue();
     // Synchronous child-local notification discards extension-held inputs before
     // IPC/EOF can start teardown. It is not a transport ACK or a registry sweep.
     process.emit("fabric-terminal-answer", runDirectory);
-    recorded(receipt);
+    recorded(receipt, settled);
   };
   agent.finishTurn = async (...args) => {
     // A successful fabric_reply is the structured task's final answer, even
     // though its assistant message contains a tool call. Core's terminate:true
     // skips tool continuation but does NOT skip queue draining. Seal the reply
     // file first, then apply the same task-only native fence before that drain.
-    if (!receipt && replyFile && args[0].toolResults.some(result => result.toolName === REPLY_TOOL_NAME && !result.isError)) {
+    if (!receipt && replyFile && args[0].toolResults.some(result => result.toolName === REPLY_TOOL_NAME && !result.isError) &&
+        !followUpAdmissionFailed(runDirectory, attempt)) {
       const reply = fs.readFileSync(replyFile, "utf8");
       JSON.parse(reply); // Never seal a partial/malformed tool artifact.
       writeFileAtomic(replyFile, reply, { durable: true });
@@ -150,21 +164,49 @@ export const installTerminalAnswerBoundary = (session: AgentSession, runDirector
   };
   agent.subscribe(event => {
     if (receipt) { session.clearQueue(); return; }
-    if (event.type !== "message_end") return;
-    if (event.message.role === "assistant" &&
-        (event.message.stopReason === "error" || event.message.stopReason === "aborted")) recovering = true;
+    // Pi starts each assistant occurrence before ending it, including tools and
+    // failures. Core agent_start can repeat within a single session settlement.
+    if (event.type === "message_start" && event.message.role === "assistant") assistantOrdinal++;
+    if (event.type !== "message_end" || event.message.role !== "assistant") return;
+    if (event.message.stopReason === "error" || event.message.stopReason === "aborted") recovering = true;
     const text = finalAssistantText(event.message);
-    if (text === undefined) return;
+    if (text === undefined || followUpAdmissionFailed(runDirectory, attempt) ||
+        shouldSkipFollowUpAnswer(runDirectory, attempt, assistantOrdinal)) return;
     const nativeQueued = agent.hasQueuedMessages();
-    // A held tracked input has not reached native admission yet. With no native
-    // queue owning it, let turn_end/before_settle finish that admission; the
-    // worker already retains custody until consumption/cancellation. Ordinary
-    // late native queues remain fenced, but recovery must drain its inherited
-    // queues before its last successful response can become the task final.
-    if ((recovering && nativeQueued) || (hasPendingFollowUpAdmission() && (recovering || !nativeQueued))) return;
+    // Without B, keep the existing late-queue fence and recovery drain. Once a
+    // capable hold has happened, even a valid later answer must wait for the
+    // session boundary: before_settle may still admit another batch.
+    if (hasFollowUpBatch(runDirectory, attempt) || (recovering && nativeQueued) ||
+        (hasPendingFollowUpAdmission() && (recovering || !nativeQueued))) {
+      if (attempt) {
+        // The session event precedes the append; this raw event follows it.
+        // Owned journals can return detached messages, so use the new leaf ID
+        // rather than object identity or consuming RPC's entry-ID capture.
+        const entry = session.sessionManager.getLeafEntry();
+        const sourceEntryId = entry?.type === "message" && entry.message.role === "assistant" && entry.id !== leafBeforeAssistantEnd
+          ? entry.id : undefined;
+        deferred = { text, source: { sourceEntryId, sourceAssistantOrdinal: assistantOrdinal } };
+      }
+      return;
+    }
     // Persist before making the native loop terminal or notifying the worker.
     // A failed stable-storage barrier propagates as a run failure, not success.
     record(text);
+  });
+  if (attempt) session.subscribe(event => {
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      leafBeforeAssistantEnd = session.sessionManager.getLeafId();
+    }
+    if (event.type !== "agent_settled") return;
+    const answer = deferred;
+    deferred = undefined; // Only session settlement ends the selection window, not core agent_end.
+    if (!answer || receipt || event.aborted || !("outcome" in event) || event.outcome !== "completed" ||
+        !hasFollowUpBatch(runDirectory, attempt) || followUpAdmissionFailed(runDirectory, attempt) ||
+        agent.hasQueuedMessages() || hasPendingFollowUpAdmission()) return;
+    // A cancelled Fabric receipt doesn't block this seal just because its
+    // terminal-control row still says queued. Only the existing child-local
+    // discard paths can ACK forwarded controls; settlement doesn't sweep them.
+    record(answer.text, answer.source);
   });
   if (receipt) { session.clearQueue(); recorded(receipt); }
 };

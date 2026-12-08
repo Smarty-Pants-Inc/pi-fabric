@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { COMMENT_CUT_REASON, cutsCommentList } from "../core/comment-cut.js";
 import { REPLY_TOOL_NAME } from "../core/reply-tool-identity.js";
+import { shouldSkipCurrentFollowUpAnswer } from "./follow-up-answer.js";
 
 /** The tool a structured Pi run replies through (smarty-dev#967). */
 export const REPLY_TOOL = REPLY_TOOL_NAME;
@@ -16,6 +17,8 @@ export default function replyTool(pi: ExtensionAPI): void {
   const schemaFile = process.env.PI_FABRIC_REPLY_SCHEMA_FILE;
   const replyFile = process.env.PI_FABRIC_REPLY_FILE;
   if (!schemaFile || !replyFile) return;
+  const runDirectory = process.env.PI_FABRIC_AGENT_RUN_DIR;
+  const attempt = process.env.PI_FABRIC_TRACKED_BATCH_ATTEMPT;
   const parameters = JSON.parse(fs.readFileSync(schemaFile, "utf8")) as Record<string, unknown>;
   let replied = false;
   // smarty-dev#1469: a directive actor never cuts an issue or PR comment list. This hook loads only
@@ -36,6 +39,10 @@ export default function replyTool(pi: ExtensionAPI): void {
     parameters: parameters as never,
     async execute(_toolCallId, params) {
       if (replied) throw new Error("You already replied; only the first fabric_reply call is delivered.");
+      // The published file can be accepted independently of assistant text selection.
+      if (runDirectory && attempt && shouldSkipCurrentFollowUpAnswer(runDirectory, attempt)) {
+        throw new Error("A cancellation notice continuation cannot deliver a fabric_reply.");
+      }
       replied = true;
       const temporary = `${replyFile}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, JSON.stringify(params), { mode: 0o600 });

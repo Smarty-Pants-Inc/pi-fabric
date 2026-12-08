@@ -211,6 +211,14 @@ import {
 } from "./constants.js";
 const NESTED_SNAPSHOT_POLL_MS = 500;
 const TRANSPORT_EXIT_GRACE_MS = 1_000;
+const STOP_REASON_BY_PATH: Record<AgentRunStopPath, AgentRunStopIntent["reason"]> = {
+  "agents.stop": "explicit",
+  "actors.stop": "explicit",
+  "actors.remove": "explicit",
+  "session-reset": "teardown",
+  "residency-teardown": "teardown",
+  deadline: "deadline",
+};
 /** smarty-dev#9855: a standing held-permit alarm repeats this often. */
 const ADMISSION_REALARM_MS = 6 * 60 * 60 * 1_000;
 /** pi-fabric#939 round 4: a failed recovered-answer save retries after 1, 2, 4, 8 and 16 s (5 tries). */
@@ -5582,7 +5590,7 @@ export class AgentManager {
   recordStopIntent(id: string, caller: AgentRunStopCaller): boolean {
     const managed = this.#runs.get(id);
     if (!managed || managed.settled) return false;
-    this.#persistStopIntent(managed, "explicit", true, caller);
+    this.#persistStopIntent(managed, STOP_REASON_BY_PATH[caller.path], true, caller);
     return true;
   }
 
@@ -5611,7 +5619,7 @@ export class AgentManager {
   }
 
   /** Lifecycle stops join execution custody without creating operator intent. */
-  async #stop(id: string, consumeSettled: boolean, persistIntent = true, caller?: AgentRunStopCaller): Promise<AgentRunResult> {
+  async #stop(id: string, consumeSettled: boolean, defaultToAgentStop = true, caller?: AgentRunStopCaller): Promise<AgentRunResult> {
     const queued = this.#queued.get(id);
     if (queued) {
       queued.background = false;
@@ -5619,7 +5627,7 @@ export class AgentManager {
       await queued.pending;
       // Admission may have promoted this queued receipt while stop was joining
       // launch. Join its installed execution fence, not a terminal queue fallback.
-      if (this.#runs.has(id)) return this.#stop(id, consumeSettled, persistIntent, caller);
+      if (this.#runs.has(id)) return this.#stop(id, consumeSettled, defaultToAgentStop, caller);
       if (queued.cleanupPending) throw new Error(`Agent ${id} execution exit unconfirmed; custody retained: ${queued.cleanupPending}`);
       return queued.result;
     }
@@ -5630,13 +5638,13 @@ export class AgentManager {
     const goneBeforeStop = this.#actorWorkerGone(managed);
     if (goneBeforeStop && !managed.stopRequested) managed.workerGoneBeforeStop = managed.transport;
     // Write attribution and exact attempt custody before touching the transport.
-    // An attributed manager close is teardown, not an operator stop.
-    if (!managed.settled) {
-      if (persistIntent) this.#persistStopIntent(managed, "explicit", true, caller ?? this.#stopIntentCaller("agents.stop"));
-      else if (caller) this.#persistStopIntent(managed, "teardown", true, caller);
+    const stopCaller = caller ?? (defaultToAgentStop ? this.#stopIntentCaller("agents.stop") : undefined);
+    if (!managed.settled && stopCaller) {
+      const reason = STOP_REASON_BY_PATH[stopCaller.path];
+      this.#persistStopIntent(managed, reason, true, stopCaller);
+      if (reason === "explicit") managed.explicitStopRequested = true;
     }
     managed.stopRequested = true;
-    managed.explicitStopRequested ||= persistIntent;
     // Stop retracts notices; guest publication still uses its deferred receipt.
     managed.background = false;
     // A retry may already be launching its replacement. The previous attempt's
@@ -7614,7 +7622,8 @@ export class AgentManager {
           await this.#drainExecution(managed).catch(() => undefined);
           return;
         }
-        this.#persistStopIntent(managed, "deadline", !managed.relaunchPending, this.#stopIntentCaller("deadline"));
+        const caller = this.#stopIntentCaller("deadline");
+        this.#persistStopIntent(managed, STOP_REASON_BY_PATH[caller.path], !managed.relaunchPending, caller);
         managed.stopRequested = true;
         await this.#stopWorkerRunner(managed);
         await this.#stopManagedTransport(managed);

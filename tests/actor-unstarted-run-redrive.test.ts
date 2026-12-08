@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
 import { readRunStopIntent } from "../src/agents/archive-custody.js";
 import type { AgentHandleInfo, AgentRunRequest, AgentRunResult } from "../src/agents/types.js";
@@ -373,7 +373,6 @@ describe("stop-intent provenance remains additive", () => {
 
 const residentWorker = `#!/usr/bin/env node
 import fs from "node:fs";
-import path from "node:path";
 const args = new Map();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i].slice(2), process.argv[i + 1]);
 const statusFile = args.get("status-file");
@@ -392,16 +391,16 @@ if (args.get("resident-startup-probe") === "true") {
   write({ ...base, status: "completed", text: "resident worker startup verified", finishedAt: Date.now() });
   process.exit(0);
 }
-const stateFile = path.join(process.env.FAKE_RESIDENT_STATE_DIR, "attempts");
-const tasksFile = process.env.FAKE_RESIDENT_TASK_LOG;
-fs.appendFileSync(tasksFile, JSON.stringify(task) + "\\n");
+const stateFile = new URL("./provider-state/attempts", import.meta.url);
+const tasksFile = new URL("./tasks.jsonl", import.meta.url);
+fs.appendFileSync(tasksFile, JSON.stringify({ runId: args.get("id"), task }) + "\\n");
 const attempt = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) + 1 : 1;
 fs.writeFileSync(stateFile, String(attempt));
 if (attempt === 1) {
-  write({ ...base, status: "running", inferenceStarted: false, exitCode: null });
   const stop = () => { write({ ...base, status: "stopped", inferenceStarted: false, error: "Agent stopped", finishedAt: Date.now(), exitCode: 0 }); process.exit(0); };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
+  write({ ...base, status: "running", inferenceStarted: false, exitCode: null });
   setInterval(() => {}, 1000);
 } else {
   write({ ...base, status: "completed", inferenceStarted: true, turns: 1, text: "Resident replay reviewed.", finishedAt: Date.now(), exitCode: 0 });
@@ -409,17 +408,50 @@ if (attempt === 1) {
 }
 `;
 
-describe("resident replay uses the persisted unstarted retry", () => {
-  it("runs the same replay in the next resident activation after teardown stops the first before inference", async () => {
+describe("actor close teardown witness (#4605)", () => {
+  it("S1 records session-reset when a non-persistent session closes before inference", async () => {
+    const h = fixture(false);
+    onTestFinished(async () => {
+      await h.actors.close();
+      await h.agents.close();
+      h.mesh.closeState();
+      fs.rmSync(h.root, { recursive: true, force: true });
+    });
+    const actor = await actorRequest(h.actors);
+    await h.mesh.publish({ topic: "review.requests", from: identity, kind: "notification", text: "HANG until session close" });
+    await waitFor(() => h.actors.status(actor.id).inFlightRun !== undefined);
+    const runId = h.actors.status(actor.id).inFlightRun!.id;
+    await waitFor(() => {
+      const run = h.agents.status(runId);
+      return run.status === "running" && "turns" in run && run.turns === 0 && run.toolCalls === 0;
+    });
+    const statusFile = path.join(h.agents.runDirectory(runId)!, "status.json");
+    await h.actors.close();
+    const stopped = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    expect(stopped).toMatchObject({ status: "stopped", stopIntent: {
+      reason: "teardown", by: { kind: identity.kind, id: identity.id }, path: "session-reset",
+    } });
+  }, 40_000);
+
+  it.each([
+    { shape: "V1 unbatched stable replay ID", replay: true },
+    { shape: "V2 unbatched ordinary event", replay: false },
+    { shape: "V3 batched stable replay ID", replay: true, batchWindowMs: 30 },
+    { shape: "V4 batched ordinary event", replay: false, batchWindowMs: 30 },
+  ])("$shape re-drives the same event after resident teardown", async ({ replay, batchWindowMs }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "resident-unstarted-redrive-"));
-    roots.push(root);
+    const hosts: ResidentHost[] = [];
+    let router: MeshStore | undefined;
+    onTestFinished(async () => {
+      for (const host of hosts.reverse()) await host.close();
+      router?.closeState();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
     const stateRoot = path.join(root, "provider-state");
     fs.mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
     const workerPath = path.join(root, "fake-worker.mjs");
     const taskLog = path.join(root, "tasks.jsonl");
     fs.writeFileSync(workerPath, residentWorker, { mode: 0o700 });
-    vi.stubEnv("FAKE_RESIDENT_STATE_DIR", stateRoot);
-    vi.stubEnv("FAKE_RESIDENT_TASK_LOG", taskLog);
     const meshRoot = path.join(root, "mesh");
     const config: ResidentHostConfig = {
       format: RESIDENT_HOST_FORMAT, rootId: "session:resident-redrive", sessionId: "resident-redrive",
@@ -433,31 +465,34 @@ describe("resident replay uses the persisted unstarted retry", () => {
     };
     fs.mkdirSync(config.residencyRoot, { recursive: true });
     fs.writeFileSync(path.join(config.residencyRoot, "config.json"), JSON.stringify(config));
-    const router = new MeshStore(meshRoot, 64 * 1024, 100);
+    router = new MeshStore(meshRoot, 64 * 1024, 100);
     const start = async () => {
       const host = new ResidentHost(config);
-      closers.push(() => host.close());
+      hosts.push(host);
       await host.start();
       return host;
     };
     const host = await start();
     const actor = await host.actors.create({ name: "resident-reviewer", instructions: "Review each request.",
       runner: "pi", model: "fake/fake-model", transport: "process", extensions: false, tools: [],
-      topics: ["review.requests"], coalesce: false, residency: "durable" });
-    const replay = await router.publish({ topic: "review.requests", from: identity, kind: "ci-complete",
-      data: { replayId: "resident-ci-complete:abc@3" }, text: "Review this replay." });
+      topics: ["review.requests"], coalesce: false, residency: "durable",
+      ...(batchWindowMs === undefined ? {} : { batchWindowMs }) });
+    const replayId = replay ? "resident-ci-complete:abc@3" : undefined;
+    const event = await router.publish({ topic: "review.requests", from: identity,
+      ...(replayId ? { kind: "ci-complete", data: { replayId }, text: "Review this replay." }
+        : { kind: "notification", text: "ordinary delivery" }) });
     await waitFor(() => Boolean(host.actors.status(actor.id).inFlightRun));
     await waitFor(() => fs.existsSync(taskLog));
     const firstRunId = host.actors.status(actor.id).inFlightRun!.id;
     const firstStatusFile = path.join(config.residencyRoot, "runs", firstRunId, "status.json");
     await waitFor(() => fs.existsSync(firstStatusFile));
-    const firstStatus = JSON.parse(fs.readFileSync(firstStatusFile, "utf8")) as { inferenceStarted?: boolean };
-    expect(firstStatus.inferenceStarted).not.toBe(true);
+    const firstStatus = JSON.parse(fs.readFileSync(firstStatusFile, "utf8"));
+    expect(firstStatus).toMatchObject({ status: "running", inferenceStarted: false, turns: 0, toolCalls: 0 });
 
     await host.close();
     const stopped = JSON.parse(fs.readFileSync(firstStatusFile, "utf8")) as Record<string, unknown>;
     expect(stopped).toMatchObject({ status: "stopped", stopIntent: {
-      reason: "explicit", requestedAt: expect.any(Number), by: { kind: expect.any(String), id: expect.any(String) }, path: "residency-teardown",
+      reason: "teardown", requestedAt: expect.any(Number), by: { kind: expect.any(String), id: expect.any(String) }, path: "residency-teardown",
     } });
 
     const restarted = await start();
@@ -466,11 +501,13 @@ describe("resident replay uses the persisted unstarted retry", () => {
       return status.status === "idle" && status.queued === 0 && status.inFlightRun === undefined &&
         status.lastRunId !== undefined && status.lastRunId !== firstRunId;
     });
-    const prompts = fs.readFileSync(taskLog, "utf8").trim().split("\n").map(line => JSON.parse(line) as string);
-    expect(prompts).toHaveLength(2);
-    expect(prompts[0]).toContain(replay.id);
-    expect(prompts[1]).toContain(replay.id);
-    expect(prompts[0]).toContain("resident-ci-complete:abc@3");
-    expect(prompts[1]).toContain("resident-ci-complete:abc@3");
+    const prompts = fs.readFileSync(taskLog, "utf8").trim().split("\n")
+      .map(line => JSON.parse(line) as { runId: string; task: string });
+    expect(prompts.map(prompt => prompt.runId)).toEqual([firstRunId, restarted.actors.status(actor.id).lastRunId]);
+    for (const { task } of prompts) {
+      expect(task).toContain(event.id);
+      if (replayId) expect(task).toContain(replayId);
+    }
+    expect(alarms(router)).toHaveLength(0);
   }, 60_000);
 });

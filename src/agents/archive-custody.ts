@@ -68,15 +68,25 @@ const read = (directory: string): ArchiveCustodyRecord => {
   try { return JSON.parse(fs.readFileSync(path.join(directory, ARCHIVE_PENDING_FILE), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { format: 1 }; throw error; }
 };
+const isRunStopReason = (reason: unknown): reason is AgentRunStopIntent["reason"] =>
+  reason === "explicit" || reason === "deadline" || reason === "teardown";
+
 /** Persist manager stop intent in the existing durable archive-custody receipt. */
-export const persistRunStopIntent = (directory: string, reason: "explicit" | "deadline", recoveryRecord?: Record<string, unknown>, caller?: AgentRunStopCaller): void => {
+export const persistRunStopIntent = (directory: string, reason: AgentRunStopIntent["reason"], recoveryRecord?: Record<string, unknown>, caller?: AgentRunStopCaller): void => {
   const record = read(directory);
-  const by = record.stopIntent?.by ?? caller?.by;
-  const stopPath = record.stopIntent?.path ?? caller?.path;
-  const recovery = recoveryRecord ?? record.stopIntent?.recoveryRecord;
+  const previous = record.stopIntent;
+  if (reason === "teardown" && (previous?.reason === "explicit" || previous?.reason === "deadline")) return;
+  const promotesTeardown = previous?.reason === "teardown" && reason !== "teardown";
+  const prior = promotesTeardown ? undefined : previous;
+  const by = prior?.by ?? caller?.by;
+  const stopPath = prior?.path ?? caller?.path;
+  // Promotion changes attribution, not the captured execution identity.
+  const recovery = promotesTeardown
+    ? previous.recoveryRecord ?? recoveryRecord
+    : recoveryRecord ?? previous?.recoveryRecord;
   writeJsonAtomic(path.join(directory, ARCHIVE_PENDING_FILE), { ...record, stopIntent: {
-    reason: record.stopIntent?.reason ?? reason,
-    requestedAt: record.stopIntent?.requestedAt ?? Date.now(),
+    reason: prior?.reason ?? reason,
+    requestedAt: prior?.requestedAt ?? Date.now(),
     ...(by ? { by } : {}),
     ...(stopPath ? { path: stopPath } : {}),
     ...(recovery ? { recoveryRecord: recovery } : {}),
@@ -89,7 +99,7 @@ export const readDurableRunStopIntent = (directory: string): ArchiveCustodyRecor
   if (!record || typeof record !== "object" || Array.isArray(record) || record.format !== 1) throw new Error("Unknown archive custody format");
   const intent = record.stopIntent;
   if (intent !== undefined && (!intent || typeof intent !== "object" || Array.isArray(intent) ||
-      (intent.reason !== "explicit" && intent.reason !== "deadline") ||
+      !isRunStopReason(intent.reason) ||
       typeof intent.requestedAt !== "number" || !Number.isFinite(intent.requestedAt))) throw new Error("Malformed durable run stop intent");
   return intent;
 };
@@ -104,7 +114,7 @@ export const readRunStopIntent = (directory: string, statusRecord?: Record<strin
   const intent = record?.stopIntent;
   if (!intent || typeof intent !== "object" || Array.isArray(intent)) return undefined;
   const value = intent as Record<string, unknown>;
-  if ((value.reason !== "explicit" && value.reason !== "deadline") || typeof value.requestedAt !== "number") return undefined;
+  if (!isRunStopReason(value.reason) || typeof value.requestedAt !== "number") return undefined;
   const by = value.by && typeof value.by === "object" && !Array.isArray(value.by)
     ? value.by as Record<string, unknown> : undefined;
   const caller = by && typeof by.id === "string" && by.id.length > 0 &&

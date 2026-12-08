@@ -36,13 +36,14 @@ beforeEach(() => installInProcessResidentFence());
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const fixture = (retention: Partial<ResidentHostConfig["retention"]> = {}, canonicalRoot = false) => {
+const fixture = (retention: Partial<ResidentHostConfig["retention"]> = {}, canonicalRoot = false,
+  agentOverrides: Partial<ResidentHostConfig["agents"]> = {}) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-host-review-"));
   const config: ResidentHostConfig = {
     format: RESIDENT_HOST_FORMAT, rootId: "session:review", sessionId: "review",
     cwd: process.cwd(), projectRoot: process.cwd(), meshRoot: path.join(root, "mesh"),
     actorRoot: path.join(root, "actors"), residencyRoot: canonicalRoot ? residentRoot(path.join(root, "mesh"), "session:review") : path.join(root, "resident"),
-    fullCodeMode: true, agents: DEFAULT_FABRIC_CONFIG.agents, mesh: DEFAULT_FABRIC_CONFIG.mesh,
+    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, ...agentOverrides }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
     retention: { ...DEFAULT_FABRIC_CONFIG.retention, ...retention }, workerPath: path.resolve("dist/agents/worker.js"),
     fabricExtensionPath: path.resolve("dist/index.js"), piBinary: "pi", claudeBinary: "claude", vedaBinary: "veda",
   };
@@ -1337,7 +1338,8 @@ describe("resident orphan retention", () => {
   });
 
   it("F6 sweeps old terminal untracked runs after lease publication, preserving recent/live/unknown/unresolved runs", async () => {
-    const { root, config, host } = fixture({ residentRunMs: RESIDENT_RUN_RETENTION_MS });
+    // Exercise source removal, which the streaming collector skips when runs are retained.
+    const { root, config, host } = fixture({ residentRunMs: RESIDENT_RUN_RETENTION_MS }, false, { retainRuns: false });
     const runs = path.join(config.residencyRoot, "runs");
     const now = Date.now();
     const make = (name: string, status: Record<string, unknown>, age = RESIDENT_RUN_RETENTION_MS + 60_000) => {

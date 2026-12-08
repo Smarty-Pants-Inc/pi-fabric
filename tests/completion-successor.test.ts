@@ -1010,7 +1010,8 @@ describe("round 2 completion security", () => {
     expect(await provider.invoke("log", { id: handle.id }, invocation)).toMatchObject({ id: handle.id, events: expect.any(Array) });
     expect(await provider.invoke("cleanup", { id: handle.id }, invocation)).toMatchObject({ cleaned: true });
     expect(a.client.ownsAgent(handle.id)).toBe(false);
-    expect(fs.existsSync(path.join(h.root, "runs", handle.id))).toBe(false);
+    const retained = JSON.parse(fs.readFileSync(path.join(h.root, "runs", handle.id, "status.json"), "utf8"));
+    expect(retained).toMatchObject({ id: handle.id, status: "completed" });
   }, 10_000);
 
   it("Astra 2/provider: a journal-only ordinary wait retracts an already admitted notification", async () => {

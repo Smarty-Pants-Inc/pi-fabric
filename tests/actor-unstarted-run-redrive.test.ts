@@ -359,7 +359,7 @@ describe("stop-intent provenance remains additive", () => {
     await h.manager.close();
     const saved = JSON.parse(fs.readFileSync(path.join(h.manager.runDirectory(handle.id)!, "status.json"), "utf8"));
     expect(saved).toMatchObject({ status: "stopped", stopIntent: {
-      reason: "explicit", by: { kind: "main", id: identity.id }, path: expectedPath,
+      reason: "teardown", by: { kind: "main", id: identity.id }, path: expectedPath,
     } });
   }, 15_000);
 

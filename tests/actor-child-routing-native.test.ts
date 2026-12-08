@@ -120,7 +120,8 @@ describe("native compiled actor activation-end result custody", () => {
     vi.stubEnv("PI_OFFLINE", "1");
     vi.stubEnv("PI_FABRIC_RUN_ROOT", undefined);
     vi.stubEnv("PI_FABRIC_MESH_ROOT", meshRoot);
-    const agents = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, timeoutMs: 60000, sessionExport: false, nice: 19 }, {
+    // The restarted owner must remove the enclosing source after verifying the archive.
+    const agents = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, retainRuns: false, timeoutMs: 60000, sessionExport: false, nice: 19 }, {
       workerPath: path.resolve("dist/worker.js"), fabricExtensionPath: path.resolve("dist/index.js"), piBinary: piBinary!,
       runRoot: path.join(root, "runs"), mainAgentId: "session:native-root", fabricSessionId: "native-root", fullCodeMode: true,
     });

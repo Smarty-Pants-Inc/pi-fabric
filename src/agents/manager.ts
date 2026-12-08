@@ -98,6 +98,7 @@ import type { PlacementTerminalRecord, PlacementTerminalState } from "../placeme
 import type {
   AgentSpawner,
   AgentRunStopCaller,
+  AgentRunStopIntent,
   AgentRunStopPath,
   AgentChildQuestionRequest,
   AgentChildQuestionResponse,
@@ -809,8 +810,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   /** Set by an explicit stop — tool, dashboard, or session shutdown. A requested
    *  stop is terminal and must never be resumed behind the operator's back. */
   stopRequested: boolean;
-  /** Set only by `#stop()`: explicit operator/tool/close stop intent. Unlike
-   *  `stopRequested`, a monitor deadline never sets it. */
+  /** Set only by explicit `#stop()` calls, not by lifecycle teardown or a monitor deadline. */
   explicitStopRequested?: boolean;
   finalAnswer?: FinalAnswerReceipt;
   /** Full immutable validated answer/outcome, demand-loaded during finishing and after settlement. */
@@ -5594,7 +5594,7 @@ export class AgentManager {
   /** A pending replacement has NO proven identity, even when the old attempt's pid is known. */
   #persistStopIntent(
     managed: ManagedAgent,
-    reason: "explicit" | "deadline",
+    reason: AgentRunStopIntent["reason"],
     attemptKnown = !managed.relaunchPending,
     caller?: AgentRunStopCaller,
   ): void {
@@ -5629,8 +5629,12 @@ export class AgentManager {
     // Preserve a loss proven before stop; an intentional stop is not itself loss proof.
     const goneBeforeStop = this.#actorWorkerGone(managed);
     if (goneBeforeStop && !managed.stopRequested) managed.workerGoneBeforeStop = managed.transport;
-    // Persist operator intent before transport work, but lifecycle close/abort is not operator intent.
-    if ((persistIntent || caller) && !managed.settled) this.#persistStopIntent(managed, "explicit", true, caller ?? this.#stopIntentCaller("agents.stop"));
+    // Write attribution and exact attempt custody before touching the transport.
+    // An attributed manager close is teardown, not an operator stop.
+    if (!managed.settled) {
+      if (persistIntent) this.#persistStopIntent(managed, "explicit", true, caller ?? this.#stopIntentCaller("agents.stop"));
+      else if (caller) this.#persistStopIntent(managed, "teardown", true, caller);
+    }
     managed.stopRequested = true;
     managed.explicitStopRequested ||= persistIntent;
     // Stop retracts notices; guest publication still uses its deferred receipt.
@@ -7379,12 +7383,11 @@ export class AgentManager {
 
   /** A leader's death forbids replay, but never substitutes for the whole native/tree join. */
   async #settleGoneActorWorker(managed: ManagedAgent, record: AgentRunRecord | undefined): Promise<boolean> {
-    // An intentional stop owns its verdict even when host identity also proves death,
+    // A recorded stop or teardown owns local settlement even when host identity also proves death,
     // except an actor that abandoned this run: its live descendant may finish after actor.stop,
     // but a later primary/whole-tree exit must still settle the unresumable run as lost.
     if (readRunStopIntent(managed.runDirectory) !== undefined && !managed.abandoned) return false;
-    // Lifecycle close/abort has no durable operator intent, but its own teardown
-    // still cannot manufacture a pre-existing actor-loss verdict.
+    // An unattributed lifecycle close/abort still cannot manufacture a pre-existing actor-loss verdict.
     if ((managed.stopRequested && managed.workerGoneBeforeStop !== managed.transport) || !this.#actorWorkerGone(managed)) return false;
     // Preserve genuine terminal results; only missing/recoverable transport outcomes become loss.
     // Like #retryStartup, a window refusal outranks incidental auth/transport diagnostics.
@@ -7404,7 +7407,7 @@ export class AgentManager {
     if (!managed.executionExited) return true;
     await this.#captureWorktree(managed);
     if (managed.settled) return true;
-    // Operator/deadline intent may arrive while the loss observer joins the tree.
+    // Stop or teardown intent may arrive while the loss observer joins the tree.
     // Recheck after the last await, before publishing a synthetic loss verdict. An actor's
     // abandoned run remains eligible for this loss settlement: it cannot be resumed.
     if (readRunStopIntent(managed.runDirectory) !== undefined && !managed.abandoned) return false;

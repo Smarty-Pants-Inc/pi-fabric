@@ -52,7 +52,9 @@ export const enodevWorkerGone = (record: Record<string, unknown>): boolean => {
   return birth !== undefined && current !== undefined && current !== birth;
 };
 
-/** Run dirs under `runRoot` marked with the ENODEV observation failure (a one-time scan per host). */
+/** Recovery candidates (a one-time scan per host). Keep teardown receipts in the scan:
+ * the worker may still save an answer. `inspect` checks whether there is anything to recover.
+ */
 export const enodevUnresolvedRuns = (runRoot: string): string[] => {
   let names: string[];
   try { names = fs.readdirSync(runRoot); } catch { return []; }
@@ -145,7 +147,9 @@ const waitForStoppedWorker = (directory: string, currentRecord: () => Record<str
     check(); // Covers an exit between the first identity check and registering the watcher.
   });
 
-/** Recover explicit stops before requiring ENODEV evidence: stop intent is written before transport.stop(). */
+const isTeardownIntent = (intent: { reason: string } | undefined): boolean => intent?.reason === "teardown";
+
+/** Join workers with a durable stop intent before requiring ENODEV evidence. */
 export const recoverDurableActorStop = async (runRoot: string, actorId: string, activationId: string,
   closeSignal: AbortSignal): Promise<AgentRunResult | undefined> => {
   let directories: string[];
@@ -176,13 +180,17 @@ export const recoverDurableActorStop = async (runRoot: string, actorId: string, 
     let record = await waitForStoppedWorker(directory, currentRecord, closeSignal);
     const latest = readJson(statusFile);
     if (matches(latest)) record = latest;
+    const recoveredIntent = readRunStopIntent(directory, record) ?? intent;
+    const hasSavedAnswer = savedEnodevAnswer(directory) !== undefined;
+    // Teardown fences the old worker, not the activation. Without a completion,
+    // leave its records untouched and keep checking for other attempts.
+    if (isTeardownIntent(recoveredIntent) && !hasSavedAnswer && record.status !== "completed") continue;
     // Restore the process record needed by the existing completion delivery/ack
     // path, without consuming or changing its immutable settlement receipt.
     if (!latest) writeJsonAtomic(statusFile, record, { durable: true });
     // Completion wins even without ENODEV. Reuse the existing delivery/queue-ack
     // protocol below rather than overwriting the receipt or settling before delivery.
-    if (savedEnodevAnswer(directory) !== undefined) return undefined;
-    const recoveredIntent = readRunStopIntent(directory, record) ?? intent;
+    if (hasSavedAnswer) return undefined;
     if (record.status !== "running" && record.status !== "queued") {
       if (!["completed", "failed", "stopped", "timed_out"].includes(String(record.status))) continue;
       const outcome = { ...record, stopIntent: recoveredIntent } as unknown as AgentRunResult;
@@ -201,20 +209,21 @@ export const recoverDurableActorStop = async (runRoot: string, actorId: string, 
 };
 
 interface EnodevRun { id: string; statusFile: string; record: Record<string, unknown>; activationId: string; text?: string }
-/** Every fact except the settlement receipt: the ENODEV marker, the actor's process run, its activation, a gone worker. */
+/** The actor's process run and activation, a gone worker, and ENODEV or recoverable stop custody. */
 const inspect = (directory: string, actorId: string): EnodevRun | undefined => {
   const id = path.basename(directory);
   const marker = readJson(path.join(directory, UNRESOLVED_WORKER_FILE));
   const statusFile = path.join(directory, "status.json");
   const record = readJson(statusFile);
   if (!record || record.id !== id || record.actorId !== actorId || record.transport !== "process") return undefined;
-  if (!(typeof marker?.reason === "string" && marker.reason.startsWith(ENODEV_UNRESOLVED_REASON)) &&
-      !readRunStopIntent(directory, record)) return undefined;
+  const enodev = typeof marker?.reason === "string" && marker.reason.startsWith(ENODEV_UNRESOLVED_REASON);
+  const stopIntent = enodev ? undefined : readRunStopIntent(directory, record);
+  if (!enodev && !stopIntent) return undefined;
   const activationId = activationOf(directory);
   if (activationId === undefined || !enodevWorkerGone(record)) return undefined;
-  const settlement = readJson(path.join(directory, "settlement.json"));
-  const text = settlement?.version === 1 && settlement.runId === id && settlement.outcome === "completed" &&
-    typeof settlement.text === "string" ? settlement.text : undefined;
+  const text = savedEnodevAnswer(directory);
+  // An ordinary teardown without a saved answer is not lost ENODEV work.
+  if (text === undefined && isTeardownIntent(stopIntent)) return undefined;
   return { id, statusFile, record, activationId, ...(text === undefined ? {} : { text }) };
 };
 
@@ -339,7 +348,7 @@ export const peekEnodevRun = (directory: string, actorId: string, activationId: 
   const run = inspect(directory, actorId);
   if (!run || run.activationId !== activationId) return undefined;
   const stopIntent = readRunStopIntent(directory, run.record);
-  if (run.text === undefined && !stopIntent) return undefined;
+  if (run.text === undefined && (!stopIntent || isTeardownIntent(stopIntent))) return undefined;
   const stopped = run.text === undefined && stopIntent?.reason === "explicit";
   const timedOut = run.text === undefined && stopIntent?.reason === "deadline";
   return { ...run.record, id: run.id, status: stopped ? "stopped" : timedOut ? "timed_out" : "completed",

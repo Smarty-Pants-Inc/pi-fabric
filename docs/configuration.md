@@ -337,7 +337,7 @@ where absent values do not participate, and time spent inside a `humanWaitRefs` 
     "timeoutMs": 86400000,
     "extensions": true,
     "defaultTools": ["read", "bash", "edit", "write", "grep", "find", "ls"],
-    "retainRuns": false,
+    "retainRuns": true,
     "notifyOnComplete": true,
     "budgetUsd": 0,
     "maxTokensPerChild": 0,
@@ -777,7 +777,7 @@ Authentication uses `/login jev`/`TYPESAFE_API_KEY` on the TypeSafe route, the e
 Fabric does not delete traces by age unless a policy is explicitly configured. An omitted age (or `null` to clear an inherited setting) means **never**; finite numeric ages keep their existing bounds of one hour through 365 days. Retention never shortens a retained run's `events.jsonl`, including finished runs. The defaults are:
 
 - `retention.orphanedTempRunMs`: unset, never delete. An explicit age reclaims a managed temporary run root after a sweep **first notices** its owner is dead, provided its contents and descendant liveness can be verified. Live owners/descendants are preserved. Closed, shutdown-confirmed incomplete runs use the same grace from close.
-- `retention.oneShotRunMs`: unset, never expire terminal one-shot agent run artifacts. An explicit `agents.cleanup()` may move them into the whole-trace archive sooner. Graceful shutdown with `agents.retainRuns: true` marks managed roots closed; empty roots are removed immediately. `retainRuns: false` requests cleanup after child transports stop, including for managed temporary roots; the manager archives whole run trees. Inherited nested roots belong to the enclosing agent run: a child manager stops its session children but leaves their terminal status and transcripts for that run's cleanup/retention or the root-session shutdown.
+- `retention.oneShotRunMs`: unset, never expire terminal one-shot agent run artifacts. An explicit `agents.cleanup()` may move them into the whole-trace archive sooner. Graceful shutdown with `agents.retainRuns: true` (the default) marks managed roots closed; empty roots are removed immediately. `retainRuns: false` requests cleanup after child transports stop, including for managed temporary roots; the manager archives whole run trees. Inherited nested roots belong to the enclosing agent run: a child manager stops its session children but leaves their terminal status and transcripts for that run's cleanup/retention or the root-session shutdown.
 - `retention.actorRunArchiveMs`: unset, never expire child-completion records. Actor run archives themselves are always kept, even under an explicit short policy; this age no longer authorizes their deletion.
 - `retention.terminalRunEventsAgeMs`: inactive, retained only for configuration compatibility (default: unset / never). No age enables event-log compaction.
 - `retention.terminalRunEventsMaxBytes`: inactive, retained only for configuration compatibility (default: 16777216 bytes / 16 MiB, the parser's maximum). No byte cap or 200-line tail is applied: retained `events.jsonl` files keep their complete original bytes. Plan disk capacity for full traces, not the legacy cap.

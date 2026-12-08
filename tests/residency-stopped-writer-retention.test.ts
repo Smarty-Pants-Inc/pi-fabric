@@ -83,7 +83,7 @@ it.for(["project", "session"] as const)("public actor stop retains its live writ
   const config: ResidentHostConfig = {
     format: 1, rootId, sessionId: "stopped-writer-retention", cwd: root, projectRoot: root,
     meshRoot, actorRoot: path.join(root, "actors"), residencyRoot: residentRoot(meshRoot, rootId),
-    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0 }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
+    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, retainRuns: false }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
     retention: DEFAULT_FABRIC_CONFIG.retention, workerPath: path.resolve("tests/fixtures/fake-worker.mjs"),
     fabricExtensionPath: path.resolve("dist/index.js"), piBinary: "pi", claudeBinary: "claude", vedaBinary: "veda",
     piModels: { available: [{ provider: "fixture", id: "visible" }], aliases: {}, defaultModel: "fixture/visible" },
@@ -228,7 +228,7 @@ it.skipIf(process.platform === "win32").for([
   const config: ResidentHostConfig = {
     format: 1, rootId, sessionId: "nested-writer-retention", cwd: root, projectRoot: root,
     meshRoot, actorRoot: path.join(root, "actors"), residencyRoot: residentRoot(meshRoot, rootId),
-    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0 }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
+    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, retainRuns: false }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
     retention: { ...DEFAULT_FABRIC_CONFIG.retention, residentRunMs: RESIDENT_RUN_RETENTION_MS }, workerPath: path.resolve("tests/fixtures/nested-writer-worker.ts"),
     fabricExtensionPath: path.resolve("dist/index.js"), piBinary: "pi", claudeBinary: "claude", vedaBinary: "veda",
     piModels: { available: [{ provider: "fixture", id: "visible" }], aliases: {}, defaultModel: "fixture/visible" },
@@ -451,7 +451,7 @@ it.skipIf(process.platform === "win32").for(["closed", "replacement"] as const)(
   const config: ResidentHostConfig = {
     format: 1, rootId, sessionId: "durable-descendant-cleanup", cwd: root, projectRoot: root,
     meshRoot, actorRoot: path.join(root, "actors"), residencyRoot: residentRoot(meshRoot, rootId),
-    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0 }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
+    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, retainRuns: false }, mesh: DEFAULT_FABRIC_CONFIG.mesh,
     retention: { ...DEFAULT_FABRIC_CONFIG.retention, residentRunMs: RESIDENT_RUN_RETENTION_MS }, workerPath: path.resolve("tests/fixtures/nested-writer-worker.ts"),
     fabricExtensionPath: path.resolve("dist/index.js"), piBinary: "pi", claudeBinary: "claude", vedaBinary: "veda",
     piModels: { available: [{ provider: "fixture", id: "visible" }], aliases: {}, defaultModel: "fixture/visible" },

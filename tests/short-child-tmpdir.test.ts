@@ -329,7 +329,8 @@ fs.writeFileSync(args.get('--status-file'), JSON.stringify({
     // A managed temp root under the caller's TMPDIR: no explicit run root.
     vi.stubEnv("TMPDIR", parent);
     vi.stubEnv("PI_FABRIC_RUN_ROOT", undefined);
-    const manager = new AgentManager(cwd, { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, deniedModels: [], timeoutMs: 8_000 },
+    // This test explicitly exercises manager.close archival, not retained-run behavior.
+    const manager = new AgentManager(cwd, { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, deniedModels: [], timeoutMs: 8_000, retainRuns: false },
       { workerPath: worker, fullCodeMode: false, shortTmpdirSource: () => ({ tmpdir: parent, budgetBytes: 4096 }) });
     managers.push(manager);
     const result = await manager.run({ task: "probe", transport: "process" });

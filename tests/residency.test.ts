@@ -266,7 +266,7 @@ const rootHarness = async (name: string): Promise<RootHarness> => {
       sessionActorRoot: path.join(meshRoot, "actors", name),
       residencyRoot,
       fullCodeMode: true,
-      agents: { ...DEFAULT_FABRIC_CONFIG.agents, timeoutMs: 10_000 },
+      agents: { ...DEFAULT_FABRIC_CONFIG.agents, timeoutMs: 10_000, retainRuns: false },
       mesh: meshConfig,
       retention: { ...DEFAULT_FABRIC_CONFIG.retention, residentRunMs: RESIDENT_RUN_RETENTION_MS },
       workerPath: fakeWorker,
@@ -2042,7 +2042,7 @@ describe.skipIf(!hasResidentHost || process.platform === "win32")("durable parti
       expect(fs.existsSync(ownerPath)).toBe(false);
     };
     try {
-      expect(state.config.agents.retainRuns).toBe(false); // Keep the public default.
+      expect(state.config.agents.retainRuns).toBe(false); // Pin the explicit collection policy for this test.
       const handle = await client.spawnAgent({ task: "STREAM_PREVIEW", transport: "process", residency: "durable" });
       expect(launches.owned().some(({ argv }) => argv[0] === hostPath)).toBe(true);
       const run = path.join(state.config.residencyRoot, "runs", handle.id);

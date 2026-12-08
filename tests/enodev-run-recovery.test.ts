@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActorManager } from "../src/actors/manager.js";
 import { ActorRegistryStore } from "../src/actors/registry-store.js";
+import { persistRunStopIntent } from "../src/agents/archive-custody.js";
 import { countUnknownEnodevStarts, settleEnodevRun, settleLostEnodevRun, UNKNOWN_STARTS_ALARM } from "../src/agents/enodev-recovery.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { AgentManager } from "../src/agents/manager.js";
@@ -517,5 +518,14 @@ describe.runIf(process.platform === "linux")("ENODEV-unconfirmed actor runs (sma
     const bare = runDir(runRoot, "b".repeat(32), { activation: "item-gone", settlement: null });
     expect(settleLostEnodevRun(bare, ACTOR, new Set())).toBe("item-gone");
     expect(JSON.parse(fs.readFileSync(path.join(bare, "status.json"), "utf8"))).toMatchObject({ status: "failed", settledLost: true });
+
+    // A teardown receipt preserves provenance, not an operator stop verdict.
+    const teardown = runDir(runRoot, "c".repeat(32), { activation: "item-teardown", settlement: null });
+    persistRunStopIntent(teardown, "teardown", undefined, { by: { kind: "main", id: "session:reload" }, path: "session-reset" });
+    expect(settleLostEnodevRun(teardown, ACTOR, new Set())).toBe("item-teardown");
+    expect(JSON.parse(fs.readFileSync(path.join(teardown, "status.json"), "utf8"))).toMatchObject({
+      status: "failed", settledLost: true, stopIntent: { reason: "teardown", path: "session-reset" },
+    });
+    expect(vetoed(teardown)).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ const RESIDENT_RUN_RETENTION_MS = 24 * 60 * 60 * 1000; // Explicit fixture polic
 import { findExecutable } from "../src/agents/transports/process-utils.js";
 import { decideModelRoute } from "../src/agents/model-route.js";
 import { ActorLogStore } from "../src/actors/log-store.js";
-import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
+import { DEFAULT_FABRIC_CONFIG, loadFabricConfig } from "../src/config.js";
 import { fabricTurnProvenance } from "../src/fabric-provenance.js";
 import { FABRIC_RUN_ROOT_PREFIX, canRemoveTerminalRun, markRunRootActive, markRunRootClosed, runTreeExitVeto, sweepTempRunRoots } from "../src/storage/retention.js";
 import { ageRunRoot } from "./helpers/age-run-root.js";
@@ -53,7 +53,7 @@ afterEach(async () => {
 // Real built worker AND native Pi; the only substitute is a loopback model endpoint.
 // In particular native Pi loads the production principal-delivery hook and consumes
 // the ingress item before it can emit a successful result. No fake-worker fixtures.
-const productionRun = async (principal: boolean, retainRuns = true, nestedRunRoot?: string, routed = true) => {
+const productionRun = async (principal: boolean, retainRuns: boolean | "default" = true, runRootOverride?: string, routed = true) => {
   expect(fs.existsSync(workerPath), "build the production worker before running this suite").toBe(true);
   const piBinary = findExecutable("pi");
   expect(piBinary, "native Pi is required for the offline production proof").toBeTruthy();
@@ -80,8 +80,11 @@ const productionRun = async (principal: boolean, retainRuns = true, nestedRunRoo
   } } }));
   fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ enableInstallTelemetry: false, compaction: { enabled: false } }));
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("PI_OFFLINE", "1"); vi.stubEnv("PI_FABRIC_RUN_ROOT", undefined);
-  const manager = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, timeoutMs: 30000, retainRuns, sessionExport: false, nice: 19 }, {
-    workerPath, piBinary: piBinary!, fullCodeMode: false, ...(nestedRunRoot ? { runRoot: nestedRunRoot } : {}),
+  const agents = retainRuns === "default"
+    ? loadFabricConfig({ cwd: root, agentDir: agent, projectTrusted: true }).agents
+    : { ...DEFAULT_FABRIC_CONFIG.agents, retainRuns };
+  const manager = new AgentManager(root, { ...agents, timeoutMs: 30000, sessionExport: false, nice: 19 }, {
+    workerPath, piBinary: piBinary!, fullCodeMode: false, ...(runRootOverride ? { runRoot: runRootOverride } : {}),
   });
   managers.push(manager);
   const routeDecision = await decideModelRoute({ routeClass: "bounded-lookup", protected: true,
@@ -168,6 +171,16 @@ const runBytes = (directory: string): Array<[string, string]> => {
 };
 
 describe("I-2 production-worker ingress retention", () => {
+  it("keeps a completed run in place on close without fabric.json (#4605)", async () => {
+    vi.stubEnv("PI_FABRIC_COMPACTION_ENGINE", process.env.PI_FABRIC_COMPACTION_ENGINE);
+    const { manager, run } = await productionRun(false, "default", path.join(temporary(), "runs"), false);
+    const traces = ["session.jsonl", "events.jsonl", "lifecycle.jsonl"].map(file => path.join(run, file));
+    const before = traces.map(file => fs.readFileSync(file));
+    await manager.close();
+    expect({ retainRuns: manager.config.retainRuns, runKept: fs.existsSync(run) }).toEqual({ retainRuns: true, runKept: true });
+    expect(traces.map(file => fs.readFileSync(file))).toEqual(before);
+  });
+
   it("a completed native descendant persists its process identity and releases a retained failed parent's ownership debt", async () => {
     const root = temporary();
     const runs = path.join(root, "runs");

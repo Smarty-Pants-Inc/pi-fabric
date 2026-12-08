@@ -235,7 +235,14 @@ describe("round-four launch-preparation recovery (#3167)", () => {
     expect(actors.status(actor.id).preparing).toBeUndefined();
     expect(fs.readdirSync(directory).filter((file) => file.startsWith("queue-"))).toEqual([]);
     expect(agents.list().filter((run) => run.actorId === actor.id && run.status === "running")).toEqual([]);
-    expect(fs.readdirSync(path.join(root, recreate ? "recreated-runs" : "runs"))).toHaveLength(recreate ? 0 : queued ? 2 : 1);
+    // Only the successful recovery and the known permit witnesses may leave run directories.
+    const { id: recoveredRunId } = await executions.mock.results.at(-1)!.value;
+    const runRoot = path.join(root, recreate ? "recreated-runs" : "runs");
+    const witnessIds = blocker ? [blocker.id, healthy.id] : [healthy.id];
+    expect(fs.readdirSync(runRoot).sort()).toEqual((recreate ? [recoveredRunId] : [...witnessIds, recoveredRunId]).sort());
+    if (recreate) expect(fs.readdirSync(path.join(root, "runs")).sort()).toEqual(witnessIds.sort());
+    const retained = JSON.parse(fs.readFileSync(path.join(runRoot, recoveredRunId, "status.json"), "utf8"));
+    expect(retained).toMatchObject({ id: recoveredRunId, status: "completed" });
   });
 
   it.each([false, true])("exhausts a caller-owned ask preparation budget in one terminal failure and one alarm (queued: %s)", async (queued) => {

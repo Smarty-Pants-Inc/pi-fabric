@@ -4779,7 +4779,14 @@ describe("ActorManager", () => {
   }, 60_000);
 
   it("stays ambient and retains the failed run when a directive run fails", async () => {
-    const { actors, agents, root } = setup();
+    const { actors, agents, root } = setup(
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { retainRuns: false },
+    );
     const actor = await actors.create({
       name: "supervisor",
       instructions: "Watch and steer only when needed.",
@@ -4799,7 +4806,7 @@ describe("ActorManager", () => {
     expect(status).toMatchObject({ status: "idle" });
     expect(status.lastError).toBeUndefined();
 
-    // The failed run is retained for debugging (agents.status(lastRunId)), not cleaned up.
+    // Removal cleanup is enabled; the failed run stays inspectable until then.
     const retained = agents.list();
     expect(retained).toHaveLength(1);
     const run = agents.status(retained[0]!.id);

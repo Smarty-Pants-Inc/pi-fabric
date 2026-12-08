@@ -60,12 +60,19 @@ describe("durable explicit-stop recovery", () => {
       } else {
         await manager.close();
       }
+      const statusFile = path.join(root, handle.id, "status.json");
+      const closedStatus = cancellation === "host close" ? fs.readFileSync(statusFile, "utf8") : undefined;
       recovered = new AgentManager(process.cwd(), { ...DEFAULT_FABRIC_CONFIG.agents }, options);
       managers.push(recovered);
       const result = await recovered.run({ task, actorId, activationId, transport: "process" });
       expect(result).toMatchObject({ status: "completed", text: "restored worker answer" });
       expect(result.id).not.toBe(handle.id);
       expect(launch).toHaveBeenCalledTimes(2);
+      if (closedStatus !== undefined) {
+        expect(JSON.parse(closedStatus)).toMatchObject({ status: "stopped", stopIntent: { reason: "teardown", path: "session-reset" } });
+        recovered.settleLostEnodevRuns(actorId, new Set());
+        expect(fs.readFileSync(statusFile, "utf8")).toBe(closedStatus);
+      }
     } finally {
       alive = false;
       close();
@@ -208,7 +215,9 @@ describe("durable explicit-stop recovery", () => {
     }
   });
 
-  it.each([false, true])("preserves a completed receipt without ENODEV and commits only after delivery (missing status: %s)", async missingStatus => {
+  it.each([
+    ["explicit", false], ["explicit", true], ["teardown", false], ["teardown", true],
+  ] as const)("preserves a completed %s receipt without ENODEV and commits only after delivery (missing status: %s)", async (reason, missingStatus) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-stop-completed-"));
     roots.push(root);
     const id = "b1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -224,7 +233,7 @@ describe("durable explicit-stop recovery", () => {
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
     }));
     fs.writeFileSync(path.join(directory, "archive-pending.json"), JSON.stringify({
-      format: 1, awaitingResult: true, stopIntent: { reason: "explicit", requestedAt: 3,
+      format: 1, awaitingResult: true, stopIntent: { reason, requestedAt: 3,
         ...(missingStatus ? { recoveryRecord: JSON.parse(fs.readFileSync(path.join(directory, "status.json"), "utf8")) } : {}),
       },
     }));

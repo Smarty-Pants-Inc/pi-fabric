@@ -101,8 +101,9 @@ const harness = (small = false) => {
 };
 
 const invocation = { cwd: process.cwd(), extensionContext: { modelRegistry: { getAvailable: () => [] } }, update() {}, activity() {} } as unknown as FabricInvocationContext;
-const managerFor = (h: ReturnType<typeof harness>, owner = h.client("A", 100)) => {
-  const manager = new AgentManager(h.root, { ...DEFAULT_FABRIC_CONFIG.agents, nice: 19, sessionExport: false }, {
+const managerFor = (h: ReturnType<typeof harness>, owner = h.client("A", 100),
+  agentOverrides: Partial<typeof DEFAULT_FABRIC_CONFIG.agents> = {}) => {
+  const manager = new AgentManager(h.root, { ...DEFAULT_FABRIC_CONFIG.agents, nice: 19, sessionExport: false, ...agentOverrides }, {
     workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(h.root, "runs"),
     meshRoot: h.meshRoot, completionRecipient: h.recipient,
     onSettled: result => owner.client.enqueueCompletion(result),
@@ -500,7 +501,9 @@ describe("round 4 completion fences", () => {
   });
 
   it.skipIf(process.platform === "win32")("F5/manager: settlement-save retry cannot collect a worker source after failed rename barriers", async () => {
-    const h = harness(); const a = h.client("A", 100); const manager = managerFor(h, a);
+    const h = harness(); const a = h.client("A", 100);
+    // Exercise actual cleanup after barriers recover, not retained-run behavior.
+    const manager = managerFor(h, a, { retainRuns: false });
     const dir = path.join(h.meshRoot, "agent-completions"); fs.mkdirSync(dir, { recursive: true });
     const rename = fs.renameSync; const sync = fs.fsyncSync; let target: string | undefined; let barrier: "directory" | "file" | "none" = "directory";
     vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {

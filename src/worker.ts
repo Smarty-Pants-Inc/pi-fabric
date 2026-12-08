@@ -56,7 +56,7 @@ import { readPiSessionHeader } from "./core/pi-session-header.js";
 import { savePiSettlementReceipt } from "./worker/settlement-receipt.js";
 import { syncPathNamespace } from "./core/atomic-write.js";
 import { finalAssistantText, readFinalAnswerReceipt, withTaskFinalAnswerLock, type FinalAnswerReceipt } from "./worker/terminal-answer.js";
-import { followUpAdmissionFailed, shouldSkipFollowUpAnswer } from "./worker/follow-up-answer.js";
+import { followUpAdmissionFailed, readFollowUpAdmissionFailure, shouldSkipFollowUpAnswer } from "./worker/follow-up-answer.js";
 import { terminalControls, markTerminalControlForwarded, readTerminalControl, settleTerminalControl, trackTerminalControl, type TerminalControl } from "./worker/terminal-controls.js";
 import { DEFAULT_BASH_IDLE_S } from "./guards/actor-bash-timeout.js";
 import { senderHeaderHookPath } from "./guards/sender-headers.js";
@@ -927,6 +927,11 @@ const main = async (): Promise<void> => {
   let assistantOccurrence = 0;
   let skipProjectedAnswer = false;
   let lastLegitimateFinal: { occurrence: number; entryId: string | undefined; text: string } | undefined;
+  const retainFollowUpDiagnostic = (): void => {
+    if (!lastLegitimateFinal) return;
+    record.text = record.lastCompleteText = lastLegitimateFinal.text;
+    delete record.partialText;
+  };
   let finalAnswerReceipt: FinalAnswerReceipt | undefined;
   let lastUsageMessageTimestamp: number | undefined;
   // smarty-dev#3238: the child's model window, from its own get_state, for an actor's contextUsage.
@@ -1875,6 +1880,7 @@ const main = async (): Promise<void> => {
       return;
     }
     if (persistentPiTask && event.type === "fabric_final_answer") {
+      if (followUpAdmissionFailed(runDirectory, trackedBatchAttempt)) return; // A refusal must go through native drain and ordinary failure publication.
       const receipt = readFinalAnswerReceipt(path.dirname(options.statusFile), options.id);
       if (receipt && event.runId === options.id && event.receiptId === receipt.id) {
         const assistant = event.assistant as Record<string, unknown> | undefined;
@@ -2232,7 +2238,9 @@ const main = async (): Promise<void> => {
     if (event.type === "agent_settled") {
       nativeActivity = false;
       emitLifecycle("pi.agent_settled");
-      if (!retryPending) {
+      const admissionFailed = followUpAdmissionFailed(runDirectory, trackedBatchAttempt);
+      const failedNotice = skipProjectedAnswer && (event.outcome === "error" || event.outcome === "aborted");
+      if (!retryPending || admissionFailed || failedNotice) {
         if (options.runner === "pi-durable" && !answerProjected && !terminalStatus) {
           if (!recordedResultPending) {
             recordedResultPending = true;
@@ -2243,14 +2251,18 @@ const main = async (): Promise<void> => {
           }
           return;
         }
-        // Settlement ends automatic work, not necessarily successfully: native
-        // compaction failures/aborts need not emit an assistant error message.
-        // Older Pi frames omit outcome; retain their existing result checks.
-        if (event.outcome === "completed" && !terminalError && followUpAdmissionFailed(runDirectory, trackedBatchAttempt)) {
-          terminalError = "Pi refused a tracked follow-up; the delivery receipt was not consumed";
+        // A notice continuation can fail at settlement without an assistant
+        // error frame. EOF/exit code alone must not turn its diagnostic into success.
+        if (failedNotice && !terminalStatus) {
+          retainFollowUpDiagnostic();
+          terminalError ??= event.outcome === "aborted" ? "Pi aborted the cancelled follow-up continuation"
+            : "Pi failed the cancelled follow-up continuation";
           sawAgentError = true;
         }
-        piSettledSuccessfully = event.outcome !== "error" && event.outcome !== "aborted" && !sawAgentError && !terminalError;
+        // Definitive refusal does not spend a success receipt, even if the work
+        // admitted before it settled successfully. Still honor the compaction gate.
+        piSettledSuccessfully = !admissionFailed && event.outcome !== "error" && event.outcome !== "aborted" &&
+          !sawAgentError && !terminalError;
         providerAborted ||= event.outcome === "aborted";
         piSettlementDurable = false;
         if (piSettledSuccessfully && event.outcome === "completed" && modelControl.ready && !terminalStatus && !lostResult) {
@@ -2655,7 +2667,16 @@ const main = async (): Promise<void> => {
       outputBuffer = "";
       recordStderr(stderrDecoder.end());
       toolCallStreamGuard.clear();
-      if (persistentPiTask && piRetrySdk && !finalAnswerReceipt) {
+      if (!finalAnswerReceipt && followUpAdmissionFailed(runDirectory, trackedBatchAttempt)) {
+        // The native attempt has drained. Publish through the ordinary failed
+        // result, before any same-session restart, without changing its receipts.
+        const refusal = readFollowUpAdmissionFailure(runDirectory, trackedBatchAttempt);
+        const error = (refusal ? `Pi refused tracked follow-up ${refusal.messageId} (${refusal.reason})`
+          : "Pi refused a tracked follow-up") + "; the delivery receipt was not consumed";
+        if (!terminalStatus || terminalStatus === "completed") terminalStatus = "failed";
+        terminalError = terminalError ? `${error}; ${terminalError}` : error;
+        retainFollowUpDiagnostic();
+      } else if (persistentPiTask && piRetrySdk && !finalAnswerReceipt) {
         const receipt = readFinalAnswerReceipt(path.dirname(options.statusFile), options.id);
         if (receipt) acceptFinalAnswer(receipt); // Native died after fsync but before frame delivery.
       }

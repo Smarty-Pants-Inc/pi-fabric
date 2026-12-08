@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { copyFabricProvenance, fabricProvenanceOptions, fabricProvenanceSupported } from "../fabric-provenance.js";
-import { followUpFile, followUpState, settleFollowUp, followUpMessage, followUpMessageId, releaseFollowUpPayload } from "../agents/follow-up-delivery.js";
+import { followUpFile, followUpState, settleFollowUp, followUpMessage, followUpMessageId, releaseFollowUpPayload, type FollowUpDeliveryState } from "../agents/follow-up-delivery.js";
+import { writeFileAtomic } from "../core/atomic-write.js";
 import { failFollowUpAdmission, markFollowUpBatch, nextFollowUpAssistantOrdinal, skipFollowUpAnswer } from "./follow-up-answer.js";
 import { readFinalAnswerReceipt } from "./terminal-answer.js";
 import { readTerminalControl, settleTerminalControl, terminalControlInputId, terminalControlMessage, terminalControlMessageId } from "./terminal-controls.js";
@@ -21,6 +22,7 @@ type ReceiptIngress = ExtensionAPI & {
   submitUserMessage?: (request: FollowUpRequest) => Promise<{
     status: "accepted" | "queued" | "rejected";
     duplicate?: true;
+    reason?: string;
   }>;
 };
 // Pi's receipt ingress limits literal text, including both private prefixes.
@@ -43,6 +45,42 @@ const projectCanShadowFollowUpMode = (ctx: ExtensionContext): boolean => {
   } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
 };
 
+const CANCELLED_NOTICE = "A queued follow-up was cancelled before delivery.";
+// Exact-session replay can use a new attempt (or a legacy route for a queued ID).
+// Keep eligibility beside the admission, tied to the actual B user occurrence.
+const ingressOccurrence = (file: string, timestamp: number): string => `${file}.ingress-${timestamp}`;
+type ContextMessage = ContextEvent["messages"][number];
+const conversationRole = (message: ContextMessage, model: ExtensionContext["model"]): "user" | "assistant" | "toolResult" | undefined => {
+  // Role projection only: mirror Pi's convertToLlm and the relevant wire
+  // omissions without importing a second Pi or rewriting any retained entry.
+  switch (message.role) {
+    case "user":
+    case "custom": {
+      const { content } = message;
+      if (model?.api === "anthropic-messages" && !(typeof content === "string" ? content.trim() :
+        content.some(block => block.type === "image" || block.text.trim()))) return;
+      return "user";
+    }
+    case "branchSummary":
+    case "compactionSummary": return "user";
+    case "bashExecution": return message.excludeFromContext ? undefined : "user";
+    case "toolResult": return "toolResult";
+    case "assistant": {
+      if (message.stopReason === "error" || message.stopReason === "aborted") return;
+      if (model?.api === "anthropic-messages") {
+        const sameModel = message.api === model.api && message.model === model.id && message.provider === model.provider;
+        if (!message.content.some(block => {
+          if (block.type === "toolCall") return true;
+          if (block.type === "text") return Boolean(block.text.trim());
+          return block.redacted ? sameModel : Boolean(block.thinking.trim());
+        })) return;
+      }
+      return "assistant";
+    }
+    default: return; // System and unconverted custom roles are not conversational neighbors.
+  }
+};
+
 /** Worker-owned files, not RPC/prompt fields, carry admission into the trusted extension. */
 export default function principalDelivery(pi: ExtensionAPI): void {
   const directory = process.env.PI_FABRIC_DELIVERY_DIR;
@@ -57,11 +95,13 @@ export default function principalDelivery(pi: ExtensionAPI): void {
   const held = new Map<string, FollowUpRequest>();
   const attempted = new Set<string>();
   const awaitingOccurrence = new Set<string>();
-  let admissionFailed = false;
-  // Only native user starts can identify new consumption. Historical tracked
-  // IDs still go through the receipt filter but cannot trigger a notice/skip.
+  let admissionStop: "uncertain" | "failed" | undefined;
+  // Fresh input is tracked separately from historical gap repair. Only native
+  // starts observed in this attempt can drive the assistant attribution.
   const newTracked = new Map<string, { timestamp: number; capable: boolean }>();
-  let cancelledContinuation: { id: string; timestamp: number } | undefined;
+  const newOtherInputs = new Set<string>();
+  const inputOccurrence = (message: ContextMessage): string => `${message.role}:${message.timestamp}`;
+  let cancelledContinuation = false;
   const unwrap = (text: string): { controlId?: string; text: string } => {
     const controlId = terminalTask ? terminalControlMessageId(text) : undefined;
     return controlId ? { controlId, text: text.slice(terminalControlMessage(controlId, "").length) } : { text };
@@ -73,20 +113,31 @@ export default function principalDelivery(pi: ExtensionAPI): void {
         if (cancelledContinuation) skipFollowUpAnswer(runDirectory, attempt, ordinal);
         return;
       }
+      if (message.role === "custom" || message.role === "bashExecution") {
+        newOtherInputs.add(inputOccurrence(message));
+      }
       if (message.role !== "user") return;
       const first = Array.isArray(message.content) ? message.content[0] : undefined;
       const { controlId, text } = unwrap(first?.type === "text" ? first.text : "");
       if (controlId && (terminal() || readTerminalControl(runDirectory, controlId)?.state === "refused")) return;
       const id = followUpMessageId(text);
-      if (id && fs.existsSync(followUpFile(runDirectory, id))) {
-        newTracked.set(id, { timestamp: message.timestamp, capable: awaitingOccurrence.delete(id) });
+      const file = id ? followUpFile(runDirectory, id) : undefined;
+      if (id && file && fs.existsSync(file)) {
+        const capable = awaitingOccurrence.delete(id);
+        newTracked.set(id, { timestamp: message.timestamp, capable });
+        // Start is before journal persistence and provider CAS. Mark only a
+        // real ingress occurrence, not held, rejected or merely queued IDs.
+        if (capable && Number.isSafeInteger(message.timestamp)) {
+          writeFileAtomic(ingressOccurrence(file, message.timestamp), "", { durable: true });
+        }
       } else {
-        cancelledContinuation = undefined;
+        newOtherInputs.add(inputOccurrence(message));
       }
     });
     pi.on("agent_settled", () => {
-      cancelledContinuation = undefined;
+      cancelledContinuation = false;
       newTracked.clear();
+      newOtherInputs.clear();
     });
   }
 
@@ -97,11 +148,13 @@ export default function principalDelivery(pi: ExtensionAPI): void {
     held.clear();
   };
   if (terminalTask) process.on("fabric-terminal-answer", directory => { if (directory === runDirectory) discardHeld(); });
-  const recordAdmissionFailure = (): void => {
-    admissionFailed = true;
-    if (attempt) failFollowUpAdmission(runDirectory, attempt);
+  const recordAdmissionFailure = (messageId: string, reason: string): void => {
+    if (admissionStop === "failed") return;
+    admissionStop = "failed";
+    if (attempt) failFollowUpAdmission(runDirectory, attempt, { messageId, reason });
   };
   const submit = async (request: FollowUpRequest, boundary: boolean): Promise<boolean> => {
+    if (admissionStop) return false;
     const id = request.requestId;
     const file = followUpFile(runDirectory, id);
     if (terminal()) { settleTerminalControl(runDirectory, id, "refused"); return false; }
@@ -113,39 +166,46 @@ export default function principalDelivery(pi: ExtensionAPI): void {
     try {
       receipt = await ingress.submitUserMessage!(request);
     } catch {
-      // A throw need not prove that nothing was enqueued. Don't retry or
-      // discard earlier admissions; let Pi drain whatever it already owns.
-      if (followUpState(file) !== "cancelled") recordAdmissionFailure();
+      // Unknown handoff: keep occurrence tracking in case Pi did enqueue.
+      // Stop B submissions without publishing a definitive refusal or retrying.
+      admissionStop ??= "uncertain";
       return false;
     }
     if (receipt.status === "rejected") {
       awaitingOccurrence.delete(id);
-      if (followUpState(file) !== "cancelled") recordAdmissionFailure();
-      releaseFollowUpPayload(file);
-      return false;
+      if (followUpState(file) === "queued") {
+        recordAdmissionFailure(id, receipt.reason ?? "missing_native_rejection_reason");
+      }
+      return false; // No custody change: cancellation owns cleanup; queued stays replayable.
     }
     if (receipt.duplicate) {
       awaitingOccurrence.delete(id);
       return false; // A historical success is not a slot in the next batch.
     }
-    if (boundary && receipt.status !== "queued") recordAdmissionFailure();
+    if (boundary && receipt.status !== "queued") recordAdmissionFailure(id, "unexpected_boundary_accept");
     return receipt.status === "queued";
   };
   // Preserve both base flush points and their eligibility, including events
   // without an outcome. Only the capable path requires explicit completion.
   const flushLegacy = (event: { outcome?: string }, ctx: ExtensionContext): void => {
     if (terminal()) { discardHeld(); return; }
-    if (ctx.signal?.aborted || event.outcome === "aborted" || event.outcome === "error") return;
+    if (admissionStop === "failed" || ctx.signal?.aborted || event.outcome === "aborted" || event.outcome === "error") return;
     for (const [id, deliver] of legacyHeld) { deliver(); legacyHeld.delete(id); }
   };
   const flushBatch = async (ctx: ExtensionContext, pending: number | undefined): Promise<void> => {
     let queued = false;
-    while (held.size > 0 && !ctx.signal?.aborted && !admissionFailed) {
+    while (held.size > 0 && !ctx.signal?.aborted && !admissionStop) {
       if (terminal()) { discardHeld(); return; }
-      const mode = followUpMode(pi);
-      if (!mode) { recordAdmissionFailure(); return; }
-      if (mode === "one-at-a-time" && (queued || pending)) return;
       const request = held.values().next().value!;
+      const mode = followUpMode(pi);
+      if (!mode) {
+        held.delete(request.requestId);
+        if (followUpState(followUpFile(runDirectory, request.requestId)) === "queued") {
+          recordAdmissionFailure(request.requestId, "follow_up_mode_unavailable");
+        }
+        continue;
+      }
+      if (mode === "one-at-a-time" && (queued || pending)) return;
       held.delete(request.requestId);
       if (await submit(request, true)) queued = true;
       // A command can add an ID (or change the mode) during native preflight.
@@ -192,15 +252,39 @@ export default function principalDelivery(pi: ExtensionAPI): void {
       settleTerminalControl(runDirectory, controlId, "delivered");
       return { message: { ...event.message, content: [{ ...first, text }, ...event.message.content.slice(1)] } };
     });
-    pi.on("context", event => {
-      const seen = new Set<string>();
+    pi.on("context", (event, ctx) => {
+      const seen = new Map<string, FollowUpDeliveryState | undefined>();
       const messages: typeof event.messages = [];
-      let cancelledTail: { id: string; index: number; timestamp: number } | undefined;
+      const model = ctx?.model;
+      let gap: { index: number; timestamp: number } | undefined;
+      let afterAssistant = false;
+      let liveInput = false;
+      let cancelledInput = false;
+      const insertNotice = (): void => {
+        if (!gap) return;
+        messages.splice(gap.index, 0, {
+          role: "user",
+          content: [{ type: "text", text: CANCELLED_NOTICE }],
+          timestamp: gap.timestamp,
+        });
+      };
+      const keep = (message: ContextMessage, fresh = newOtherInputs.size > 0 && newOtherInputs.has(inputOccurrence(message))): void => {
+        const role = conversationRole(message, model);
+        if (role) {
+          if (role === "assistant") insertNotice();
+          gap = undefined;
+          // Tool results already separate conversation roles. Pi also fills in
+          // missing results, so never treat a tool call as a bare assistant tail.
+          afterAssistant = message.role === "assistant" && !message.content.some(block => block.type === "toolCall");
+          if (role === "user" && fresh) liveInput = true;
+        }
+        messages.push(message);
+      };
       for (let message of event.messages) {
-        if (message.role !== "user" || !Array.isArray(message.content)) { messages.push(message); continue; }
+        if (message.role !== "user" || !Array.isArray(message.content)) { keep(message); continue; }
         const content = message.content;
         let first = content[0];
-        if (first?.type !== "text") { messages.push(message); continue; }
+        if (first?.type !== "text") { keep(message); continue; }
         const { controlId, text } = unwrap(first.text);
         if (controlId) {
           if (terminal()) { settleTerminalControl(runDirectory, controlId, "refused"); continue; }
@@ -211,51 +295,42 @@ export default function principalDelivery(pi: ExtensionAPI): void {
         const id = followUpMessageId(first.text);
         if (!id) {
           if (controlId) settleTerminalControl(runDirectory, controlId, "delivered");
-          messages.push(message);
+          keep(message);
           continue;
         }
         const file = followUpFile(runDirectory, id);
-        if (!fs.existsSync(file)) { messages.push(message); continue; }
-        if (seen.has(id)) continue;
-        seen.add(id);
-        // Exact-session resume may already contain this ID. Keep the existing
-        // receipt filter, but don't invent an admission from journal text.
-        try {
-          const admission = JSON.parse(fs.readFileSync(file, "utf8"));
-          if (admission.messageId !== id || !Number.isSafeInteger(admission.deadlineAt)) continue;
-        } catch { continue; }
-        // Only actual context consumption competes with cancellation for a
-        // final receipt. Native enqueue itself does not take a claim.
-        const state = settleFollowUp(file, "delivered");
-        releaseFollowUpPayload(file);
+        if (!fs.existsSync(file)) { keep(message); continue; }
+        const duplicate = seen.has(id);
+        if (!duplicate) {
+          seen.set(id, undefined);
+          // Exact-session resume can have several occurrences of this ID.
+          // Preserve deduplication and never invent an admission from text.
+          try {
+            const admission = JSON.parse(fs.readFileSync(file, "utf8"));
+            if (admission.messageId !== id || !Number.isSafeInteger(admission.deadlineAt)) continue;
+          } catch { continue; }
+          // Only provider context competes with cancellation for a final receipt.
+          seen.set(id, settleFollowUp(file, "delivered"));
+          releaseFollowUpPayload(file);
+        }
+        const state = seen.get(id);
         const start = newTracked.get(id);
         const fresh = start !== undefined && start.timestamp === message.timestamp;
-        if (state === "cancelled" && ((fresh && start.capable) ||
-          (cancelledContinuation?.id === id && cancelledContinuation.timestamp === message.timestamp))) {
-          cancelledTail = { id, index: messages.length, timestamp: message.timestamp };
+        if (state === "cancelled" && (!fresh || start.capable) && Number.isSafeInteger(message.timestamp) &&
+          fs.existsSync(ingressOccurrence(file, message.timestamp))) {
+          if (fresh) cancelledInput = true;
+          if (afterAssistant) gap ??= { index: messages.length, timestamp: message.timestamp };
         }
-        if (state !== "delivered") continue;
-        if (fresh) cancelledContinuation = undefined;
+        if (state !== "delivered" || duplicate) continue;
         if (controlId) settleTerminalControl(runDirectory, controlId, "delivered");
-        messages.push({ ...message, content: [{ ...first, text: first.text.slice(followUpMessage(id, "").length) }, ...content.slice(1)] });
+        keep({ ...message, content: [{ ...first, text: first.text.slice(followUpMessage(id, "").length) }, ...content.slice(1)] }, fresh);
       }
+      insertNotice(); // If still open, this gap would leave a bare assistant last.
+      // A past notice never determines the current answer. Carry a current
+      // cancellation-only cause through tools/retries until real input wins CAS.
+      if (liveInput || cancelledInput) cancelledContinuation = cancelledInput && !liveInput;
       newTracked.clear();
-      if (cancelledTail) {
-        let last = messages.length - 1;
-        for (let tail = messages[last]; tail && (tail.role === "system" ||
-          (tail.role === "bashExecution" && tail.excludeFromContext)); tail = messages[--last]) { /* not provider-visible */ }
-        if (last < cancelledTail.index && messages[last]?.role === "assistant") {
-          const { id, index, timestamp } = cancelledTail;
-          // Rewrite only this request. Keep the cause across tool requests
-          // and retries; a legitimate user occurrence resets it above.
-          cancelledContinuation = { id, timestamp };
-          messages.splice(index, 0, {
-            role: "user",
-            content: [{ type: "text", text: "A queued follow-up was cancelled before delivery." }],
-            timestamp,
-          });
-        }
-      }
+      newOtherInputs.clear();
       return { messages };
     });
   };
@@ -286,7 +361,7 @@ export default function principalDelivery(pi: ExtensionAPI): void {
         const admission = JSON.parse(fs.readFileSync(receipt, "utf8"));
         if (admission.messageId !== id || !Number.isSafeInteger(admission.deadlineAt)) throw new Error("Invalid follow-up admission");
         if (followUpState(receipt) !== "queued") { releaseFollowUpPayload(receipt); return; }
-        if (attempted.has(id) || held.has(id)) return;
+        if (admissionStop === "failed" || attempted.has(id) || held.has(id)) return;
         const trackedText = followUpMessage(id, item.message);
         const identifiedText = control ? terminalControlMessage(id, trackedText) : trackedText;
         const generation = (ctx as ExtensionContext & { userMessageSessionGeneration?: unknown }).userMessageSessionGeneration;
@@ -296,7 +371,7 @@ export default function principalDelivery(pi: ExtensionAPI): void {
           typeof content === "string" && (!provenance || !fabricProvenanceSupported(pi)) &&
           Buffer.byteLength(identifiedText, "utf8") <= MAX_RECEIPT_TEXT_BYTES &&
           followUpMode(pi) && !projectCanShadowFollowUpMode(ctx)) {
-          if (admissionFailed || legacySubmitted.has(id) || legacyHeld.has(id)) return;
+          if (admissionStop || legacySubmitted.has(id) || legacyHeld.has(id)) return;
           // Publish custody before holding or submitting. Even idle admission
           // can lose to cancellation before context: never seal a notice reply.
           markFollowUpBatch(runDirectory, attempt);
@@ -318,9 +393,9 @@ export default function principalDelivery(pi: ExtensionAPI): void {
           };
           if (ctx.isIdle()) deliver();
           else legacyHeld.set(id, deliver);
+          // Held/native-queued payloads remain worker-owned across replacement.
+          releaseFollowUpPayload(receipt);
         }
-        // Held/native-queued payloads remain worker-owned across replacement.
-        releaseFollowUpPayload(receipt);
       } else {
         pi.sendUserMessage(content as Parameters<ExtensionAPI["sendUserMessage"]>[0],
           provenance ? fabricProvenanceOptions(pi, { deliverAs: item.delivery }, provenance) : { deliverAs: item.delivery });

@@ -98,6 +98,7 @@ import type { PlacementTerminalRecord, PlacementTerminalState } from "../placeme
 import type {
   AgentSpawner,
   AgentRunStopCaller,
+  AgentRunStopIntent,
   AgentRunStopPath,
   AgentChildQuestionRequest,
   AgentChildQuestionResponse,
@@ -210,6 +211,14 @@ import {
 } from "./constants.js";
 const NESTED_SNAPSHOT_POLL_MS = 500;
 const TRANSPORT_EXIT_GRACE_MS = 1_000;
+const STOP_REASON_BY_PATH: Record<AgentRunStopPath, AgentRunStopIntent["reason"]> = {
+  "agents.stop": "explicit",
+  "actors.stop": "explicit",
+  "actors.remove": "explicit",
+  "session-reset": "teardown",
+  "residency-teardown": "teardown",
+  deadline: "deadline",
+};
 /** smarty-dev#9855: a standing held-permit alarm repeats this often. */
 const ADMISSION_REALARM_MS = 6 * 60 * 60 * 1_000;
 /** pi-fabric#939 round 4: a failed recovered-answer save retries after 1, 2, 4, 8 and 16 s (5 tries). */
@@ -809,8 +818,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   /** Set by an explicit stop — tool, dashboard, or session shutdown. A requested
    *  stop is terminal and must never be resumed behind the operator's back. */
   stopRequested: boolean;
-  /** Set only by `#stop()`: explicit operator/tool/close stop intent. Unlike
-   *  `stopRequested`, a monitor deadline never sets it. */
+  /** Set only by explicit `#stop()` calls, not by lifecycle teardown or a monitor deadline. */
   explicitStopRequested?: boolean;
   finalAnswer?: FinalAnswerReceipt;
   /** Full immutable validated answer/outcome, demand-loaded during finishing and after settlement. */
@@ -5582,7 +5590,7 @@ export class AgentManager {
   recordStopIntent(id: string, caller: AgentRunStopCaller): boolean {
     const managed = this.#runs.get(id);
     if (!managed || managed.settled) return false;
-    this.#persistStopIntent(managed, "explicit", true, caller);
+    this.#persistStopIntent(managed, STOP_REASON_BY_PATH[caller.path], true, caller);
     return true;
   }
 
@@ -5594,7 +5602,7 @@ export class AgentManager {
   /** A pending replacement has NO proven identity, even when the old attempt's pid is known. */
   #persistStopIntent(
     managed: ManagedAgent,
-    reason: "explicit" | "deadline",
+    reason: AgentRunStopIntent["reason"],
     attemptKnown = !managed.relaunchPending,
     caller?: AgentRunStopCaller,
   ): void {
@@ -5611,7 +5619,7 @@ export class AgentManager {
   }
 
   /** Lifecycle stops join execution custody without creating operator intent. */
-  async #stop(id: string, consumeSettled: boolean, persistIntent = true, caller?: AgentRunStopCaller): Promise<AgentRunResult> {
+  async #stop(id: string, consumeSettled: boolean, defaultToAgentStop = true, caller?: AgentRunStopCaller): Promise<AgentRunResult> {
     const queued = this.#queued.get(id);
     if (queued) {
       queued.background = false;
@@ -5619,7 +5627,7 @@ export class AgentManager {
       await queued.pending;
       // Admission may have promoted this queued receipt while stop was joining
       // launch. Join its installed execution fence, not a terminal queue fallback.
-      if (this.#runs.has(id)) return this.#stop(id, consumeSettled, persistIntent, caller);
+      if (this.#runs.has(id)) return this.#stop(id, consumeSettled, defaultToAgentStop, caller);
       if (queued.cleanupPending) throw new Error(`Agent ${id} execution exit unconfirmed; custody retained: ${queued.cleanupPending}`);
       return queued.result;
     }
@@ -5629,10 +5637,14 @@ export class AgentManager {
     // Preserve a loss proven before stop; an intentional stop is not itself loss proof.
     const goneBeforeStop = this.#actorWorkerGone(managed);
     if (goneBeforeStop && !managed.stopRequested) managed.workerGoneBeforeStop = managed.transport;
-    // Persist operator intent before transport work, but lifecycle close/abort is not operator intent.
-    if ((persistIntent || caller) && !managed.settled) this.#persistStopIntent(managed, "explicit", true, caller ?? this.#stopIntentCaller("agents.stop"));
+    // Write attribution and exact attempt custody before touching the transport.
+    const stopCaller = caller ?? (defaultToAgentStop ? this.#stopIntentCaller("agents.stop") : undefined);
+    if (!managed.settled && stopCaller) {
+      const reason = STOP_REASON_BY_PATH[stopCaller.path];
+      this.#persistStopIntent(managed, reason, true, stopCaller);
+      if (reason === "explicit") managed.explicitStopRequested = true;
+    }
     managed.stopRequested = true;
-    managed.explicitStopRequested ||= persistIntent;
     // Stop retracts notices; guest publication still uses its deferred receipt.
     managed.background = false;
     // A retry may already be launching its replacement. The previous attempt's
@@ -7379,12 +7391,11 @@ export class AgentManager {
 
   /** A leader's death forbids replay, but never substitutes for the whole native/tree join. */
   async #settleGoneActorWorker(managed: ManagedAgent, record: AgentRunRecord | undefined): Promise<boolean> {
-    // An intentional stop owns its verdict even when host identity also proves death,
+    // A recorded stop or teardown owns local settlement even when host identity also proves death,
     // except an actor that abandoned this run: its live descendant may finish after actor.stop,
     // but a later primary/whole-tree exit must still settle the unresumable run as lost.
     if (readRunStopIntent(managed.runDirectory) !== undefined && !managed.abandoned) return false;
-    // Lifecycle close/abort has no durable operator intent, but its own teardown
-    // still cannot manufacture a pre-existing actor-loss verdict.
+    // An unattributed lifecycle close/abort still cannot manufacture a pre-existing actor-loss verdict.
     if ((managed.stopRequested && managed.workerGoneBeforeStop !== managed.transport) || !this.#actorWorkerGone(managed)) return false;
     // Preserve genuine terminal results; only missing/recoverable transport outcomes become loss.
     // Like #retryStartup, a window refusal outranks incidental auth/transport diagnostics.
@@ -7404,7 +7415,7 @@ export class AgentManager {
     if (!managed.executionExited) return true;
     await this.#captureWorktree(managed);
     if (managed.settled) return true;
-    // Operator/deadline intent may arrive while the loss observer joins the tree.
+    // Stop or teardown intent may arrive while the loss observer joins the tree.
     // Recheck after the last await, before publishing a synthetic loss verdict. An actor's
     // abandoned run remains eligible for this loss settlement: it cannot be resumed.
     if (readRunStopIntent(managed.runDirectory) !== undefined && !managed.abandoned) return false;
@@ -7611,7 +7622,8 @@ export class AgentManager {
           await this.#drainExecution(managed).catch(() => undefined);
           return;
         }
-        this.#persistStopIntent(managed, "deadline", !managed.relaunchPending, this.#stopIntentCaller("deadline"));
+        const caller = this.#stopIntentCaller("deadline");
+        this.#persistStopIntent(managed, STOP_REASON_BY_PATH[caller.path], !managed.relaunchPending, caller);
         managed.stopRequested = true;
         await this.#stopWorkerRunner(managed);
         await this.#stopManagedTransport(managed);

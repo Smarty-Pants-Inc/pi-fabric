@@ -72,7 +72,8 @@ export interface AgentSessionSeed {
 export type AgentRunStopPath = "agents.stop" | "actors.stop" | "actors.remove" | "session-reset" | "residency-teardown" | "deadline";
 export type AgentRunStopCaller = { by: Pick<AgentSpawner, "kind" | "id">; path: AgentRunStopPath };
 export interface AgentRunStopIntent {
-  reason: "explicit" | "deadline";
+  /** Teardown retains exit custody and provenance without an operator/deadline verdict. */
+  reason: "explicit" | "deadline" | "teardown";
   requestedAt: number;
   /** Optional only for legacy records written before stop-caller provenance was added. */
   by?: Pick<AgentSpawner, "kind" | "id">;
@@ -246,7 +247,7 @@ export interface AgentTimeoutIgnoredNote {
 export interface AgentRunRecord {
   /** A tiny explicit shortening was ignored to protect real work. */
   timeoutNote?: AgentTimeoutIgnoredNote;
-  /** Manager-owned durable intent distinguishing operator/deadline stops from worker checkpoints.
+  /** Manager-owned durable stop or teardown intent, distinct from worker checkpoints.
    * by/path are absent only on legacy records written before stop-caller provenance was added. */
   stopIntent?: AgentRunStopIntent;
   /** Canonical Fabric package root selected for the process worker at spawn time. */

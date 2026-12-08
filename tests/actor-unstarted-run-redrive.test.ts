@@ -371,7 +371,7 @@ describe("stop-intent provenance remains additive", () => {
   });
 });
 
-const residentWorker = `#!/usr/bin/env node
+const residentWorker = (progressed: boolean) => `#!/usr/bin/env node
 import fs from "node:fs";
 const args = new Map();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i].slice(2), process.argv[i + 1]);
@@ -397,10 +397,11 @@ fs.appendFileSync(tasksFile, JSON.stringify({ runId: args.get("id"), task }) + "
 const attempt = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, "utf8")) + 1 : 1;
 fs.writeFileSync(stateFile, String(attempt));
 if (attempt === 1) {
-  const stop = () => { write({ ...base, status: "stopped", inferenceStarted: false, error: "Agent stopped", finishedAt: Date.now(), exitCode: 0 }); process.exit(0); };
+  const progress = ${JSON.stringify(progressed ? { inferenceStarted: true, turns: 1, toolCalls: 1 } : { inferenceStarted: false })};
+  const stop = () => { write({ ...base, status: "stopped", ...progress, error: "Agent stopped", finishedAt: Date.now(), exitCode: 0 }); process.exit(0); };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
-  write({ ...base, status: "running", inferenceStarted: false, exitCode: null });
+  write({ ...base, status: "running", ...progress, exitCode: null });
   setInterval(() => {}, 1000);
 } else {
   write({ ...base, status: "completed", inferenceStarted: true, turns: 1, text: "Resident replay reviewed.", finishedAt: Date.now(), exitCode: 0 });
@@ -438,7 +439,8 @@ describe("actor close teardown witness (#4605)", () => {
     { shape: "V2 unbatched ordinary event", replay: false },
     { shape: "V3 batched stable replay ID", replay: true, batchWindowMs: 30 },
     { shape: "V4 batched ordinary event", replay: false, batchWindowMs: 30 },
-  ])("$shape re-drives the same event after resident teardown", async ({ replay, batchWindowMs }) => {
+    { shape: "V5 unbatched ordinary event", replay: false, progressed: true },
+  ])("$shape re-drives the same event after resident teardown", async ({ replay, batchWindowMs, progressed = false }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "resident-unstarted-redrive-"));
     const hosts: ResidentHost[] = [];
     let router: MeshStore | undefined;
@@ -451,7 +453,7 @@ describe("actor close teardown witness (#4605)", () => {
     fs.mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
     const workerPath = path.join(root, "fake-worker.mjs");
     const taskLog = path.join(root, "tasks.jsonl");
-    fs.writeFileSync(workerPath, residentWorker, { mode: 0o700 });
+    fs.writeFileSync(workerPath, residentWorker(progressed), { mode: 0o700 });
     const meshRoot = path.join(root, "mesh");
     const config: ResidentHostConfig = {
       format: RESIDENT_HOST_FORMAT, rootId: "session:resident-redrive", sessionId: "resident-redrive",
@@ -486,14 +488,29 @@ describe("actor close teardown witness (#4605)", () => {
     const firstRunId = host.actors.status(actor.id).inFlightRun!.id;
     const firstStatusFile = path.join(config.residencyRoot, "runs", firstRunId, "status.json");
     await waitFor(() => fs.existsSync(firstStatusFile));
+    if (progressed) await waitFor(() => {
+      const run = host.agents.status(firstRunId);
+      return run.status === "running" && "turns" in run && run.inferenceStarted === true && run.turns > 0 && run.toolCalls > 0;
+    });
     const firstStatus = JSON.parse(fs.readFileSync(firstStatusFile, "utf8"));
-    expect(firstStatus).toMatchObject({ status: "running", inferenceStarted: false, turns: 0, toolCalls: 0 });
+    if (progressed) {
+      expect(firstStatus).toMatchObject({ status: "running", inferenceStarted: true, turns: 1, toolCalls: 1 });
+    } else {
+      expect(firstStatus).toMatchObject({ status: "running", inferenceStarted: false, turns: 0, toolCalls: 0 });
+    }
 
     await host.close();
     const stopped = JSON.parse(fs.readFileSync(firstStatusFile, "utf8")) as Record<string, unknown>;
-    expect(stopped).toMatchObject({ status: "stopped", stopIntent: {
-      reason: "teardown", requestedAt: expect.any(Number), by: { kind: expect.any(String), id: expect.any(String) }, path: "residency-teardown",
-    } });
+    if (progressed) {
+      expect(stopped).toMatchObject({ status: "stopped", stopIntent: {
+        reason: "teardown", requestedAt: expect.any(Number), by: { kind: expect.any(String), id: expect.any(String) },
+      } });
+      expect(fs.existsSync(path.join(path.dirname(firstStatusFile), "settlement.json"))).toBe(false);
+    } else {
+      expect(stopped).toMatchObject({ status: "stopped", stopIntent: {
+        reason: "teardown", requestedAt: expect.any(Number), by: { kind: expect.any(String), id: expect.any(String) }, path: "residency-teardown",
+      } });
+    }
 
     const restarted = await start();
     await waitFor(() => {

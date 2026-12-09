@@ -537,6 +537,11 @@ export class FabricRuntimeState {
     return this.#mainAgent?.followUpDue(sentAt) ?? false;
   }
 
+  /** Hand over the drain's due followUps sent at or before `through`, ahead of a later carrier. */
+  flushFollowUpsDueThrough(through: number): void {
+    this.#mainAgent?.flushDueThrough(through);
+  }
+
   /** The host's gated idle wake for records (F21); unset, the watchdog starts no turn. */
   recordsWake: (() => Promise<void>) | undefined;
 

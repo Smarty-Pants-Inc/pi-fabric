@@ -938,11 +938,22 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     const { events, steerIds } = inboxEventsToQueue(inbox, pendingMessages);
     if (options.commitOnly || !events.length) return;
     const sent = inboxSent(), now = Date.now();
-    for (const id of deliverRootInbox(pi, events, undefined, registerIssuedInbox, steerIds)) {
-      inboxIssuer.queued.set(id, inboxIssuer.turn);
-      // A carrier re-sent as a followUp after a lost steer is due again from its new send.
-      sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : Math.min(sent.get(id) ?? now, now));
+    const record = (ids: readonly string[]): void => {
+      for (const id of ids) {
+        inboxIssuer.queued.set(id, inboxIssuer.turn);
+        // A carrier re-sent as a followUp after a lost steer is due again from its new send.
+        sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : Math.min(sent.get(id) ?? now, now));
+      }
+    };
+    // One ordered pass with the followUp drain at this boundary, by send time: each promoted
+    // carrier goes in after every due agent followUp accepted before its event was published.
+    const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
+    for (const event of promoted) {
+      state.flushFollowUpsDueThrough(event.createdAt);
+      record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
     }
+    const rest = events.filter(event => !steerIds.has(event.id));
+    if (rest.length) record(deliverRootInbox(pi, rest, undefined, registerIssuedInbox, steerIds));
   };
   const stopInboxWake = (): void => {
     // Closes the runtime's mesh-root watch and deadline timer; session_start arms them anew.

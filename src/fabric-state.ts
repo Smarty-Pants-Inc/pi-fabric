@@ -382,6 +382,9 @@ export class FabricState {
   followUpDue(sentAt: number): boolean {
     return this.#current()?.followUpDue(sentAt) ?? false;
   }
+  flushFollowUpsDueThrough(through: number): void {
+    this.#current()?.flushFollowUpsDueThrough(through);
+  }
   /** Give the records watchdog the host's gated idle wake (F21). */
   setRecordsWake(wake: (() => Promise<void>) | undefined): void {
     this.#recordsWake = wake;

@@ -10,7 +10,7 @@ import {
   SessionManager,
   type AgentSession,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // smarty-dev#754 §3.2 step 3 in a real Pi session with the built Fabric: a work event addressed to
 // this Main that no steer delivered reaches it with its next turn, once.
@@ -42,7 +42,7 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
 
   // `wake`: the idle wake ticks every 100 ms with no cooldown (smarty-dev#1595); otherwise it
   // keeps its 15 s default and stays out of these short tests.
-  const start = async (tokensPerSecond = 1_000, wake = false, extra: { persisted?: boolean; extensionsBefore?: (root: string) => string[]; extensions?: (root: string) => string[]; warm?: boolean; wakeMs?: string; config?: unknown; optIn?: boolean } = {}) => {
+  const start = async (tokensPerSecond = 1_000, wake = false, extra: { persisted?: boolean; rpc?: boolean; extensionsBefore?: (root: string) => string[]; extensions?: (root: string) => string[]; warm?: boolean; wakeMs?: string; config?: unknown; optIn?: boolean } = {}) => {
     if (wake) {
       process.env.PI_FABRIC_INBOX_WAKE_MS = extra.wakeMs ?? "100";
       process.env.PI_FABRIC_INBOX_WAKE_COOLDOWN_MS = "0";
@@ -77,7 +77,8 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     });
     sessions.push(session);
     // The SDK emits reload's session_start only when an embedder binding remains installed.
-    await session.bindExtensions({ shutdownHandler: async () => {} });
+    // An agent's followUp to its own Main is admitted only in an interactive or RPC binding.
+    await session.bindExtensions({ ...(extra.rpc ? { mode: "rpc" as const } : {}), shutdownHandler: async () => {} });
     const inboxMessages = () => session.messages.filter((message) =>
       message.role === "custom" && (message as { customType?: string }).customType === "pi-fabric-inbox");
     // A peer's shadow record from two minutes ago, whose steer never arrived.
@@ -655,6 +656,49 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       expect(inferences).toBe(toolTurns + 3);
       expect(cursor().pending).toBeUndefined();
     } finally { unsubscribe(); mesh.closeState(); }
+  }, 60_000);
+
+  // Both lanes due at one tool boundary keep send order: an agent followUp accepted before an
+  // inbox event was published goes in first, and one published before it goes in after.
+  it.each([true, false])("keeps send order across an agent followUp and inbox work due at one boundary (agent first: %s)", async (agentFirst) => {
+    const { session, faux, inboxMessages, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
+    const ids = () => inboxMessages().flatMap(message => (message as { details?: { ids?: string[] } }).details?.ids ?? []);
+    let skew = 0, receipt = "", second = "", inferences = 0, settled = 0;
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    const order = () => session.messages.flatMap(message => {
+      const { role, customType, content, details } = message as { role?: string; customType?: string; content?: unknown; details?: { ids?: string[] } };
+      if (customType === "pi-fabric-agent-message" && JSON.stringify(content).includes("agent follow-up")) return ["G"];
+      if (role === "user" && JSON.stringify(content).includes("person follow-up")) return ["P"];
+      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => id === receipt ? "A" : id === second ? "B" : "?");
+      return [];
+    });
+    const publishSecond = () => { second = missedWork("second request started", undefined, 0, "receipt"); };
+    const unsubscribe = session.subscribe(event => {
+      if (event.type === "agent_settled") settled++;
+      // The agent followUp is accepted by turn 3's tool call; then 61 s pass, past the steer grace.
+      if (inferences === 3 && event.type === "tool_execution_end") {
+        if (agentFirst) publishSecond();
+        skew += 61_000;
+      }
+    });
+    try {
+      faux.setResponses(Array.from({ length: 24 }, (_, index) => async () => {
+        const turn = index + 1; inferences++;
+        if (turn === 1) receipt = missedWork("request started", undefined, 120_000, "receipt");
+        if (turn === 3 && !agentFirst) publishSecond();
+        // Offered at turn 3's boundary, the second receipt is due with the agent followUp at turn 4's.
+        if (turn === 4) skew += 95_000;
+        if (turn === 6) await session.followUp("person follow-up");
+        return turn <= 12 ? fauxAssistantMessage(fauxToolCall("fabric_exec", {
+          code: turn === 3 ? 'return await agents.followUp({ id: "main", message: "agent follow-up" })' : "return 1",
+        })) : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("keep working with tools");
+      expect(order()).toEqual(agentFirst ? ["A", "G", "B", "P"] : ["A", "B", "G", "P"]);
+      expect(settled).toBe(1);
+      expect(ids()).toEqual([receipt, second]);
+    } finally { unsubscribe(); clock.mockRestore(); }
   }, 60_000);
 
   // A sole-copy report that waited behind other work in a live Main past the horizon was dropped

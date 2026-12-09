@@ -1912,7 +1912,16 @@ export class MainAgentController implements FabricMainAgentTarget {
     return now - sentAt >= (this.#flushAll ? 0 : this.#flushMs);
   }
 
-  #flushDue(): void {
+  /**
+   * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
+   * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
+   * it promotes, so one boundary keeps send order across both lanes.
+   */
+  flushDueThrough(through: number): void {
+    if (this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
+  }
+
+  #flushDue(through = Number.POSITIVE_INFINITY): void {
     if (!this.#held.length || this.#suspended || this.#reloading || this.#providerAttemptInFlight) return;
     if (this.#halted || this.#context?.signal?.aborted) { this.#release(false); return; }
     if (this.#providerHeld()) { this.#scheduleProviderWake(); return; }
@@ -1926,7 +1935,8 @@ export class MainAgentController implements FabricMainAgentTarget {
     const now = Date.now();
     let due = 0;
     let bytes = 0;
-    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && this.#due(this.#held[due]!.sentAt, now)) {
+    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && this.#held[due]!.sentAt <= through &&
+      this.#due(this.#held[due]!.sentAt, now)) {
       bytes += itemBytes(this.#held[due]!);
       // A byte-bounded FIFO prefix per boundary; the rest waits for the next one.
       if (due > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;

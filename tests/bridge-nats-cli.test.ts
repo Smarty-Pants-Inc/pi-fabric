@@ -12,7 +12,7 @@ import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 const WINDOWS = process.platform === "win32";
 
 // Fictional ids only: pi-fabric is public.
-const KATE = "session:00000000-0000-7000-8000-00000000000a";
+const ALEX = "session:00000000-0000-7000-8000-00000000000a";
 const PAUL = "session:00000000-0000-7000-8000-00000000000b";
 const STRAY = "session:00000000-0000-7000-8000-00000000000e";
 const hash = (id: string): string => createHash("sha256").update(id).digest("hex");
@@ -22,14 +22,14 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-/** A fictional org.json whose seats pin Paul's and Kate's fictional sessions (never a real org.json). */
-const orgJsonFixture = (dir: string, seats: { paul: string; kate: string } = { paul: PAUL, kate: KATE }): string => {
+/** A fictional org.json whose seats pin Paul's and Alex's fictional sessions (never a real org.json). */
+const orgJsonFixture = (dir: string, seats: { paul: string; alex: string } = { paul: PAUL, alex: ALEX }): string => {
   const file = path.join(dir, "org.json");
   fs.writeFileSync(file, JSON.stringify({
     productOwner: { name: "Paul" },
     principals: [
       { name: "Paul", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "Org", fabricSession: seats.paul.slice(8) } },
-      { name: "Kate", orgInstance: { herdrAgent: "org-kate", herdrWorkspaceLabel: "Kate", fabricSession: seats.kate.slice(8) } },
+      { name: "Alex", orgInstance: { herdrAgent: "org-alex", herdrWorkspaceLabel: "Alex", fabricSession: seats.alex.slice(8) } },
     ],
   }), { mode: 0o600 });
   return file;
@@ -60,7 +60,7 @@ const setup = async () => {
       operatorMachine: "fabric-ops" },
     allow: {
       file: [{ kind: "root", id: PAUL, principal: "Paul", receive: ["followUp", "cancel"] }],
-      nats: [{ kind: "root", id: KATE, principal: "Kate", machine: "sandbox1", receive: ["followUp", "cancel"] }],
+      nats: [{ kind: "root", id: ALEX, principal: "Alex", machine: "sandbox1", receive: ["followUp", "cancel"] }],
     },
   }), { mode: 0o600 });
   return { dir, mesh, stateDir, store, config, credentials, orgJson };
@@ -126,14 +126,14 @@ describe("nats-link CLI", () => {
 
     cursor(stateDir);
     await addRoot(store, PAUL);
-    await addRoot(store, KATE, { remoteHost: "v2", incarnation: "inc-k" });
+    await addRoot(store, ALEX, { remoteHost: "v2", incarnation: "inc-k" });
     const healthy = await run(["status", "--config", config]);
     expect(healthy.code).toBe(0);
     expect(healthy.json()).toMatchObject({
       ok: true, cursor: { present: true, toRemote: 3, toLocal: 5 }, stall: { reason: null },
-      mirrors: [{ id: KATE, remoteHost: "v2", ownerIncarnation: "inc-k", live: true }],
+      mirrors: [{ id: ALEX, remoteHost: "v2", ownerIncarnation: "inc-k", live: true }],
       allow: { file: [{ identity: PAUL, id: PAUL, present: true, live: true, send: ["followUp"], receive: ["followUp", "cancel"] }],
-        nats: [{ identity: KATE, id: KATE, present: true, live: true }] },
+        nats: [{ identity: ALEX, id: ALEX, present: true, live: true }] },
       problems: [],
     });
     expect(JSON.stringify(healthy.json())).not.toContain("fixture, not a credential");
@@ -153,22 +153,22 @@ describe("nats-link CLI", () => {
   it("receipt --command proves one command and its ACK, and never exits 0 on missing or doubled evidence", async () => {
     const { config, store } = await setup();
     const paul: MeshIdentity = { id: PAUL, name: "org", kind: "main" };
-    const kate: MeshIdentity = { id: KATE, name: "org-kate", kind: "main" };
-    await command(store, "c-ok", paul, KATE);
-    await ack(store, "c-ok", kate, PAUL);
-    await ack(store, "c-ok", kate, PAUL); // an identical replayed ACK is still one outcome
-    await command(store, "c-pending", paul, KATE);
-    await command(store, "c-twice", paul, KATE);
-    await command(store, "c-twice", paul, KATE);
-    await command(store, "c-split", paul, KATE);
-    await ack(store, "c-split", kate, PAUL, true);
-    await ack(store, "c-split", kate, PAUL, false);
+    const alex: MeshIdentity = { id: ALEX, name: "org-alex", kind: "main" };
+    await command(store, "c-ok", paul, ALEX);
+    await ack(store, "c-ok", alex, PAUL);
+    await ack(store, "c-ok", alex, PAUL); // an identical replayed ACK is still one outcome
+    await command(store, "c-pending", paul, ALEX);
+    await command(store, "c-twice", paul, ALEX);
+    await command(store, "c-twice", paul, ALEX);
+    await command(store, "c-split", paul, ALEX);
+    await ack(store, "c-split", alex, PAUL, true);
+    await ack(store, "c-split", alex, PAUL, false);
 
     const ok = await run(["receipt", "--config", config, "--command", "c-ok"]);
     expect(ok.code).toBe(0);
     expect(ok.json()).toMatchObject({ ok: true, verdict: "acknowledged", accepted: true,
-      commands: [{ from: { id: PAUL, kind: "main" }, to: KATE, ownerIncarnation: "inc-k", operation: "followUp" }],
-      acks: [{ from: { id: KATE }, accepted: true, bridge: { from: "v2" } }, { accepted: true }] });
+      commands: [{ from: { id: PAUL, kind: "main" }, to: ALEX, ownerIncarnation: "inc-k", operation: "followUp" }],
+      acks: [{ from: { id: ALEX }, accepted: true, bridge: { from: "v2" } }, { accepted: true }] });
     for (const [id, verdict] of [["c-pending", "pending"], ["c-twice", "duplicate"], ["c-split", "conflict"], ["c-none", "not-found"]]) {
       const result = await run(["receipt", "--config", config, "--command", id!]);
       expect([result.code, result.json().verdict], id).toEqual([1, verdict]);
@@ -179,34 +179,34 @@ describe("nats-link CLI", () => {
 
   it("receipt --session checks both sides' records and the owner incarnation", async () => {
     const { config, store } = await setup();
-    await addRoot(store, KATE, { remoteHost: "v2", incarnation: "inc-k" });
+    await addRoot(store, ALEX, { remoteHost: "v2", incarnation: "inc-k" });
     await addRoot(store, PAUL, { incarnation: "inc-p" });
-    const kate = (change: Partial<NatsRootInfo> = {}): NatsRootInfo => ({ id: KATE, kind: "root", name: "main", sessionId: KATE.slice(8),
-      rootId: KATE, machine: "sandbox1", ownerHostId: KATE, ownerIdentityId: KATE, ownerIncarnation: "inc-k", status: "idle",
+    const alex = (change: Partial<NatsRootInfo> = {}): NatsRootInfo => ({ id: ALEX, kind: "root", name: "main", sessionId: ALEX.slice(8),
+      rootId: ALEX, machine: "sandbox1", ownerHostId: ALEX, ownerIdentityId: ALEX, ownerIncarnation: "inc-k", status: "idle",
       capabilities: ["followUp"], live: true, ...change });
     let read: NatsRootsSource | undefined;
     const roots = (rows: NatsRootInfo[]) => async (source: NatsRootsSource) => { read = source; return rows; };
 
-    const fileOnly = await run(["receipt", "--config", config, "--session", KATE.slice(8)]);
+    const fileOnly = await run(["receipt", "--config", config, "--session", ALEX.slice(8)]);
     expect(fileOnly.code).toBe(0);
     expect(fileOnly.json()).toMatchObject({ verdict: "routable", side: "nats", file: { remoteHost: "v2", live: true }, nats: null, handoffs: [] });
 
-    const both = await run(["receipt", "--config", config, "--session", KATE, "--nats"], { readRoots: roots([kate()]) });
+    const both = await run(["receipt", "--config", config, "--session", ALEX, "--nats"], { readRoots: roots([alex()]) });
     expect(both.code).toBe(0);
     expect(read).toMatchObject({ machine: "ryzen1-bridge", pathBMachines: ["ryzen1-bridge", "sandbox1"] });
-    const moved = await run(["receipt", "--config", config, "--session", KATE, "--nats"], { readRoots: roots([kate({ ownerIncarnation: "inc-new" })]) });
+    const moved = await run(["receipt", "--config", config, "--session", ALEX, "--nats"], { readRoots: roots([alex({ ownerIncarnation: "inc-new" })]) });
     expect([moved.code, moved.json().problems]).toEqual([1, ["owner incarnation differs between the file mesh and NATS"]]);
-    const looped = await run(["receipt", "--config", config, "--session", KATE, "--nats"], { readRoots: roots([kate({ machine: "ryzen1-bridge" })]) });
+    const looped = await run(["receipt", "--config", config, "--session", ALEX, "--nats"], { readRoots: roots([alex({ machine: "ryzen1-bridge" })]) });
     expect(looped.json().problems).toEqual(["NATS record is under the bridge machine: a mirror, not the native owner"]);
-    const twice = await run(["receipt", "--config", config, "--session", KATE, "--nats"], { readRoots: roots([kate(), kate({ machine: "ryzen1-bridge" })]) });
+    const twice = await run(["receipt", "--config", config, "--session", ALEX, "--nats"], { readRoots: roots([alex(), alex({ machine: "ryzen1-bridge" })]) });
     expect(twice.json().problems).toContain("several NATS presence records answer to this id (ambiguous, unroutable)");
-    const down = await run(["receipt", "--config", config, "--session", KATE, "--nats"], {
+    const down = await run(["receipt", "--config", config, "--session", ALEX, "--nats"], {
       readRoots: async () => { throw new NatsRootsUnavailableError("no complete NATS presence snapshot within 10000 ms"); } });
     expect([down.code, down.json().problems]).toEqual([1, ["NATS presence unreadable"]]);
 
     // A file identity is native on the file mesh and mirrored into KV under the bridge machine.
     const paul = await run(["receipt", "--config", config, "--session", PAUL, "--nats"], {
-      readRoots: roots([{ ...kate(), id: PAUL, rootId: PAUL, ownerHostId: PAUL, ownerIdentityId: PAUL, machine: "ryzen1-bridge", ownerIncarnation: "inc-p" }]) });
+      readRoots: roots([{ ...alex(), id: PAUL, rootId: PAUL, ownerHostId: PAUL, ownerIdentityId: PAUL, machine: "ryzen1-bridge", ownerIncarnation: "inc-p" }]) });
     expect([paul.code, paul.json().side, paul.json().problems]).toEqual([0, "file", []]);
     const unknown = await run(["receipt", "--config", config, "--session", STRAY]);
     expect([unknown.code, unknown.json().problems]).toEqual([1, ["not on this link's allow-list", "no file-mesh record"]]);
@@ -273,12 +273,12 @@ describe("nats-link CLI", () => {
 
   it("withdraw prints its report and exits 1 unless both sides came out clean", async () => {
     const { config, store } = await setup();
-    await addRoot(store, KATE, { remoteHost: "v2" });
+    await addRoot(store, ALEX, { remoteHost: "v2" });
     const result = await run(["withdraw", "--config", config], {
       withdraw: { open: async () => { throw new Error("broker unreachable"); } } });
     expect(result.code).toBe(1);
     expect(result.json()).toMatchObject({ ok: false, link: "v2", stopped: null, nats: { error: "broker unreachable" },
-      file: { removed: [KATE], remaining: [] }, problems: ["NATS withdraw failed"] });
+      file: { removed: [ALEX], remaining: [] }, problems: ["NATS withdraw failed"] });
   });
 
   it.skipIf(WINDOWS)("start loads the real link module and fails closed on unusable credentials", async () => {
@@ -293,8 +293,8 @@ describe("nats-link CLI", () => {
     const { config, dir } = await setup();
     let started = false;
     const starter: NatsLinkStarter = async () => { started = true; return { closed: new Promise(() => undefined), stop: async () => undefined }; };
-    // Kate's seat in org.json is another session: the allow entry claiming her seat is refused.
-    orgJsonFixture(dir, { paul: PAUL, kate: STRAY });
+    // Alex's seat in org.json is another session: the allow entry claiming her seat is refused.
+    orgJsonFixture(dir, { paul: PAUL, alex: STRAY });
     const wrongSeat = await run(["start", "--config", config], { starter, signal: new AbortController().signal });
     expect([wrongSeat.code, started]).toEqual([2, false]);
     expect(wrongSeat.err).toContain("BRIDGE_NATS_ALLOW_LIST_INVALID: allow.nats[0].id must equal that principal's org.json orgInstance.fabricSession");
@@ -309,19 +309,19 @@ describe("nats-link CLI", () => {
     const { config, store, stateDir } = await setup();
     fs.rmdirSync(stateDir);
     await addRoot(store, PAUL, { incarnation: "inc-p" });
-    const kate: NatsRootInfo = { id: KATE, kind: "root", name: "main", sessionId: KATE.slice(8), rootId: KATE, machine: "sandbox1",
-      ownerHostId: KATE, ownerIdentityId: KATE, ownerIncarnation: "inc-k", status: "idle", capabilities: ["followUp"], live: true };
+    const alex: NatsRootInfo = { id: ALEX, kind: "root", name: "main", sessionId: ALEX.slice(8), rootId: ALEX, machine: "sandbox1",
+      ownerHostId: ALEX, ownerIdentityId: ALEX, ownerIncarnation: "inc-k", status: "idle", capabilities: ["followUp"], live: true };
     let starts = 0;
     const starter: NatsLinkStarter = async () => { starts += 1; return { closed: new Promise(() => undefined), stop: async () => undefined }; };
-    expect((await run(["start", "--config", config, "--dry-run"], { starter, readRoots: async () => [kate] })).code).toBe(2);
-    const dry = await run(["dry-run", "--config", config], { starter, readRoots: async () => [kate] });
+    expect((await run(["start", "--config", config, "--dry-run"], { starter, readRoots: async () => [alex] })).code).toBe(2);
+    const dry = await run(["dry-run", "--config", config], { starter, readRoots: async () => [alex] });
     expect(dry.code).toBe(0);
     expect(dry.json()).toMatchObject({ v: 1, link: "v2", natsMachine: "ryzen1-bridge", live: 2, refused: 0, rows: [
       { side: "file", key: PAUL, status: "live", id: PAUL, mirrorTo: "nats", principal: "Paul" },
-      { side: "nats", key: KATE, status: "live", id: KATE, machine: "sandbox1", mirrorTo: "file", principal: "Kate" },
+      { side: "nats", key: ALEX, status: "live", id: ALEX, machine: "sandbox1", mirrorTo: "file", principal: "Alex" },
     ] });
     expect([starts, fs.existsSync(stateDir)]).toEqual([0, false]);
-    // Kate not on NATS yet: the row says so and the dry run exits 1.
+    // Alex not on NATS yet: the row says so and the dry run exits 1.
     const absent = await run(["dry-run", "--config", config], { starter, readRoots: async () => [] });
     expect(absent.code).toBe(1);
     expect((absent.json().rows as Array<{ side: string; status: string }>).find((row) => row.side === "nats")!.status).not.toBe("live");

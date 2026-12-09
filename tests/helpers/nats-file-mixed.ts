@@ -49,7 +49,7 @@ export const FILE_OUTSIDER_SESSION = "15310f33-cccc-4000-8000-000000000003";
 export const NATS_PEER_SESSION = "15310b44-dddd-4000-8000-000000000004";
 /** The fixture org.json's product owner seat (never booted; it only makes the pins file valid). */
 export const OWNER_SEAT_SESSION = "15310a55-eeee-4000-8000-000000000005";
-export const SEAT_PRINCIPAL = "Kate";
+export const SEAT_PRINCIPAL = "Alex";
 export const rootId = (session: string): string => `session:${session}`;
 /**
  * Deadline for one event-driven crossing wait (a barrier, never a sleep). It covers the CI nats-auth job,

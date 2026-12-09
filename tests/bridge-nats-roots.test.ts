@@ -12,7 +12,7 @@ import type { TransportKv, TransportKvEntry, TransportKvEvent } from "../src/tra
 
 const token = (id: string): string => createHash("sha256").update(id).digest("hex").slice(0, 32);
 // Fictional ids only: pi-fabric is public.
-const KATE = "session:00000000-0000-7000-8000-00000000000a";
+const ALEX = "session:00000000-0000-7000-8000-00000000000a";
 const PAUL = "session:00000000-0000-7000-8000-00000000000b";
 const TWIN = "session:00000000-0000-7000-8000-00000000000f";
 
@@ -71,16 +71,16 @@ const fixture = (options: { holdReady?: boolean } = {}) => {
 describe("nats-link roots reader", () => {
   it("lists live roots by the routing rule, with the key's machine, and never writes", async () => {
     const kv = fixture();
-    kv.put("sandbox1", KATE, "inc-k");
+    kv.put("sandbox1", ALEX, "inc-k");
     // Paul's v1 root, mirrored into KV by the link under the bridge machine.
     kv.put("ryzen1-bridge", PAUL, "inc-p");
     // A record whose lease names another incarnation is not live.
     kv.put("sandbox1", TWIN, "inc-new", "inc-old");
     const live = await readNatsRoots(SOURCE, {}, kv.open);
     expect(live.map((entry) => [entry.id, entry.machine, entry.live, entry.ownerIncarnation])).toEqual([
-      [KATE, "sandbox1", true, "inc-k"], [PAUL, "ryzen1-bridge", true, "inc-p"],
+      [ALEX, "sandbox1", true, "inc-k"], [PAUL, "ryzen1-bridge", true, "inc-p"],
     ]);
-    expect(live[0]).toMatchObject({ kind: "root", sessionId: KATE.slice(8), capabilities: ["steer", "followUp"] });
+    expect(live[0]).toMatchObject({ kind: "root", sessionId: ALEX.slice(8), capabilities: ["steer", "followUp"] });
     const all = await readNatsRoots(SOURCE, { includeStale: true }, kv.open);
     expect(all.find((entry) => entry.id === TWIN)).toMatchObject({ live: false });
     expect(kv.presence.writes + kv.leases.writes).toBe(0);
@@ -89,8 +89,8 @@ describe("nats-link roots reader", () => {
 
   it("drops an id live on two machines (ambiguous, unroutable) and filters kinds", async () => {
     const kv = fixture();
-    kv.put("sandbox1", KATE, "inc-a");
-    kv.put("ryzen1-bridge", KATE, "inc-b");
+    kv.put("sandbox1", ALEX, "inc-a");
+    kv.put("ryzen1-bridge", ALEX, "inc-b");
     kv.put("sandbox1", PAUL, "inc-p", "inc-p", { kind: "actor", id: PAUL, runner: "pi" });
     expect(await readNatsRoots(SOURCE, { includeStale: true }, kv.open)).toEqual([]);
     expect((await readNatsRoots(SOURCE, { kinds: ["actor"] }, kv.open)).map((entry) => entry.id)).toEqual([PAUL]);
@@ -98,7 +98,7 @@ describe("nats-link roots reader", () => {
 
   it("never answers [] without a complete snapshot: no ready, or no connection, is unavailable", async () => {
     const held = fixture({ holdReady: true });
-    held.put("sandbox1", KATE, "inc-k");
+    held.put("sandbox1", ALEX, "inc-k");
     await expect(readNatsRoots(SOURCE, { timeoutMs: 200 }, held.open)).rejects.toBeInstanceOf(NatsRootsUnavailableError);
     expect(held.closed()).toBe(1);
     const refused = async (): Promise<NatsPresenceBuckets> => { throw new Error("NATS USER.INFO machine tag mismatch"); };

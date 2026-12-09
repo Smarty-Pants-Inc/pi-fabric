@@ -462,7 +462,7 @@ describe("incoming Fabric display projection", () => {
     [{ PI_FABRIC_ROLE: "task-agent", SMARTY_ROLE: "org-agent@abc123456789" }, false],
     [{ PI_FABRIC_ROLE: "org", SMARTY_ROLE: "task-agent" }, true],
     [{ PI_FABRIC_ROLE: "project", SMARTY_ROLE: "org" }, false],
-    [{ SMARTY_ROLE: "task-agent" }, false], [{ SMARTY_ROLE: "org-kate" }, false],
+    [{ SMARTY_ROLE: "task-agent" }, false], [{ SMARTY_ROLE: "org-alex" }, false],
     [{ PI_SMARTY_ROLE: "org" }, false],
   ])("uses exact fleet role precedence for auto: %j", (environment, collapsed) => {
     expect(incomingMessagesCollapsed("auto", environment)).toBe(collapsed);

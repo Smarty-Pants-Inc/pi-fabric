@@ -85,7 +85,7 @@ describe("bridge-nats contract ids", () => {
   });
 
   it("states the destination class table from the entry alone", () => {
-    expect(bridgeNatsDestinationClass({ kind: "root", side: "nats", principal: "Kate" })).toBe("seat");
+    expect(bridgeNatsDestinationClass({ kind: "root", side: "nats", principal: "Alex" })).toBe("seat");
     expect(bridgeNatsDestinationClass({ kind: "root", side: "file", principal: "Paul" })).toBe("seat");
     expect(bridgeNatsDestinationClass({ kind: "root", side: "nats" })).toBe("movedLead");
     expect(bridgeNatsDestinationClass({ kind: "root", side: "file" })).toBe("fileParticipant");
@@ -114,9 +114,9 @@ describe("bridge-nats contract ids", () => {
   });
 
   it("builds the crossing MeshIdentity only from the verified identity", () => {
-    const identity = { side: "nats", id: SEAT, name: "org-kate", kind: "main",
-      sessionId: UUID_B, ownerHostId: "h", ownerIdentityId: "i", machine: "kate-v2",
+    const identity = { side: "nats", id: SEAT, name: "org-alex", kind: "main",
+      sessionId: UUID_B, ownerHostId: "h", ownerIdentityId: "i", machine: "alex-v2",
       entry: {} as BridgeNatsVerifiedIdentity["entry"], verifiedAt: 1 } satisfies BridgeNatsVerifiedIdentity;
-    expect(bridgeNatsMeshIdentity(identity)).toEqual({ id: identity.id, name: "org-kate", kind: "main", sessionId: UUID_B });
+    expect(bridgeNatsMeshIdentity(identity)).toEqual({ id: identity.id, name: "org-alex", kind: "main", sessionId: UUID_B });
   });
 });

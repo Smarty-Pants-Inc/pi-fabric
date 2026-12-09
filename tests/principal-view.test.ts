@@ -43,7 +43,7 @@ describe("principal view", () => {
     [{}, false], [{ SMARTY_ROLE: "org-agent@stamp" }, true], [{ SMARTY_ROLE: "org-agent" }, true],
     [{ SMARTY_ROLE: "org@stamp" }, true], [{ PI_FABRIC_ROLE: "org", SMARTY_ROLE: "task-agent" }, true],
     [{ PI_FABRIC_ROLE: "project", SMARTY_ROLE: "org-agent@stamp" }, false],
-    [{ SMARTY_ROLE: "project-agent" }, false], [{ SMARTY_ROLE: "org-kate" }, false], [{ PI_SMARTY_ROLE: "org" }, false],
+    [{ SMARTY_ROLE: "project-agent" }, false], [{ SMARTY_ROLE: "org-alex" }, false], [{ PI_SMARTY_ROLE: "org" }, false],
   ])("defaults by exact fleet role and precedence: %j", (env, expected) => {
     expect(principalViewEnabled("auto", env)).toBe(expected);
     expect(principalViewEnabled("on", env)).toBe(true);

@@ -19,7 +19,7 @@ import { KV_LEASE_TTL_MS, KV_PRESENCE_TTL_MS } from "../src/topology/participant
 import type { TransportKv, TransportKvEntry, TransportKvEvent } from "../src/transport/types.js";
 
 // Fictional ids only: pi-fabric is public.
-const KATE = "session:00000000-0000-7000-8000-00000000000a";
+const ALEX = "session:00000000-0000-7000-8000-00000000000a";
 const PAUL = "session:00000000-0000-7000-8000-00000000000b";
 const OTHER = "session:00000000-0000-7000-8000-00000000000c";
 const hash = (id: string): string => createHash("sha256").update(id).digest("hex");
@@ -81,7 +81,7 @@ const setup = async (): Promise<{ config: NatsLinkConfig; store: MeshStore; dir:
     nats: { servers: ["tls://broker.example.test:4222"], machine: "ryzen1-bridge", credentials: path.join(dir, "bridge.creds"),
       caFile: path.join(dir, "ca.pem"), custodyStream: "FABRIC_CUSTODY", livenessStream: "FABRIC_LIVENESS",
       pathBMachines: ["ryzen1-bridge", "sandbox1"], operatorMachine: "fabric-ops" },
-    allow: { file: [{ kind: "root", id: PAUL }], nats: [{ kind: "root", id: KATE, machine: "sandbox1" }] },
+    allow: { file: [{ kind: "root", id: PAUL }], nats: [{ kind: "root", id: ALEX, machine: "sandbox1" }] },
   });
   return { config, store, dir };
 };
@@ -134,9 +134,9 @@ describe("nats-link withdraw", () => {
       presence.add(`ryzen1-bridge.p.${hash(id).slice(0, 32)}`);
       leases.add(`ryzen1-bridge.h.${hash(id).slice(0, 32)}`);
     }
-    // Kate's own records live under her machine: never the link's to delete.
-    presence.add(`sandbox1.p.${hash(KATE).slice(0, 32)}`);
-    leases.add(`sandbox1.h.${hash(KATE).slice(0, 32)}`);
+    // Alex's own records live under her machine: never the link's to delete.
+    presence.add(`sandbox1.p.${hash(ALEX).slice(0, 32)}`);
+    leases.add(`sandbox1.h.${hash(ALEX).slice(0, 32)}`);
     let opened: NatsRootsSource | undefined;
     let closed = 0;
     const open = async (source: NatsRootsSource): Promise<NatsPresenceBuckets> => {
@@ -149,7 +149,7 @@ describe("nats-link withdraw", () => {
   it("stops the running link, then deletes only its own NATS keys (leases first) and its file mirrors", async () => {
     const { config, store } = await setup();
     await addRoot(store, PAUL);
-    await addRoot(store, KATE, "v2");
+    await addRoot(store, ALEX, "v2");
     await addRoot(store, OTHER, "forge");
     const child = sleeper();
     await until(() => processStartTime(child.pid!) !== undefined || process.platform !== "linux");
@@ -158,7 +158,7 @@ describe("nats-link withdraw", () => {
     const report = await withdrawNatsLink(config, { open: kv.open, stopTimeoutMs: 5_000 });
     expect(report.problems).toEqual([]);
     expect(report).toMatchObject({ ok: true, link: "v2", stopped: { pid: child.pid },
-      file: { removed: [KATE], remaining: [] }, nats: { machine: "ryzen1-bridge", moved: [] } });
+      file: { removed: [ALEX], remaining: [] }, nats: { machine: "ryzen1-bridge", moved: [] } });
     const deleted = (report.nats as { readonly deleted: readonly string[] }).deleted;
     expect(deleted).toHaveLength(4);
     expect(deleted.slice(0, 2).every((key) => key.startsWith("ryzen1-bridge.h."))).toBe(true);
@@ -172,7 +172,7 @@ describe("nats-link withdraw", () => {
 
   it("withdraws nothing while a link it could not stop still runs, and reports a key that moved", async () => {
     const { config, store } = await setup();
-    await addRoot(store, KATE, "v2");
+    await addRoot(store, ALEX, "v2");
     const child = sleeper();
     await until(() => processStartTime(child.pid!) !== undefined || process.platform !== "linux");
     holdLock(config, child.pid!);
@@ -180,7 +180,7 @@ describe("nats-link withdraw", () => {
     const stuck = await withdrawNatsLink(config, { open: kv.open, stopTimeoutMs: 200, kill: () => undefined });
     expect(stuck).toMatchObject({ ok: false, stopped: null, problems: [`the running link (pid ${child.pid}) did not stop; nothing withdrawn`] });
     expect(kv.presence.deleted).toEqual([]);
-    expect(participants(store)).toEqual([KATE]);
+    expect(participants(store)).toEqual([ALEX]);
 
     child.kill("SIGKILL");
     await until(() => natsLinkLockHolder(config) === undefined);
@@ -191,7 +191,7 @@ describe("nats-link withdraw", () => {
     const moved = await withdrawNatsLink(config, { open: racing.open });
     expect(moved.ok).toBe(false);
     expect(moved.problems).toEqual(["NATS keys changed during the withdraw (a writer is still active): 2"]);
-    expect(moved.file).toEqual({ removed: [KATE], remaining: [] });
+    expect(moved.file).toEqual({ removed: [ALEX], remaining: [] });
 
     const down = await withdrawNatsLink(config, { open: async () => { throw new Error("NATS USER.INFO machine tag mismatch"); } });
     expect(down).toMatchObject({ ok: false, nats: { error: "NATS USER.INFO machine tag mismatch" }, problems: ["NATS withdraw failed"] });

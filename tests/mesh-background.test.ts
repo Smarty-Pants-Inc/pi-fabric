@@ -240,7 +240,7 @@ describe("background outage alarm (smarty-dev#8825)", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const lead = "session:11111111-2222-4333-8444-555555555555";
     expect(meshAlarmRecipient({ PI_FABRIC_MESH_ALARM_TO: CHIEF })).toBe(CHIEF);
-    for (const value of ["topic:fabric.alarm.mesh-ops", "topic:fabric.alarm.mesh-outage", "org", "org-kate", "fabric-store", "*",
+    for (const value of ["topic:fabric.alarm.mesh-ops", "topic:fabric.alarm.mesh-outage", "org", "org-alex", "fabric-store", "*",
       ` ${CHIEF}`, `${CHIEF}\n`, CHIEF.toUpperCase(), "session:not-a-uuid", "topic:ops.owner", "fabric.alarm.mesh-ops"]) {
       expect(meshAlarmRecipient({ PI_FABRIC_MESH_ALARM_TO: value }), value).toBeUndefined();
       expect(meshAlarmRecipient({ PI_FABRIC_MESH_ALARM_TO: value, SMARTY_LEAD_SESSION: lead }), value).toBe(lead);

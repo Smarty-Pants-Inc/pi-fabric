@@ -85,7 +85,7 @@ describe("principal Fabric diagnostics", () => {
     if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
-  it.each(["org-agent@x", "org-agent-kate@x", "org-agent-playful@x"])("hides internal notifications for %s but allows explicit feedback", async role => {
+  it.each(["org-agent@x", "org-agent-alex@x", "org-agent-example-co@x"])("hides internal notifications for %s but allows explicit feedback", async role => {
     const file = principal(); vi.stubEnv("SMARTY_ROLE", role);
     const context = { ui: { notify: vi.fn() }, sessionManager: { getSessionId: () => "principal-session" } };
     notifyDiagnostic(context, "src/test.ts", "internal state", "warning");

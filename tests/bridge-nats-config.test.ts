@@ -16,7 +16,7 @@ import {
 } from "../src/mesh/bridge-nats-config.js";
 
 // Fictional ids only: pi-fabric is public.
-const KATE = "session:00000000-0000-7000-8000-00000000000a";
+const ALEX = "session:00000000-0000-7000-8000-00000000000a";
 const PAUL = "session:00000000-0000-7000-8000-00000000000b";
 const LEAD = "session:00000000-0000-7000-8000-00000000000c";
 const ASTRA = "0000000000000000000000000000000d";
@@ -47,7 +47,7 @@ const FILE = [
   { kind: "actor", rootId: PAUL, name: "review-astra", id: ASTRA, send: ["followUp", "steer"] },
 ];
 const NATS_ALLOW = [
-  { kind: "root", id: KATE, principal: "Kate", machine: "sandbox1",
+  { kind: "root", id: ALEX, principal: "Alex", machine: "sandbox1",
     send: ["followUp", "cancel"], receive: ["followUp", "cancel"], receiveTopics: ["ops.owner", "fleet.work.*"] },
   { kind: "root", id: LEAD, machine: "sandbox1", send: ["followUp", "steer", "ask", "cancel"], receive: ["followUp", "steer", "ask"] },
 ];
@@ -93,8 +93,8 @@ describe.skipIf(process.platform === "win32")("nats-link config (Linux/macOS onl
       { ...FILE[1], side: "file", receive: ["followUp"] },
       ...NATS_ALLOW.map((entry) => ({ ...entry, side: "nats" })),
     ] });
-    expect(natsLinkAllowListConfig(parseNatsLinkConfig(sample({ allow: { nats: [{ kind: "root", id: KATE, machine: "sandbox1" }] } }))).entries)
-      .toEqual([{ kind: "root", id: KATE, machine: "sandbox1", side: "nats", send: ["followUp"], receive: ["followUp"] }]);
+    expect(natsLinkAllowListConfig(parseNatsLinkConfig(sample({ allow: { nats: [{ kind: "root", id: ALEX, machine: "sandbox1" }] } }))).entries)
+      .toEqual([{ kind: "root", id: ALEX, machine: "sandbox1", side: "nats", send: ["followUp"], receive: ["followUp"] }]);
     expect(config.orgJson).toBeUndefined();
     expect(parseNatsLinkConfig(sample({ orgJson: "/srv/test-org/org.json" })).orgJson).toBe("/srv/test-org/org.json");
     refused(sample({ orgJson: "org.json" }), "orgJson");
@@ -175,7 +175,7 @@ describe.skipIf(process.platform === "win32")("nats-link config (Linux/macOS onl
 
   it("keeps each identity listed once and on one side, seats capped and pins sane", () => {
     // An identity lives on one side only, and is listed once.
-    refused(sample({ allow: { file: [{ kind: "root", id: KATE }], nats: [{ kind: "root", id: KATE, machine: "sandbox1" }] } }), "allow.nats[0]");
+    refused(sample({ allow: { file: [{ kind: "root", id: ALEX }], nats: [{ kind: "root", id: ALEX, machine: "sandbox1" }] } }), "allow.nats[0]");
     refused(sample({ allow: { nats: [NATS_ALLOW[1], { ...NATS_ALLOW[1], send: ["steer"] }] } }), "allow.nats[1]");
     refused(sample({ allow: { file: [FILE[1], { kind: "actor", rootId: PAUL, name: "other", id: ASTRA }] } }), "allow.file[1]");
     refused(sample({ allow: { file: [FILE[1], { kind: "actor", rootId: PAUL, name: "review-astra" }] } }), "allow.file[1]");
@@ -187,7 +187,7 @@ describe.skipIf(process.platform === "win32")("nats-link config (Linux/macOS onl
     refused(withEntry("nats", 1, { send: ["followUp", "followUp"] }), "allow.nats[0].send");
     refused(withEntry("nats", 1, { send: ["tell"] }), "allow.nats[0].send");
     refused(withEntry("file", 1, { principal: "Paul" }), "allow.file[0]");
-    refused(withEntry("nats", 0, { id: KATE.toUpperCase() }), "allow.nats[0].id");
+    refused(withEntry("nats", 0, { id: ALEX.toUpperCase() }), "allow.nats[0].id");
     refused(withEntry("file", 1, { id: "review-astra" }), "allow.file[0].id");
     refused(withEntry("file", 1, { rootId: "bridge:v2" }), "allow.file[0].rootId");
     refused(withEntry("nats", 1, { id: "bridge:v2" }), "allow.nats[0].id");
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === "win32")("nats-link config (Linux/macOS onl
     const description = describeNatsLinkConfig(parseNatsLinkConfig(sample()));
     expect(description).toMatchObject({ name: "ryzen1", link: "v2",
       nats: { machine: "ryzen1-bridge", credentials: NATS.credentials } });
-    expect(description.allow).toEqual({ file: [PAUL, `actor:${PAUL}/review-astra`], nats: [KATE, LEAD] });
+    expect(description.allow).toEqual({ file: [PAUL, `actor:${PAUL}/review-astra`], nats: [ALEX, LEAD] });
   });
 
   it("loads only a private regular file and preflights the files start needs", () => {

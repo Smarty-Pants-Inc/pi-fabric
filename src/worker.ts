@@ -56,6 +56,7 @@ import { readPiSessionHeader } from "./core/pi-session-header.js";
 import { savePiSettlementReceipt } from "./worker/settlement-receipt.js";
 import { syncPathNamespace } from "./core/atomic-write.js";
 import { finalAssistantText, readFinalAnswerReceipt, withTaskFinalAnswerLock, type FinalAnswerReceipt } from "./worker/terminal-answer.js";
+import { followUpAdmissionFailed, readFollowUpAdmissionFailure, shouldSkipFollowUpAnswer } from "./worker/follow-up-answer.js";
 import { terminalControls, markTerminalControlForwarded, readTerminalControl, settleTerminalControl, trackTerminalControl, type TerminalControl } from "./worker/terminal-controls.js";
 import { DEFAULT_BASH_IDLE_S } from "./guards/actor-bash-timeout.js";
 import { senderHeaderHookPath } from "./guards/sender-headers.js";
@@ -729,6 +730,8 @@ const main = async (): Promise<void> => {
     return { PI_SESSION_ID: header.id, PI_SESSION_FILE: nativeFile };
   };
   let taskResuming = false;
+  let trackedBatchAttempt = persistentPiTask && !activationWindow ? randomUUID() : "";
+  const runDirectory = path.dirname(options.statusFile);
   const spawnChild = (): ChildProcess => spawnCli(piRetrySdk ? taskEntryPath : piReleaseSdk ? releaseEntryPath : childBinary,
     piRetrySdk ? [piRetrySdk, String(recoveryScale), ...childArguments]
       : piReleaseSdk ? [piReleaseSdk, pinnedFabricExtension!, ...childArguments] : childArguments, {
@@ -751,6 +754,7 @@ const main = async (): Promise<void> => {
       PI_FABRIC_ACTIVATION_NONCE: activationNonce ?? "",
       PI_FABRIC_ACTIVATION_HOOK: activationHookPath ?? "",
       PI_FABRIC_DELIVERY_DIR: deliveryDirectory,
+      PI_FABRIC_TRACKED_BATCH_ATTEMPT: trackedBatchAttempt,
       PI_FABRIC_TERMINAL_TASK: persistentPiTask && piRetrySdk ? "1" : "",
       PI_FABRIC_TASK_RESUMING: persistentPiTask && taskResuming ? "1" : "",
       // Own run only, never the shared parent/nested run root.
@@ -920,6 +924,14 @@ const main = async (): Promise<void> => {
   let hasFinalText = false;
   let hasFinalResult = false;
   let producedFinalAnswer = false;
+  let assistantOccurrence = 0;
+  let skipProjectedAnswer = false;
+  let lastLegitimateFinal: { occurrence: number; entryId: string | undefined; text: string } | undefined;
+  const retainFollowUpDiagnostic = (): void => {
+    if (!lastLegitimateFinal) return;
+    record.text = record.lastCompleteText = lastLegitimateFinal.text;
+    delete record.partialText;
+  };
   let finalAnswerReceipt: FinalAnswerReceipt | undefined;
   let lastUsageMessageTimestamp: number | undefined;
   // smarty-dev#3238: the child's model window, from its own get_state, for an actor's contextUsage.
@@ -1868,6 +1880,7 @@ const main = async (): Promise<void> => {
       return;
     }
     if (persistentPiTask && event.type === "fabric_final_answer") {
+      if (followUpAdmissionFailed(runDirectory, trackedBatchAttempt)) return; // A refusal must go through native drain and ordinary failure publication.
       const receipt = readFinalAnswerReceipt(path.dirname(options.statusFile), options.id);
       if (receipt && event.runId === options.id && event.receiptId === receipt.id) {
         const assistant = event.assistant as Record<string, unknown> | undefined;
@@ -1967,6 +1980,8 @@ const main = async (): Promise<void> => {
     }
     if (event.type === "message_start" && !terminalStatus &&
         (event.message as Record<string, unknown> | undefined)?.role === "assistant") {
+      assistantOccurrence++;
+      skipProjectedAnswer = shouldSkipFollowUpAnswer(runDirectory, trackedBatchAttempt, assistantOccurrence);
       delete record.partialText;
       streamingToolCallInTurn = false;
       hasFinalText = false;
@@ -1992,7 +2007,7 @@ const main = async (): Promise<void> => {
       const text = message?.role === "assistant" ? extractText(message)
         : delta?.type === "text_delta" && typeof delta.delta === "string"
         ? (record.partialText ?? "") + delta.delta : "";
-      if (text) {
+      if (text && !skipProjectedAnswer) {
         record.partialText = latestRunText(text);
         record.text = record.partialText;
         update(); // Atomic status.json replacement on every text snapshot.
@@ -2145,11 +2160,25 @@ const main = async (): Promise<void> => {
       if (options.actorId) contextOverflowSignal = overflowTurn;
       const failedTurn = messageRecord.stopReason === "error" || messageRecord.stopReason === "aborted" || overflowTurn;
       hasFinalText = Boolean(text) && !failedTurn && messageRecord.stopReason !== "toolUse";
+      if (skipProjectedAnswer) {
+        // This occurrence exists only because Pi had already consumed the
+        // cancelled queue slot, not because the task received a new request.
+        hasFinalText = !failedTurn && !!lastLegitimateFinal;
+        if (lastLegitimateFinal) {
+          record.text = record.lastCompleteText = lastLegitimateFinal.text;
+          if (finalAssistantText(messageRecord) !== undefined) {
+            appendLog(JSON.stringify({ type: "fabric_follow_up_answer_retained", sourceOccurrence: lastLegitimateFinal.occurrence,
+              sourceEntryId: lastLegitimateFinal.entryId, ignoredOccurrence: assistantOccurrence, ignoredEntryId: stringField(event.entryId) }) + "\n");
+          }
+        }
+      } else if (trackedBatchAttempt && hasFinalText && finalAssistantText(messageRecord) !== undefined) {
+        lastLegitimateFinal = { occurrence: assistantOccurrence, entryId: stringField(event.entryId), text: latestRunText(text) };
+      }
       producedFinalAnswer ||= hasFinalText;
       if (text || messageRecord.stopReason === "error" || messageRecord.stopReason === "aborted") {
         answerProjected = true;
       }
-      if (text) {
+      if (text && !skipProjectedAnswer) {
         record.text = latestRunText(text);
         if (failedTurn) {
           record.partialText = record.text;
@@ -2209,7 +2238,9 @@ const main = async (): Promise<void> => {
     if (event.type === "agent_settled") {
       nativeActivity = false;
       emitLifecycle("pi.agent_settled");
-      if (!retryPending) {
+      const admissionFailed = followUpAdmissionFailed(runDirectory, trackedBatchAttempt);
+      const failedNotice = skipProjectedAnswer && (event.outcome === "error" || event.outcome === "aborted");
+      if (!retryPending || admissionFailed || failedNotice) {
         if (options.runner === "pi-durable" && !answerProjected && !terminalStatus) {
           if (!recordedResultPending) {
             recordedResultPending = true;
@@ -2220,10 +2251,18 @@ const main = async (): Promise<void> => {
           }
           return;
         }
-        // Settlement ends automatic work, not necessarily successfully: native
-        // compaction failures/aborts need not emit an assistant error message.
-        // Older Pi frames omit outcome; retain their existing result checks.
-        piSettledSuccessfully = event.outcome !== "error" && event.outcome !== "aborted" && !sawAgentError && !terminalError;
+        // A notice continuation can fail at settlement without an assistant
+        // error frame. EOF/exit code alone must not turn its diagnostic into success.
+        if (failedNotice && !terminalStatus) {
+          retainFollowUpDiagnostic();
+          terminalError ??= event.outcome === "aborted" ? "Pi aborted the cancelled follow-up continuation"
+            : "Pi failed the cancelled follow-up continuation";
+          sawAgentError = true;
+        }
+        // Definitive refusal does not spend a success receipt, even if the work
+        // admitted before it settled successfully. Still honor the compaction gate.
+        piSettledSuccessfully = !admissionFailed && event.outcome !== "error" && event.outcome !== "aborted" &&
+          !sawAgentError && !terminalError;
         providerAborted ||= event.outcome === "aborted";
         piSettlementDurable = false;
         if (piSettledSuccessfully && event.outcome === "completed" && modelControl.ready && !terminalStatus && !lostResult) {
@@ -2545,6 +2584,10 @@ const main = async (): Promise<void> => {
     record.status = "running";
     update();
     taskResuming = true;
+    if (trackedBatchAttempt) trackedBatchAttempt = randomUUID();
+    assistantOccurrence = 0;
+    skipProjectedAnswer = false;
+    lastLegitimateFinal = undefined;
     attemptBase = { turns: record.turns, toolCalls: record.toolCalls, usage: { ...record.usage } };
     finalTurnCompleted = false;
     streamingToolCallInTurn = false;
@@ -2624,7 +2667,16 @@ const main = async (): Promise<void> => {
       outputBuffer = "";
       recordStderr(stderrDecoder.end());
       toolCallStreamGuard.clear();
-      if (persistentPiTask && piRetrySdk && !finalAnswerReceipt) {
+      if (!finalAnswerReceipt && followUpAdmissionFailed(runDirectory, trackedBatchAttempt)) {
+        // The native attempt has drained. Publish through the ordinary failed
+        // result, before any same-session restart, without changing its receipts.
+        const refusal = readFollowUpAdmissionFailure(runDirectory, trackedBatchAttempt);
+        const error = (refusal ? `Pi refused tracked follow-up ${refusal.messageId} (${refusal.reason})`
+          : "Pi refused a tracked follow-up") + "; the delivery receipt was not consumed";
+        if (!terminalStatus || terminalStatus === "completed") terminalStatus = "failed";
+        terminalError = terminalError ? `${error}; ${terminalError}` : error;
+        retainFollowUpDiagnostic();
+      } else if (persistentPiTask && piRetrySdk && !finalAnswerReceipt) {
         const receipt = readFinalAnswerReceipt(path.dirname(options.statusFile), options.id);
         if (receipt) acceptFinalAnswer(receipt); // Native died after fsync but before frame delivery.
       }

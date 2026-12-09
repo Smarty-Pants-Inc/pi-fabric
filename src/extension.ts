@@ -956,19 +956,20 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // by this one, so clock skew can reorder the two within that skew.
     const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
     const blocked = inboxTimesFor().blocked;
-    for (const [index, event] of promoted.entries()) {
-      const left = state.flushFollowUpsDueThrough(event.createdAt);
+    let waiting = false;
+    for (const event of promoted) {
+      // Once one carrier waits, every later one waits too, and only counts its own older followUps.
+      const left = state.flushFollowUpsDueThrough(event.createdAt, !waiting);
       if (left > 0) {
-        // This and every later carrier wait for the older followUps. Each one's clock starts now and
-        // restarts whenever those drain. Backstop: once they have not drained for the drain's own
-        // threshold, the carrier goes anyway, so no hold state can starve it. Order risk, bounded
-        // by that threshold: an older followUp still held then comes after it.
-        for (const later of promoted.slice(index)) {
-          const hold = blocked.get(later.id);
-          if (!hold || left < hold.left) blocked.set(later.id, { since: now, left });
-        }
-        if (!state.followUpDue(blocked.get(event.id)!.since)) break;
+        // Each held carrier times only the followUps older than itself: its clock starts when it is
+        // first held and restarts whenever that count falls. Backstop: once they have not drained for
+        // the drain's own threshold, the carrier goes anyway, so no hold state can starve it. Order
+        // risk, bounded by that threshold: an older followUp still held then comes after it.
+        const hold = blocked.get(event.id);
+        if (!hold || left < hold.left) blocked.set(event.id, { since: now, left });
+        waiting ||= !state.followUpDue(blocked.get(event.id)!.since);
       }
+      if (waiting) continue;
       blocked.delete(event.id);
       record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
     }

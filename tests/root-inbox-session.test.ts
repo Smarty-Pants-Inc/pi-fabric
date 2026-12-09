@@ -776,6 +776,40 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); clock.mockRestore(); }
   }, 60_000);
 
+  // Each held carrier times its own older followUps: a later receipt's backstop restarts when the
+  // followUps between the two carriers drain, not only when the earlier carrier's do.
+  it("restarts a later receipt's backstop when the followUps older than it drain", async () => {
+    const { session, faux, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
+    session.setAutoCompactionEnabled(false);
+    let skew = 0, settled = 0;
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    const receipts = new Map<string, string>(), sent: string[] = [];
+    const publish = (label: string) => { receipts.set(missedWork(label, undefined, 0, "receipt"), label); sent.push(label); };
+    const order = () => session.messages.flatMap(message => {
+      const { customType, content, details } = message as { customType?: string; content?: unknown; details?: { ids?: string[] } };
+      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => receipts.get(id) ?? "?");
+      return customType === "pi-fabric-agent-message" ? Array.from(JSON.stringify(content).matchAll(/--(G\d)--/g), ([, label]) => label!) : [];
+    });
+    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
+    try {
+      faux.setResponses(Array.from({ length: 30 }, (_, index) => async () => {
+        const turn = index + 1;
+        if (turn === 3) publish("A");
+        if (turn <= 4) sent.push(`G${turn}`); // four 34 KiB followUps, one batch each
+        if (turn === 5) { publish("B"); skew += 60_800; } // past the steer grace
+        if (turn === 6) skew += 90_800; // all due at one boundary: A waits for G2
+        if (turn === 7) skew += 90_800; // one slow turn, as long as the drain's threshold
+        const code = turn <= 4 ? `return await agents.followUp({ id: "main", message: "--G${turn}--" + "x".repeat(${34 * 1024}) })` : "return 1";
+        return turn <= 16 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code })) : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("keep working with tools");
+      expect(sent).toEqual(["G1", "G2", "A", "G3", "G4", "B"]);
+      expect(order()).toEqual(sent);
+      expect(settled).toBe(1);
+    } finally { unsubscribe(); clock.mockRestore(); }
+  }, 60_000);
+
   // An older agent followUp parked by a vetoed session switch flushes at no near boundary, so it
   // does not hold back a due inbox receipt for the rest of the run.
   it("does not hold a due receipt behind a followUp parked by a vetoed session switch", async () => {

@@ -946,13 +946,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       }
     };
     // One ordered pass with the followUp drain at this boundary, by send time: each promoted
-    // carrier goes in after every due agent followUp accepted before its event was published.
-    // Known limits of this cut: createdAt is stamped by the publisher's clock, possibly on another
-    // host, and sentAt by this one, so clock skew can reorder the two within that skew; and a
-    // drain pass stopped at its batch byte bound leaves older followUps that this carrier passes.
+    // carrier goes in after every agent followUp accepted before its event was published. While
+    // one of those is still held, it and every later carrier wait for a later boundary. Known
+    // limit: createdAt is stamped by the publisher's clock, possibly on another host, and sentAt
+    // by this one, so clock skew can reorder the two within that skew.
     const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
     for (const event of promoted) {
-      state.flushFollowUpsDueThrough(event.createdAt);
+      if (!state.flushFollowUpsDueThrough(event.createdAt)) break;
       record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
     }
     const rest = events.filter(event => !steerIds.has(event.id));

@@ -701,6 +701,47 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); clock.mockRestore(); }
   }, 60_000);
 
+  // Two older agent followUps larger than one drain batch: the inbox receipt published after them
+  // waits for the batch that is left, and the followUps sent after it wait for it in turn.
+  it("keeps send order when older agent followUps exceed one drain batch", async () => {
+    const { session, faux, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
+    session.setAutoCompactionEnabled(false);
+    let skew = 0, settled = 0;
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    const receipts = new Map<string, string>(), sent: string[] = [];
+    const publish = (label: string) => { receipts.set(missedWork(label, undefined, 0, "receipt"), label); sent.push(label); };
+    const order = () => session.messages.flatMap(message => {
+      const { role, customType, content, details } = message as { role?: string; customType?: string; content?: unknown; details?: { ids?: string[] } };
+      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => receipts.get(id) ?? "?");
+      if (customType === "pi-fabric-agent-message") return Array.from(JSON.stringify(content).matchAll(/--(G\d)--/g), ([, label]) => label!);
+      if (role === "user" && JSON.stringify(content).includes("--person--")) return ["P"];
+      return [];
+    });
+    let beforeStop: string[] = [];
+    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
+    try {
+      faux.setResponses(Array.from({ length: 30 }, (_, index) => async () => {
+        const turn = index + 1;
+        if (turn === 1) publish("A");
+        if (turn === 3) publish("B");
+        if (turn === 4) publish("C");
+        if (turn <= 4) sent.push(`G${turn}`); // accepted by this turn's tool call
+        if (turn === 5) skew += 60_800; // every receipt passes the steer grace
+        if (turn === 6) skew += 90_800; // all seven are due at one boundary
+        if (turn === 11) { await session.followUp("--person--"); sent.push("P"); }
+        if (turn === 16) beforeStop = order();
+        const code = turn <= 4 ? `return await agents.followUp({ id: "main", message: "--G${turn}--" + "x".repeat(${turn <= 2 ? 34 * 1024 : 0}) })` : "return 1";
+        return turn <= 16 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code })) : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("keep working with tools");
+      expect(sent).toEqual(["A", "G1", "G2", "B", "G3", "C", "G4", "P"]);
+      expect(beforeStop).toEqual(sent.slice(0, -1));
+      expect(order()).toEqual(sent);
+      expect(settled).toBe(1);
+    } finally { unsubscribe(); clock.mockRestore(); }
+  }, 60_000);
+
   // A sole-copy report that waited behind other work in a live Main past the horizon was dropped
   // as a stale shadow. Only a backlog from before this root began reading expires.
   it("keeps work that waited past the horizon behind other work while the Main kept reading", async () => {

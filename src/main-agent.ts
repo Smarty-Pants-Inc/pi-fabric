@@ -563,6 +563,8 @@ export class MainAgentController implements FabricMainAgentTarget {
   readonly #lastInterrupt = new Map<string, number>();
   #flushMs = 0;
   #flushAll = false;
+  /** This boundary's own pass stops before followUps sent after a root inbox carrier that must wait. */
+  #flushThrough = Number.POSITIVE_INFINITY;
   #stallS = 600;
   #suspended = false;
   // Owner stop, unlike a run's signal: survives reload and lifts only on user input.
@@ -1804,12 +1806,14 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (ctx.signal?.aborted || ["aborted", "error"].includes(event.message?.stopReason ?? "")) {
         this.#suspended = true;
         this.#flushAll = false;
+        this.#flushThrough = Number.POSITIVE_INFINITY;
         return;
       }
       this.#reconcile(event);
       this.#confirm();
-      this.#flushDue();
+      this.#flushDue(this.#flushThrough);
       this.#flushAll = false;
+      this.#flushThrough = Number.POSITIVE_INFINITY;
     });
     // Main is about to go idle. Hand the held followUps to Pi's followUp queue here, the last
     // boundary where Pi still continues the run for a queued message and where Pi itself drops
@@ -1915,10 +1919,15 @@ export class MainAgentController implements FabricMainAgentTarget {
   /**
    * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
    * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
-   * it promotes, so one boundary keeps send order across both lanes.
+   * it promotes, so one boundary keeps send order across both lanes. False when an older one
+   * is still held (the batch byte bound): the carrier waits, and so does every followUp sent
+   * after it, until a later boundary has sent the older ones. A delay, never a reorder.
    */
-  flushDueThrough(through: number): void {
+  flushDueThrough(through: number): boolean {
     if (this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
+    if (!this.#held.some(item => item.sentAt <= through)) return true;
+    this.#flushThrough = Math.min(this.#flushThrough, through);
+    return false;
   }
 
   #flushDue(through = Number.POSITIVE_INFINITY): void {

@@ -39,6 +39,12 @@ const placementRefusal = (error: unknown, requires: readonly string[] | undefine
   return index >= 0 ? new RequiredInputMissingError(requires![index]!, index) : undefined;
 };
 
+/** source: "none" ships nothing; the launcher then runs the task in its own empty task directory. */
+const withoutSource = (command: readonly string[]): string[] => {
+  const index = command.findIndex((entry, at) => entry === "--src" && command[at + 1] === "{cwd}");
+  return index < 0 ? [...command] : [...command.slice(0, index), ...command.slice(index + 2)];
+};
+
 const render = (template: string, values: Record<string, string>): string => template.replace(/\{([a-zA-Z]+)\}/g, (_match, key: string) => {
   if (values[key] === undefined) throw new Error(`Placement placeholder unavailable: ${key}`);
   return values[key]!;
@@ -87,7 +93,8 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   let environment = taskAgentEnvironment();
   // The launcher binds its inbox notification to the Pi caller, not this child.
   environment.PI_SESSION_ID = args.get("--fabric-session-id") ?? environment.PI_SESSION_ID;
-  const prepared = await preflightFleetPlacement(request, config, config.command.map(entry => render(entry, values)), task, environment, preflightDeadline, selectedHost);
+  const launchTemplate = request.source === "none" ? withoutSource(config.command) : config.command;
+  const prepared = await preflightFleetPlacement(request, config, launchTemplate.map(entry => render(entry, values)), task, environment, preflightDeadline, selectedHost);
   ensurePlacementLive();
   if (request.placementAdmission?.placementKind === "remote"
     && (!prepared || prepared.host !== request.placementAdmission.placementHost)) {
@@ -98,7 +105,7 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   if (prepared) environment = prepared.environment;
   const command = async (template: string[], limit = config.commandTimeoutMs, signal?: AbortSignal, extraArguments: string[] = [], admissionBounded = false) => {
     if (admissionBounded) ensurePlacementLive();
-    const argv = template === config.command && prepared ? [...prepared.command] : template.map(entry => render(entry, values));
+    const argv = template === launchTemplate && prepared ? [...prepared.command] : template.map(entry => render(entry, values));
     // The fleet launcher's current repeatable preflight flag is --require.
     // Keep paths literal and before the prompt separator, never as task text.
     const separator = argv.indexOf("--");
@@ -201,7 +208,7 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   request.onWritePolicyDisposition?.("remote");
   try {
     let output: string;
-    try { output = (await command(config.command, config.commandTimeoutMs, request.signal, (requires ?? []).flatMap(file => ["--require", file]), true)).stdout; }
+    try { output = (await command(launchTemplate, config.commandTimeoutMs, request.signal, (requires ?? []).flatMap(file => ["--require", file]), true)).stdout; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw Object.assign(error as Error, { launchOutcome: "unlaunched" });
       const refusal = placementRefusal(error, requires);

@@ -118,6 +118,15 @@ describe("placement import/registration/idle boundary", () => {
     expect(events).toEqual([expect.objectContaining({ type: "placement.local", reason: `placement-probe-failed: command missing or not executable: ${launcher}` })]);
     await handle.stop(); await fixture.state.shutdown();
   });
+  it.each(["ready", "missing"])("names refused local fallback in the %s startup diagnostic", async kind => {
+    const cwd = root();
+    const fixture = stateAt({ ...raw(kind === "ready" ? process.execPath : path.join(cwd, "launcher")), localFallback: "refuse" }, cwd);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await fixture.state.bootstrap(fixture.context);
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes("startup probe:"));
+    expect(lines).toEqual([expect.stringMatching(kind === "ready" ? /default=remote; localFallback=refuse$/ : /placement-probe-failed: .*; refusing tasks that need a local fallback$/)]);
+    await fixture.state.shutdown();
+  });
   it("is silent with placement absent", async () => {
     const fixture = stateAt(undefined, root()); const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await fixture.state.bootstrap(fixture.context);

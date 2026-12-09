@@ -68,6 +68,8 @@ interface FabricAgentRequest {
   needs?: string[];
   /** Up to 64 absolute selected-host inputs, each at most 4096 UTF-8 bytes and without NUL. */
   requires?: string[];
+  /** "none": the task needs none of its cwd's files; remote placement ships no source. */
+  source?: "none";
   name?: string;
   runner?: FabricAgentRunner;
   transport?: FabricTransport;

@@ -19,6 +19,7 @@ const runProperties = {
   name: { type: "string" },
   needs: { type: "array", items: { type: "string", minLength: 1 }, description: "Required placement target capabilities, NFKC-normalized then lowercased and split on commas/Unicode White_Space; tokens must match [a-z0-9._-], canonical local always pins to the Main host, and any unmet need stays local and is audited." },
   requires: { type: "array", maxItems: MAX_AGENT_REQUIRED_INPUTS, items: { type: "string", minLength: 1, maxLength: MAX_AGENT_REQUIRED_INPUT_BYTES }, description: "Literal absolute selected-host input paths, each at most 4096 UTF-8 bytes, without dot/dot-dot segments, line breaks or control characters. Local process spawns check existence before starting; unsupported transports refuse requires with AgentInputError; remote launches preflight via repeated --require PATH arguments." },
+  source: { type: "string", enum: ["none"], description: "none: the task needs none of its cwd's files, so a remote launch ships no source (the launcher's --src {cwd} arguments are dropped). Use it when the cwd is a scratch or other non-Git folder." },
   runner: {
     type: "string",
     pattern: RUNNER_ID_SOURCE,

@@ -31,8 +31,8 @@ export {
  * survives a stop between the save and the session's write: delivery is at least once. A work
  * event is skipped when the recipient has a confirmed native/inbox receipt for its sender and
  * work identity, persisted across reloads. Queued messages are not receipts. Addressed shadows
- * older than the configurable horizon are expired on first drain without buying model turns,
- * except answers, action kinds and completions: those remain actionable work.
+ * already older than the configurable horizon when this root began reading are expired on first
+ * drain without buying model turns, except answers, action kinds and completions.
  *
  * Ordinary durable admission stays bounded. Priority lookahead beyond that prefix is also offered,
  * without moving its cursor or adding pending ids: the log and the pinned prefix recover it.
@@ -138,6 +138,9 @@ export class RootInbox {
   #savedAt = 0;
   #wokeAt = Number.NEGATIVE_INFINITY;
   #dueAt = Number.POSITIVE_INFINITY;
+  /** This reader's last read, and the start of its current run of reads no more than a horizon apart. */
+  #readAt: number | undefined;
+  #readingSince = Number.POSITIVE_INFINITY;
   #delivered = new Map<string, number>();
   #canonicalSession: RootInboxSession | undefined;
   #acks = new Map<string, number>();
@@ -430,6 +433,7 @@ export class RootInbox {
   }
 
   async #next(session: RootInboxSession, options: RootInboxReconcileOptions, priority: boolean): Promise<RootInboxBatch> {
+    this.#read();
     const state = this.#load();
     let saveImmediately = this.#trimReceipts();
     saveImmediately = immediateSnapshot(state) !== this.#savedImmediate || saveImmediately;
@@ -486,7 +490,9 @@ export class RootInbox {
           // Real canonical receipts win even while native still reports the saved holder pending.
           const confirmed = reserved ? this.#steered(event, session, reservations) : undefined;
           if (reserved && !confirmed) { withheld.add(event.id); return false; }
-          if (status !== "consumed" && this.#stale(event)) { skippedStale++; return false; }
+          // Offered and never taken for a whole horizon: the batch ages from its delivery start.
+          const expired = this.#stale(event) || (this.#now() - held.since > this.#horizon() && !this.#neverExpire(event));
+          if (status !== "consumed" && expired) { skippedStale++; return false; }
           if (!confirmed && !this.#steered(event, session, reservations)) return true;
           this.#consumeFallback(event, reservations);
           this.#remember(eventReceipts(event));
@@ -701,6 +707,7 @@ export class RootInbox {
 
   /** Every event `next` would bring now or in later batches, without the batch bounds or a save. */
   async #peek(session: RootInboxSession): Promise<RootInboxEvent[]> {
+    this.#read();
     const state = this.#load();
     const pending = state.pending && !session.holdsBatch(state.pending.ids) ? state.pending : undefined;
     const after = state.pending ? Math.max(state.after, state.pending.through) : state.after;
@@ -1031,8 +1038,19 @@ export class RootInbox {
 
   #neverExpire(event: MeshEvent): boolean { return event.to !== undefined && NEVER_EXPIRE_KINDS.has(event.kind); }
 
+  #read(): void {
+    const now = this.#now();
+    if (this.#readAt === undefined || now - this.#readAt > this.#horizon()) this.#readingSince = now;
+    this.#readAt = now;
+  }
+
+  /**
+   * Past the horizon when this reader's current run of reads began: a backlog from while no one read.
+   * Work that arrived while this root kept reading never expires here, even after a long wait
+   * behind earlier work; a sole copy (a receipt, a report) would otherwise be lost.
+   */
   #stale(event: MeshEvent): boolean {
-    return event.createdAt < this.#now() - this.#horizon() && !this.#neverExpire(event);
+    return event.createdAt < Math.min(this.#now(), this.#readingSince) - this.#horizon() && !this.#neverExpire(event);
   }
 
   #late(event: MeshEvent): RootInboxEvent {

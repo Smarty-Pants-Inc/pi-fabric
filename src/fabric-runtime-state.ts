@@ -532,6 +532,16 @@ export class FabricRuntimeState {
     return this.#rootInbox?.acked(id, sequence) ?? false;
   }
 
+  /** Whether a followUp Pi has held since `sentAt` goes in at this tool boundary (the drain's rule). */
+  followUpDue(sentAt: number): boolean {
+    return this.#mainAgent?.followUpDue(sentAt) ?? false;
+  }
+
+  /** Hand over the drain's due followUps sent at or before `through`; false while one still waits. */
+  flushFollowUpsDueThrough(through: number): boolean {
+    return this.#mainAgent?.flushDueThrough(through) ?? true;
+  }
+
   /** The host's gated idle wake for records (F21); unset, the watchdog starts no turn. */
   recordsWake: (() => Promise<void>) | undefined;
 

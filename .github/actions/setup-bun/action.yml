@@ -97,7 +97,11 @@ runs:
           exit 1
         fi
         install_dir=$(mktemp -d "$runner_temp/bun-1.4.4.XXXXXX")
-        unzip -q "$BUN_ASSET" -d "$install_dir"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          pwsh -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$(cygpath -w "$cache_dir/$BUN_ASSET")' -DestinationPath '$(cygpath -w "$install_dir")' -Force"
+        else
+          unzip -q "$BUN_ASSET" -d "$install_dir"
+        fi
         bin_dir="$install_dir/${BUN_ASSET%.zip}"
         binary=bun
         if [[ "$RUNNER_OS" == Windows ]]; then

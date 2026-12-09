@@ -175,7 +175,8 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
     return stopping;
   };
   const refresh = async (): Promise<void> => {
-    if (terminal || polling) return polling;
+    // An in-flight stop owns the receipt and consumes it with its own status.
+    if (terminal || polling || stopping) return polling;
     if (Date.now() >= deadline) { await stop("timed_out"); return; }
     if (Date.now() - lastPoll < config.pollIntervalMs) return;
     lastPoll = Date.now();

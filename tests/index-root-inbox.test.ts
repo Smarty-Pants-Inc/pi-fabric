@@ -195,7 +195,7 @@ describe("index root inbox turn/settle reconciliation (#4313)", () => {
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
     // An older agent followUp that never flushes, whatever holds it.
-    const held = vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockReturnValue(false);
+    const held = vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockReturnValue(1);
     await h.work("behind an older followUp");
     h.fake.sendMessage.mockClear();
     await h.turn(); // queued as a followUp
@@ -206,6 +206,47 @@ describe("index root inbox turn/settle reconciliation (#4313)", () => {
     expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
     clock += 1; await h.turn(); // held back for the drain's threshold: it goes anyway, once
     await h.turn();
+    expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
+    expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
+  });
+
+  it("releases every carrier held behind one stuck followUp after one threshold, not one after another", async () => {
+    const h = await fixture();
+    await h.emit("before_agent_start");
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
+    vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockReturnValue(1);
+    const events = [await h.work("first"), await h.work("second"), await h.work("third")];
+    h.fake.sendMessage.mockClear();
+    await h.turn(); // queued as followUps
+    const sends = h.fake.sendMessage.mock.calls.length;
+    clock += 1_000; await h.turn(); // all three due, all held back
+    expect(h.fake.sendMessage).toHaveBeenCalledTimes(sends);
+    clock += 1_000; await h.turn(); // one threshold later, all three go
+    const steered = h.fake.sendMessage.mock.calls.slice(sends).filter(call => call[1]?.deliverAs === "steer")
+      .flatMap(call => (call[0] as { details: { ids: string[] } }).details.ids);
+    expect(steered).toEqual(events.map(event => event.id));
+  });
+
+  it("restarts a held carrier's backstop while the older followUps drain, and fires it once they stop", async () => {
+    const h = await fixture();
+    await h.emit("before_agent_start");
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
+    const left = [4, 3, 2, 2, 2];
+    vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockImplementation(() => left.shift() ?? 2);
+    await h.work("behind a draining queue");
+    h.fake.sendMessage.mockClear();
+    await h.turn(); // queued as a followUp
+    clock += 1_000; await h.turn(); // due; four older followUps left
+    clock += 900; await h.turn(); // three left: draining
+    clock += 900; await h.turn(); // two left: draining, 1.8 s after the first hold
+    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
+    clock += 900; await h.turn(); // still two: stuck for 0.9 s
+    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
+    clock += 100; await h.turn(); // stuck for the threshold: it goes
     expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
     expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
   });

@@ -947,6 +947,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     };
     // One ordered pass with the followUp drain at this boundary, by send time: each promoted
     // carrier goes in after every due agent followUp accepted before its event was published.
+    // Known limits of this cut: createdAt is stamped by the publisher's clock, possibly on another
+    // host, and sentAt by this one, so clock skew can reorder the two within that skew; and a
+    // drain pass stopped at its batch byte bound leaves older followUps that this carrier passes.
     const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
     for (const event of promoted) {
       state.flushFollowUpsDueThrough(event.createdAt);

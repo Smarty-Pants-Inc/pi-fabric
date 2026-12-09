@@ -1899,6 +1899,19 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#flushMs > 0 && !this.#closed) this.#flushAll = true;
   }
 
+  /**
+   * Whether a followUp that Pi has held since `sentAt` goes in at this tool boundary, by the
+   * drain's own rule. Pi reads its followUp queue only when the run would stop, so the root
+   * inbox applies this rule to its queued carriers too.
+   */
+  followUpDue(sentAt: number, now = Date.now()): boolean {
+    return this.#flushMs > 0 && !this.#closed && this.#due(sentAt, now);
+  }
+
+  #due(sentAt: number, now: number): boolean {
+    return now - sentAt >= (this.#flushAll ? 0 : this.#flushMs);
+  }
+
   #flushDue(): void {
     if (!this.#held.length || this.#suspended || this.#reloading || this.#providerAttemptInFlight) return;
     if (this.#halted || this.#context?.signal?.aborted) { this.#release(false); return; }
@@ -1911,10 +1924,9 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (!this.#handOver(1, first.deliverAs!, first.triggerTurn ?? true, false)) return;
     }
     const now = Date.now();
-    const age = this.#flushAll ? 0 : this.#flushMs;
     let due = 0;
     let bytes = 0;
-    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && now - this.#held[due]!.sentAt >= age) {
+    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && this.#due(this.#held[due]!.sentAt, now)) {
       bytes += itemBytes(this.#held[due]!);
       // A byte-bounded FIFO prefix per boundary; the rest waits for the next one.
       if (due > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;

@@ -175,6 +175,12 @@ describe("index root inbox turn/settle reconciliation (#4313)", () => {
     expect(h.reconcile).toHaveBeenCalledTimes(50);
     expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
     expect(h.fake.sendMessage.mock.calls[0]?.[1]).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
+    // Once the followUp drain's rule says it is due, the queued carrier goes in as a steer, once.
+    vi.spyOn(FabricState.prototype, "followUpDue").mockReturnValue(true);
+    for (let turn = 0; turn < 3; turn++) await h.turn();
+    expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
+    expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
+    h.queued.shift(); // The followUp copy waits for the run's end; Pi takes the steer now.
     h.consume();
     await h.turn();
     expect(h.cursor().pending).toBeUndefined();

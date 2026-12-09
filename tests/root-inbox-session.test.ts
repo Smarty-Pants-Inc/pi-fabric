@@ -618,6 +618,70 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); mesh.closeState(); }
   }, 60_000);
 
+  // Pi reads its followUp queue only when the run would stop, so a carrier queued there waited
+  // out a whole tool-driven run. It now goes in by the followUp drain's rule (followUpFlushMs).
+  it.each([[1, 3], [120_000, 14]])("brings work addressed during a tool-driven run by the followUp drain's rule (flush %i ms: turn %i)", async (followUpFlushMs, expectedTurn) => {
+    const { session, faux, inboxMessages, missedWork, meshRoot } = await start(100_000, false, { persisted: true, config: { mesh: { followUpFlushMs } } });
+    const { MeshStore } = await import("../src/mesh/store.js");
+    const mesh = new MeshStore(meshRoot, 64 * 1024, 500);
+    const rootId = `session:${session.sessionManager.getSessionId()}`;
+    const key = "topology/inbox/" + createHash("sha256").update(rootId).digest("hex").slice(0, 32);
+    const cursor = () => mesh.get(key, { fresh: true })!.value as { after: number; pending?: unknown };
+    const ids = () => inboxMessages().flatMap(message => (message as { details?: { ids?: string[] } }).details?.ids ?? []);
+    const toolTurns = 12;
+    let receipt = "", inferences = 0, settled = 0, seenAt: number | undefined;
+    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
+    try {
+      // Every turn is a tool call and nothing steers: the run never stops to read followUps.
+      faux.setResponses(Array.from({ length: toolTurns + 2 }, (_, index) => () => {
+        const turn = index + 1; inferences++;
+        if (turn === 1) receipt = missedWork("request started", undefined, 120_000, "receipt");
+        if (seenAt === undefined && ids().includes(receipt)) seenAt = turn;
+        return turn <= toolTurns ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code: "return 1" }))
+          : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("keep working with tools");
+      // Queued at turn 1's boundary; due by the next one, it goes in as a steer. Not yet due, it
+      // waits for the run's end, as a held followUp command does.
+      expect(seenAt).toBe(expectedTurn);
+      expect(settled).toBe(1);
+      expect(ids()).toEqual([receipt]);
+      // The original followUp drains at the run's end as an emptied duplicate: no extra inference.
+      expect(inferences).toBe(toolTurns + 2);
+      expect(cursor().pending).toBeUndefined();
+    } finally { unsubscribe(); mesh.closeState(); }
+  }, 60_000);
+
+  // A sole-copy report that waited behind other work in a live Main past the horizon was dropped
+  // as a stale shadow. Only a backlog from before this root began reading expires.
+  it("keeps work that waited past the horizon behind other work while the Main kept reading", async () => {
+    process.env.PI_FABRIC_INBOX_HORIZON_MS = "65000";
+    const { session, faux, inboxMessages, missedWork } = await start(100_000, false, { persisted: true });
+    const ids = () => inboxMessages().flatMap(message => (message as { details?: { ids?: string[] } }).details?.ids ?? []);
+    const summaries = () => session.messages.filter(message => (message as { customType?: string }).customType === "pi-fabric-inbox-summary");
+    let receipt = "";
+    try {
+      faux.setResponses(Array.from({ length: 16 }, (_, index) => () => {
+        const turn = index + 1;
+        if (turn === 1) {
+          // Unranked kinds sort last: twenty ranked reports keep the receipt out of the offered window.
+          missedWork("report blocked", undefined, 61_000, "blocked");
+          for (let n = 0; n < 25; n++) missedWork(`report ${n}`, undefined, 61_000, "info");
+          receipt = missedWork("request started", undefined, 61_000, "receipt");
+        }
+        // Past the horizon while the run still works: the receipt is still held back.
+        if (turn === 3) { const until = Date.now() + 4_500; while (Date.now() < until) { /* busy tool work */ } }
+        return turn <= 12 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code: "return 1" })) : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("work");
+      faux.setResponses([fauxAssistantMessage("next"), fauxAssistantMessage("again")]);
+      await session.prompt("next prompt");
+      expect(ids()).toContain(receipt);
+      expect(new Set(ids()).size).toBe(ids().length);
+      expect(summaries()).toEqual([]);
+    } finally { delete process.env.PI_FABRIC_INBOX_HORIZON_MS; }
+  }, 60_000);
+
   it("redelivers a host-cancelled followUp once on the next prompt, without reload (#4313 round 2)", async () => {
     let cancelQueued: (() => void) | undefined;
     const { session, faux, inboxMessages, missedWork, meshRoot } = await start(100_000, false, {

@@ -526,6 +526,13 @@ export class EventLog {
    * replace either pathname during this CAS hold. Any mismatch preserves the recovery fence.
    * Windows needs the same file barrier, not an unsupported directory-fsync assumption. */
   #cleanupReceiptIntent(event: MeshEvent, intentPath: string): Promise<void> {
+    // A settled replay has no intent to retire. Do not queue another mesh lock
+    // just to discover that: alarm/maintenance replays otherwise double the load.
+    // This is only a no-work check. A present (or subsequently replaced) intent
+    // still needs every identity check and barrier under custody below. A later
+    // publisher owns any intent created after an absent observation.
+    try { fs.lstatSync(intentPath); }
+    catch (error) { if (errorCode(error) === "ENOENT") return Promise.resolve(); throw error; }
     return this.#lock.withLock(() => {
       const sameInode = (left: fs.Stats, right: fs.Stats): boolean =>
         left.dev === right.dev && left.ino === right.ino;

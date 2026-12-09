@@ -124,6 +124,8 @@ export interface AgentRunRequest {
   needs?: string[];
   /** Absolute inputs that must exist on the selected execution host before starting. */
   requires?: string[];
+  /** "none": the task needs none of its cwd's files, so remote placement ships no source. */
+  source?: "none";
   images?: ImageContent[];
   name?: string;
   runner?: FabricAgentRunner;
@@ -595,6 +597,7 @@ export interface AgentTransportLaunch {
   requires?: string[];
   /** Host-derived incompatibility, never accepted from guest arguments. */
   placementLocalReason?: string | undefined;
+  source?: "none";
   /** Actor, durable-residency or resident-probe run: local even when local fallback is refused. */
   placementLocalByDesign?: true;
   /** Placement API admission; absent means the exact legacy transport path. */

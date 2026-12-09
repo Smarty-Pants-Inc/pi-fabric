@@ -312,6 +312,29 @@ describe("host process task placement", () => {
     for(const needs of ["corpus",[1],[""]]) expect(()=>normalizeAgentRunRequest({task:"x",needs},defaults)).toThrow("needs");
     for (const name of ["run","spawn"]) expect((AGENTS_ACTION_DESCRIPTORS.find(d=>d.name===name)!.inputSchema as {properties:Record<string,unknown>}).properties.needs).toBeDefined();
   });
+  it("registers source none on run/spawn and rejects other sources", () => {
+    const defaults = { runner: "pi" as const, timeoutMs: 1000 };
+    expect(normalizeAgentRunRequest({ task: "x", source: "none" }, defaults).source).toBe("none");
+    expect(normalizeAgentRunRequest({ task: "x" }, defaults)).not.toHaveProperty("source");
+    for (const source of ["cwd", "", true, null]) expect(() => normalizeAgentRunRequest({ task: "x", source }, defaults)).toThrow(AgentInputError);
+    for (const name of ["run", "spawn"]) expect((AGENTS_ACTION_DESCRIPTORS.find(d => d.name === name)!.inputSchema as { properties: Record<string, unknown> }).properties.source).toMatchObject({ enum: ["none"] });
+  });
+  // A task that needs none of its cwd's files is placed from any cwd: the launcher gets no --src arguments.
+  it.each(((["non-git", "home", "git"] as const).flatMap(kind => (["allow", "refuse"] as const).flatMap(localFallback =>
+    (["spawn", "run"] as const).map(method => ({ kind, localFallback, method }))))))("ships no source for a $kind cwd through $method with source none (localFallback $localFallback)", async ({ kind, localFallback, method }) => {
+    const f = fixture();
+    f.config.placement.localFallback = localFallback;
+    f.config.placement.sharedMounts = [];
+    f.config.placement.command = f.config.placement.command.map(entry => entry === "--cwd" ? "--src" : entry);
+    if (kind === "home") vi.spyOn(os, "homedir").mockReturnValue(f.root);
+    if (kind === "git") execFileSync("git", ["init", "--quiet", f.root]);
+    const start = vi.spyOn(processUtils, "spawnDetached");
+    const request = { task: "no source", cwd: f.root, source: "none" as const, transport: "process" as const, model: "test/model", thinking: "high" as const };
+    const result = method === "run" ? await f.manager.run(request) : await f.manager.wait((await f.manager.spawn(request)).id);
+    expect(result).toMatchObject({ status: "completed", text: "REMOTE: no source" });
+    expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "argv.json"), "utf8"))).toEqual(["--host", "auto", "--minutes", "1", "--model", "test/model", "--thinking", "high", "--", "no source"]);
+    expect(start).not.toHaveBeenCalled();
+  });
   it.each(["github-write","corpus","mac","ryzen1-service","unknown"])("keeps unmet %s local with a public warning and exactly one audit line", async need => {
     const f=fixture(); const h=await f.manager.spawn({task:"x",transport:"process",needs:[need]});
     const warning = `placement: using local worker: unmet needs: ${need}`;
@@ -684,7 +707,7 @@ describe("host process task placement", () => {
     await expect(refused).rejects.toBeInstanceOf(AgentInputError);
     await expect(refused).rejects.toMatchObject({ code: "FABRIC_AGENT_INPUT_ERROR", field: "placement", launchOutcome: "unlaunched",
       message: expect.stringContaining(`agents.placement.localFallback "refuse"): ${reason}`) });
-    if (cause === "non-Git --src cwd") await expect(refused).rejects.toThrow(`${f.root} is not a shippable Git source`);
+    if (cause === "non-Git --src cwd") await expect(refused).rejects.toThrow(`${f.root} is not a shippable Git source: set source: "none" if the task doesn't need this folder, or spawn from a Git work tree.`);
     expect(start).not.toHaveBeenCalled();
     expect(fs.existsSync(f.results)).toBe(false);
     expect(f.manager.list()).toEqual([]);

@@ -3593,6 +3593,7 @@ export class AgentManager {
           childEnvironment,
           ...(request.needs ? { needs: [...request.needs] } : {}),
           ...(request.requires ? { requires: [...request.requires] } : {}),
+          ...(request.source ? { source: request.source } : {}),
           ...(this.#spawnerSessionId ? { parentSession: this.#spawnerSessionId } : {}),
           ...(request.complexity ? { complexity: request.complexity } : {}),
           ...(request.profile ? { profile: request.profile } : {}),

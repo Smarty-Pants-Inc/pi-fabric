@@ -312,6 +312,7 @@ describe("host process task placement", () => {
     for(const needs of ["corpus",[1],[""]]) expect(()=>normalizeAgentRunRequest({task:"x",needs},defaults)).toThrow("needs");
     for (const name of ["run","spawn"]) expect((AGENTS_ACTION_DESCRIPTORS.find(d=>d.name===name)!.inputSchema as {properties:Record<string,unknown>}).properties.needs).toBeDefined();
   });
+  // Keep reason: placement tests call the manager directly; only this covers public request normalization of source.
   it("registers source none on run/spawn and rejects other sources", () => {
     const defaults = { runner: "pi" as const, timeoutMs: 1000 };
     expect(normalizeAgentRunRequest({ task: "x", source: "none" }, defaults).source).toBe("none");
@@ -711,6 +712,27 @@ describe("host process task placement", () => {
     expect(start).not.toHaveBeenCalled();
     expect(fs.existsSync(f.results)).toBe(false);
     expect(f.manager.list()).toEqual([]);
+  });
+  // Recorded catch: a queued refusal resolved as a plain failed result, losing the typed error.
+  it.each((["spawn", "run"] as const).flatMap(method => (["placement", "requires"] as const).map(field => ({ method, field }))))("rejects a queued $method with the same typed $field refusal as an immediate one", async ({ method, field }) => {
+    const f = fixture(false, 10_000); f.config.placement.localFallback = "refuse";
+    const manager = new AgentManager(f.root, { ...f.config, maxConcurrent: 1 }, { workerPath: path.join(f.root, "local.mjs"), runRoot: path.join(f.root, "queued-runs") });
+    managers.push(manager);
+    const start = vi.spyOn(processUtils, "spawnDetached");
+    const holder = await manager.spawn({ task: "pending", transport: "process" });
+    const missing = path.join(f.root, "missing-input");
+    const request = { task: "must not run here", transport: "process" as const, ...(field === "placement" ? { tools: ["read"] } : { needs: ["local"], requires: [missing] }) };
+    const queued = method === "spawn" ? await manager.spawn(request) : undefined;
+    if (queued) expect(queued.queuePosition).toBe(1);
+    const observed = queued ? manager.wait(queued.id) : manager.run(request);
+    void observed.catch(() => undefined);
+    fs.writeFileSync(path.join(f.results, holder.id, "result.md"), "HELD"); fs.writeFileSync(path.join(f.results, holder.id, "rc"), "0");
+    expect(await manager.wait(holder.id)).toMatchObject({ status: "completed", text: "HELD" });
+    await expect(observed).rejects.toBeInstanceOf(AgentInputError);
+    await expect(observed).rejects.toMatchObject({ code: "FABRIC_AGENT_INPUT_ERROR", field, launchOutcome: "unlaunched",
+      message: expect.stringContaining(field === "placement" ? '"refuse"): requested worker features cannot be preserved by one-shot placement; no task started' : `${missing}; path must exist`) });
+    expect(start).not.toHaveBeenCalled();
+    expect(fs.readdirSync(f.results)).toEqual([holder.id]);
   });
   it("refuses a fixed host incompatibility before any worker when localFallback is refuse", async () => {
     const f = fixture(); f.config.placement.localFallback = "refuse";

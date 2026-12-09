@@ -951,6 +951,8 @@ interface QueuedAgent {
   routeOutcome?: (result: AgentRunResult) => void;
   /** Also guard cleanup if writing the persistent unresolved marker failed. */
   cleanupPending?: string;
+  /** A typed unlaunched input refusal: waiters get the error an immediate spawn throws. */
+  inputRefusal?: AgentInputError;
   /** smarty-dev#9855: the admission permit an unknown-outcome launch holds until it is proven gone (once-only). */
   heldPermit?: () => void;
   /** pi-fabric#939: the pid the launch obligation reported to this manager, with its birth when readable. */
@@ -3943,6 +3945,7 @@ export class AgentManager {
         }
         release?.();
         await onStartFailed?.();
+        if (error instanceof AgentInputError && !signal.aborted) queued.inputRefusal = error;
         this.#settleQueued(queued, signal.aborted ? "stopped" : "failed", error);
       }
     })();
@@ -4561,6 +4564,7 @@ export class AgentManager {
         ? await (observeFailure ? this.#observedResult(queued) : queued.result)
         : await this.#boundedResult(queued, options);
       consumed();
+      if (queued.inputRefusal) throw queued.inputRefusal;
       return structuredClone(result);
     }
     const managed = this.#requireRun(id);

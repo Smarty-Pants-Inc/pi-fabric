@@ -537,9 +537,9 @@ export class FabricRuntimeState {
     return this.#mainAgent?.followUpDue(sentAt) ?? false;
   }
 
-  /** Hand over the drain's due followUps sent at or before `through`; false while one still waits. */
-  flushFollowUpsDueThrough(through: number): boolean {
-    return this.#mainAgent?.flushDueThrough(through) ?? true;
+  /** Hand over the drain's due followUps sent at or before `through`; how many still wait. */
+  flushFollowUpsDueThrough(through: number, flush = true): number {
+    return this.#mainAgent?.flushDueThrough(through, flush) ?? 0;
   }
 
   /** The host's gated idle wake for records (F21); unset, the watchdog starts no turn. */

@@ -841,8 +841,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const ROOT_INBOX_QUEUE_LEASE_TURNS = 2;
   let inboxIssuer = rootInboxReceiptIssuer();
   // When this issuer first queued each carrier as a followUp; Infinity once sent as a steer.
-  // And when a due carrier was first held back behind an older agent followUp.
-  const inboxTimes = new WeakMap<object, { sent: Map<string, number>; blocked: Map<string, number> }>();
+  // And since when a due carrier has been held back behind older agent followUps without them
+  // draining, with how many were left then.
+  type InboxHold = { since: number; left: number };
+  const inboxTimes = new WeakMap<object, { sent: Map<string, number>; blocked: Map<string, InboxHold> }>();
   const inboxTimesFor = () => {
     let times = inboxTimes.get(inboxIssuer);
     if (!times) inboxTimes.set(inboxIssuer, times = { sent: new Map(), blocked: new Map() });
@@ -954,15 +956,20 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // by this one, so clock skew can reorder the two within that skew.
     const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
     const blocked = inboxTimesFor().blocked;
+    let waiting = false;
     for (const event of promoted) {
-      if (!state.flushFollowUpsDueThrough(event.createdAt)) {
-        // Backstop: once held back for the drain's own threshold, the carrier goes anyway, so no
-        // hold state can starve it. Order risk, bounded by that threshold: an older followUp still
-        // held then comes after it.
-        const since = blocked.get(event.id) ?? now;
-        blocked.set(event.id, since);
-        if (!state.followUpDue(since)) break;
+      // Once one carrier waits, every later one waits too, and only counts its own older followUps.
+      const left = state.flushFollowUpsDueThrough(event.createdAt, !waiting);
+      if (left > 0) {
+        // Each held carrier times only the followUps older than itself: its clock starts when it is
+        // first held and restarts whenever that count falls. Backstop: once they have not drained for
+        // the drain's own threshold, the carrier goes anyway, so no hold state can starve it. Order
+        // risk, bounded by that threshold: an older followUp still held then comes after it.
+        const hold = blocked.get(event.id);
+        if (!hold || left < hold.left) blocked.set(event.id, { since: now, left });
+        waiting ||= !state.followUpDue(blocked.get(event.id)!.since);
       }
+      if (waiting) continue;
       blocked.delete(event.id);
       record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
     }

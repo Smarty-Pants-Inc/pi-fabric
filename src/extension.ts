@@ -840,6 +840,15 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // an opaque steer preview from pinning a lost or starved carrier indefinitely.
   const ROOT_INBOX_QUEUE_LEASE_TURNS = 2;
   let inboxIssuer = rootInboxReceiptIssuer();
+  // When this issuer first queued each carrier as a followUp; Infinity once sent as a steer.
+  // And when a due carrier was first held back behind an older agent followUp.
+  const inboxTimes = new WeakMap<object, { sent: Map<string, number>; blocked: Map<string, number> }>();
+  const inboxTimesFor = () => {
+    let times = inboxTimes.get(inboxIssuer);
+    if (!times) inboxTimes.set(inboxIssuer, times = { sent: new Map(), blocked: new Map() });
+    return times;
+  };
+  const inboxSent = (): Map<string, number> => inboxTimesFor().sent;
   // Older Pi drops ctx.signal before agent_settled and omits its outcome. Retain the
   // host signal so a cancel after turn_end still invalidates the unreceived queue.
   let rootInboxRunSignal: AbortSignal | undefined;
@@ -858,8 +867,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   };
   const inboxEventsToQueue = (inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[]) => {
     const pending = new Set(inbox.events.map(event => event.id));
-    const steerIds = new Set<string>();
-    let hiddenBySteer = false;
+    const steerIds = new Set<string>(), sent = inboxSent();
+    let hiddenBySteer = false, queueHeld = false;
     for (const message of pendingMessages ?? []) {
       if (message.role !== "custom" || message.customType !== ROOT_INBOX_CUSTOM_TYPE) {
         // Pi's preview can select only steers when both queues have work. A different
@@ -867,14 +876,30 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         hiddenBySteer = true;
         continue;
       }
-      for (const id of issuedInboxCarrier(message.details, message)?.ids ?? []) {
+      const issued = issuedInboxCarrier(message.details, message);
+      if (issued) queueHeld = true;
+      for (const id of issued?.ids ?? []) {
         if (pending.has(id) && inboxIssuer.queued.has(id)) inboxIssuer.queued.set(id, inboxIssuer.turn);
       }
     }
+    // Pi's followUp queue is FIFO and its one-at-a-time preview shows only the head. While one of
+    // our carriers still heads it, every later followUp carrier is queued behind it, not lost.
+    if (queueHeld) for (const id of inboxIssuer.queued.keys()) {
+      if (pending.has(id) && Number.isFinite(sent.get(id))) inboxIssuer.queued.set(id, inboxIssuer.turn);
+    }
     for (const id of inboxIssuer.queued.keys()) if (!pending.has(id)) inboxIssuer.queued.delete(id);
+    for (const times of Object.values(inboxTimesFor())) for (const id of times.keys()) if (!pending.has(id)) times.delete(id);
     const events = inbox.events.filter(event => {
       const queuedAt = inboxIssuer.queued.get(event.id);
       if (queuedAt === undefined) return true;
+      // Pi reads followUps only when the run would stop, and its one-at-a-time preview shows only
+      // the queue's head: by inbox id, a followUp carrier goes in at a tool boundary by the
+      // followUp drain's rule, as a steer, once, wherever it sits in that queue.
+      const sentAt = sent.get(event.id);
+      if (!event.deliveredLate && Number.isFinite(sentAt) && state.followUpDue(sentAt!)) {
+        steerIds.add(event.id);
+        return true;
+      }
       if (inboxIssuer.turn - queuedAt < ROOT_INBOX_QUEUE_LEASE_TURNS) return false;
       // Keep an expired timestamp until actually resent; the render budget may defer this id.
       // Pi delivers a steer after the current turn, unlike a follow-up (Pi docs/sdk.md:68).
@@ -914,7 +939,35 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // Prune before returning: a cancelled native queue must not suppress the next prompt.
     const { events, steerIds } = inboxEventsToQueue(inbox, pendingMessages);
     if (options.commitOnly || !events.length) return;
-    for (const id of deliverRootInbox(pi, events, undefined, registerIssuedInbox, steerIds)) inboxIssuer.queued.set(id, inboxIssuer.turn);
+    const sent = inboxSent(), now = Date.now();
+    const record = (ids: readonly string[]): void => {
+      for (const id of ids) {
+        inboxIssuer.queued.set(id, inboxIssuer.turn);
+        // A carrier re-sent as a followUp after a lost steer is due again from its new send.
+        sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : Math.min(sent.get(id) ?? now, now));
+      }
+    };
+    // One ordered pass with the followUp drain at this boundary, by send time: each promoted
+    // carrier goes in after every agent followUp accepted before its event was published. While
+    // one of those is still held, it and every later carrier wait for a later boundary. Known
+    // limit: createdAt is stamped by the publisher's clock, possibly on another host, and sentAt
+    // by this one, so clock skew can reorder the two within that skew.
+    const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
+    const blocked = inboxTimesFor().blocked;
+    for (const event of promoted) {
+      if (!state.flushFollowUpsDueThrough(event.createdAt)) {
+        // Backstop: once held back for the drain's own threshold, the carrier goes anyway, so no
+        // hold state can starve it. Order risk, bounded by that threshold: an older followUp still
+        // held then comes after it.
+        const since = blocked.get(event.id) ?? now;
+        blocked.set(event.id, since);
+        if (!state.followUpDue(since)) break;
+      }
+      blocked.delete(event.id);
+      record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
+    }
+    const rest = events.filter(event => !steerIds.has(event.id));
+    if (rest.length) record(deliverRootInbox(pi, rest, undefined, registerIssuedInbox, steerIds));
   };
   const stopInboxWake = (): void => {
     // Closes the runtime's mesh-root watch and deadline timer; session_start arms them anew.

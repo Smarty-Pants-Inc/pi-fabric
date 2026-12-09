@@ -563,6 +563,8 @@ export class MainAgentController implements FabricMainAgentTarget {
   readonly #lastInterrupt = new Map<string, number>();
   #flushMs = 0;
   #flushAll = false;
+  /** This boundary's own pass stops before followUps sent after a root inbox carrier that must wait. */
+  #flushThrough = Number.POSITIVE_INFINITY;
   #stallS = 600;
   #suspended = false;
   // Owner stop, unlike a run's signal: survives reload and lifts only on user input.
@@ -1804,12 +1806,14 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (ctx.signal?.aborted || ["aborted", "error"].includes(event.message?.stopReason ?? "")) {
         this.#suspended = true;
         this.#flushAll = false;
+        this.#flushThrough = Number.POSITIVE_INFINITY;
         return;
       }
       this.#reconcile(event);
       this.#confirm();
-      this.#flushDue();
+      this.#flushDue(this.#flushThrough);
       this.#flushAll = false;
+      this.#flushThrough = Number.POSITIVE_INFINITY;
     });
     // Main is about to go idle. Hand the held followUps to Pi's followUp queue here, the last
     // boundary where Pi still continues the run for a queued message and where Pi itself drops
@@ -1899,7 +1903,42 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#flushMs > 0 && !this.#closed) this.#flushAll = true;
   }
 
-  #flushDue(): void {
+  /**
+   * Whether a followUp that Pi has held since `sentAt` goes in at this tool boundary, by the
+   * drain's own rule. Pi reads its followUp queue only when the run would stop, so the root
+   * inbox applies this rule to its queued carriers too.
+   */
+  followUpDue(sentAt: number, now = Date.now()): boolean {
+    return this.#flushMs > 0 && !this.#closed && this.#due(sentAt, now);
+  }
+
+  #due(sentAt: number, now: number): boolean {
+    return now - sentAt >= (this.#flushAll ? 0 : this.#flushMs);
+  }
+
+  /**
+   * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
+   * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
+   * it promotes, so one boundary keeps send order across both lanes. False when an older one
+   * that can still flush is held (the batch byte bound): the carrier waits, and so does every
+   * followUp sent after it, until a later boundary has sent the older ones. A delay, not a reorder.
+   */
+  flushDueThrough(through: number): boolean {
+    if (this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
+    // Only a followUp this drain can still hand over blocks: one parked by a session-switch fence,
+    // an owner halt or a provider hold goes at no near boundary, so the carrier does not wait for it.
+    if (!this.#flushable() || !this.#held.some(item => item.sentAt <= through)) return true;
+    this.#flushThrough = Math.min(this.#flushThrough, through);
+    return false;
+  }
+
+  /** Whether #flushDue can hand held followUps to Pi at a boundary now (its own early returns). */
+  #flushable(): boolean {
+    return this.#flushMs > 0 && !this.#closed && !this.#suspended && !this.#reloading && !this.#providerAttemptInFlight &&
+      !this.#halted && !this.#context?.signal?.aborted && !this.#providerHeld();
+  }
+
+  #flushDue(through = Number.POSITIVE_INFINITY): void {
     if (!this.#held.length || this.#suspended || this.#reloading || this.#providerAttemptInFlight) return;
     if (this.#halted || this.#context?.signal?.aborted) { this.#release(false); return; }
     if (this.#providerHeld()) { this.#scheduleProviderWake(); return; }
@@ -1911,10 +1950,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (!this.#handOver(1, first.deliverAs!, first.triggerTurn ?? true, false)) return;
     }
     const now = Date.now();
-    const age = this.#flushAll ? 0 : this.#flushMs;
     let due = 0;
     let bytes = 0;
-    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && now - this.#held[due]!.sentAt >= age) {
+    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && this.#held[due]!.sentAt <= through &&
+      this.#due(this.#held[due]!.sentAt, now)) {
       bytes += itemBytes(this.#held[due]!);
       // A byte-bounded FIFO prefix per boundary; the rest waits for the next one.
       if (due > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;

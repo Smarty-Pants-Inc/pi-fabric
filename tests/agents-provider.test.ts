@@ -1924,8 +1924,10 @@ describe("queued spawn handles (#2576)", () => {
     const state = fixture(1);
     const handles = [await state.spawn(0), await state.receipt(state.spawn(1)), await state.receipt(state.spawn(2))];
     for (let i = 0; i < 3; i++) {
-      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(i + 1), { timeout: 10_000 });
-      expect(state.agents.list().filter((handle) => handle.status === "running")).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(launch).toHaveBeenCalledTimes(i + 1);
+        expect(state.agents.list().filter((handle) => handle.status === "running")).toHaveLength(1);
+      }, { timeout: 10_000 });
       state.release(i);
       expect((await state.agents.wait(handles[i]!.id)).status).toBe("completed");
     }

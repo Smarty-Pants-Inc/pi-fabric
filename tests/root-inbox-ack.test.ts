@@ -893,6 +893,28 @@ describe("root inbox high-water dedup and stale re-delivery (smarty-dev#8962)", 
     expect(ids((await h.box().next(notHeld)).events)).toEqual([fresh.id]);
   });
 
+  it("keeps work that waited past the horizon while the root kept reading, but expires a batch never taken for a horizon after its offer", async () => {
+    const h = setup({ horizonMs: 60_000 });
+    const inbox = h.box(); inbox.start();
+    const first = await h.publish("first"); h.advance(1);
+    expect(ids((await inbox.next(notHeld)).events)).toEqual([first.id]);
+    const behind = await h.publish("arrived behind it");
+    const reads: Array<{ events: string[]; skippedStale?: number }> = [];
+    // The root reads every 30 s and never takes a batch.
+    for (let read = 0; read < 6; read++) {
+      h.advance(30_000);
+      const batch = await inbox.next(notHeld);
+      reads.push({ events: ids(batch.events), ...(batch.skippedStale ? { skippedStale: batch.skippedStale } : {}) });
+    }
+    expect(reads).toEqual([
+      { events: [first.id, behind.id] }, { events: [first.id, behind.id] },
+      // The first batch expires a horizon after its offer; work behind it, older than the horizon
+      // but published while the root kept reading, is offered rather than dropped.
+      { events: [behind.id], skippedStale: 1 }, { events: [behind.id] }, { events: [behind.id] },
+      { events: [], skippedStale: 1 },
+    ]);
+  });
+
   it("expires a pending event past the stale horizon on re-delivery, including one the log no longer returns", async () => {
     const h = setup({ horizonMs: 60_000 });
     const inbox = h.box(); inbox.start();

@@ -742,6 +742,52 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); clock.mockRestore(); }
   }, 60_000);
 
+  // An older agent followUp parked by a vetoed session switch flushes at no near boundary, so it
+  // does not hold back a due inbox receipt for the rest of the run.
+  it("does not hold a due receipt behind a followUp parked by a vetoed session switch", async () => {
+    const { session, faux, missedWork, root } = await start(100_000, false, { persisted: true, rpc: true,
+      config: { mesh: { followUpFlushMs: 5_000 } }, extensions: root => {
+        const veto = path.join(root, "veto-busy-switch.ts");
+        fs.writeFileSync(veto, `export default function(pi) { pi.on("session_before_switch", (_event, ctx) => ctx.isIdle() ? undefined : { cancel: true }); }`);
+        return [veto];
+      } });
+    const { AgentSessionRuntime } = await import("@earendil-works/pi-coding-agent");
+    const runtime = new AgentSessionRuntime(session, { cwd: root } as never, async () => { throw new Error("unexpected session replacement"); });
+    let skew = 0, receipt = "", seenAt = 0, settled = 0;
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    const labels = () => session.messages.flatMap(message => {
+      const { customType, content, details } = message as { customType?: string; content?: unknown; details?: { ids?: string[] } };
+      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => id === receipt ? "B" : "?");
+      return customType === "pi-fabric-agent-message" && JSON.stringify(content).includes("--parked--") ? ["G"] : [];
+    });
+    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
+    const original = session.sessionManager.getSessionId();
+    try {
+      faux.setResponses(Array.from({ length: 24 }, (_, index) => async () => {
+        const turn = index + 1;
+        if (turn === 2) {
+          // The busy session vetoes the switch; the drain stays fenced until the owner's next input.
+          expect((await runtime.newSession()).cancelled).toBe(true);
+          receipt = missedWork("request started", undefined, 0, "receipt");
+          skew += 60_800; // past the steer grace
+        }
+        if (turn === 3) skew += 5_300; // the receipt is due
+        if (!seenAt && labels().includes("B")) seenAt = turn;
+        return turn <= 12 ? fauxAssistantMessage(fauxToolCall("fabric_exec", {
+          code: turn === 1 ? 'return await agents.followUp({ id: "main", message: "--parked--" })' : "return 1",
+        })) : fauxAssistantMessage(`done at turn ${turn}`);
+      }));
+      await session.prompt("keep working with tools");
+      expect(session.sessionManager.getSessionId()).toBe(original);
+      expect(settled).toBe(1);
+      expect(seenAt).toBe(4);
+      faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("resumed")));
+      await session.prompt("owner resumes");
+      expect(labels()).toEqual(["B", "G"]);
+    } finally { unsubscribe(); clock.mockRestore(); }
+  }, 60_000);
+
   // A sole-copy report that waited behind other work in a live Main past the horizon was dropped
   // as a stale shadow. Only a backlog from before this root began reading expires.
   it("keeps work that waited past the horizon behind other work while the Main kept reading", async () => {

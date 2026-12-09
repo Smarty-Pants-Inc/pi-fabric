@@ -1920,14 +1920,22 @@ export class MainAgentController implements FabricMainAgentTarget {
    * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
    * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
    * it promotes, so one boundary keeps send order across both lanes. False when an older one
-   * is still held (the batch byte bound): the carrier waits, and so does every followUp sent
-   * after it, until a later boundary has sent the older ones. A delay, never a reorder.
+   * that can still flush is held (the batch byte bound): the carrier waits, and so does every
+   * followUp sent after it, until a later boundary has sent the older ones. A delay, not a reorder.
    */
   flushDueThrough(through: number): boolean {
     if (this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
-    if (!this.#held.some(item => item.sentAt <= through)) return true;
+    // Only a followUp this drain can still hand over blocks: one parked by a session-switch fence,
+    // an owner halt or a provider hold goes at no near boundary, so the carrier does not wait for it.
+    if (!this.#flushable() || !this.#held.some(item => item.sentAt <= through)) return true;
     this.#flushThrough = Math.min(this.#flushThrough, through);
     return false;
+  }
+
+  /** Whether #flushDue can hand held followUps to Pi at a boundary now (its own early returns). */
+  #flushable(): boolean {
+    return this.#flushMs > 0 && !this.#closed && !this.#suspended && !this.#reloading && !this.#providerAttemptInFlight &&
+      !this.#halted && !this.#context?.signal?.aborted && !this.#providerHeld();
   }
 
   #flushDue(through = Number.POSITIVE_INFINITY): void {

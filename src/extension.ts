@@ -841,12 +841,14 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const ROOT_INBOX_QUEUE_LEASE_TURNS = 2;
   let inboxIssuer = rootInboxReceiptIssuer();
   // When this issuer first queued each carrier as a followUp; Infinity once sent as a steer.
-  const inboxSentAt = new WeakMap<object, Map<string, number>>();
-  const inboxSent = (): Map<string, number> => {
-    let sent = inboxSentAt.get(inboxIssuer);
-    if (!sent) inboxSentAt.set(inboxIssuer, sent = new Map());
-    return sent;
+  // And when a due carrier was first held back behind an older agent followUp.
+  const inboxTimes = new WeakMap<object, { sent: Map<string, number>; blocked: Map<string, number> }>();
+  const inboxTimesFor = () => {
+    let times = inboxTimes.get(inboxIssuer);
+    if (!times) inboxTimes.set(inboxIssuer, times = { sent: new Map(), blocked: new Map() });
+    return times;
   };
+  const inboxSent = (): Map<string, number> => inboxTimesFor().sent;
   // Older Pi drops ctx.signal before agent_settled and omits its outcome. Retain the
   // host signal so a cancel after turn_end still invalidates the unreceived queue.
   let rootInboxRunSignal: AbortSignal | undefined;
@@ -886,7 +888,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       if (pending.has(id) && Number.isFinite(sent.get(id))) inboxIssuer.queued.set(id, inboxIssuer.turn);
     }
     for (const id of inboxIssuer.queued.keys()) if (!pending.has(id)) inboxIssuer.queued.delete(id);
-    for (const id of sent.keys()) if (!pending.has(id)) sent.delete(id);
+    for (const times of Object.values(inboxTimesFor())) for (const id of times.keys()) if (!pending.has(id)) times.delete(id);
     const events = inbox.events.filter(event => {
       const queuedAt = inboxIssuer.queued.get(event.id);
       if (queuedAt === undefined) return true;
@@ -951,8 +953,17 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // limit: createdAt is stamped by the publisher's clock, possibly on another host, and sentAt
     // by this one, so clock skew can reorder the two within that skew.
     const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
+    const blocked = inboxTimesFor().blocked;
     for (const event of promoted) {
-      if (!state.flushFollowUpsDueThrough(event.createdAt)) break;
+      if (!state.flushFollowUpsDueThrough(event.createdAt)) {
+        // Backstop: once held back for the drain's own threshold, the carrier goes anyway, so no
+        // hold state can starve it. Order risk, bounded by that threshold: an older followUp still
+        // held then comes after it.
+        const since = blocked.get(event.id) ?? now;
+        blocked.set(event.id, since);
+        if (!state.followUpDue(since)) break;
+      }
+      blocked.delete(event.id);
       record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
     }
     const rest = events.filter(event => !steerIds.has(event.id));

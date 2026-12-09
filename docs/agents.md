@@ -154,6 +154,8 @@ Remote handles still use `agents.status`, `wait`, `run`, and `stop`. `wait` boun
 
 One-shot placement does **not** stream text/tools, report token usage/cost, mirror native transcripts, implement local worker recovery, or provide steering/follow-up/compaction. Those controls reject explicitly. Model/effort are requested through argv, not independently attested on the remote host. The remote host's own Pi profile and launcher govern permissions, instructions, extension/tool availability, and temporary-directory policy. Keep needs accurate; Fabric itself does not ship a workspace or grant target access; the Ryzen 1 example delegates Git workspace shipment to the launcher with `--src {cwd}` and uses an explicit work-host SSH alias map.
 
+Pass `source: "none"` for a task that needs none of its cwd's files: no source is shipped. Under `agents.placement.localFallback: "refuse"`, a task that would run locally fails instead; see [placement](configuration.md#process-task-placement).
+
 ### Background completion inbox
 
 The resident writes a read-only `admission.json` beside its session actors registry. Its format-1 JSON contains `writtenAt`, `cap`, `held` (`actorId`, `actorName`, `runId`, `acquiredAt`, `lastProgressAt`) and `waiting` (`actorId`, `actorName`, `runId`, `since`). Times are epoch milliseconds; nonactor tasks sharing the pool have null actor fields. The 0600 file is atomically replaced after coalesced permit/progress changes. Read it with an ordinary JSON CLI; never edit it to control admission.

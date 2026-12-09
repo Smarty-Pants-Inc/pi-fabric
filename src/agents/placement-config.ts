@@ -7,6 +7,8 @@ export interface AgentPlacementConfig {
   /** Host-only shell-free argv templates. No placement is enabled when absent. */
   command: string[];
   default: "remote" | "local";
+  /** With default remote, "refuse" fails a task that would fall back to the local worker. */
+  localFallback: "allow" | "refuse";
   /** Needs the selected target guarantees (empty is conservative); local is reserved. */
   capabilities: string[];
   /** Host-owned shared-root overrides; absent means no caller-local paths are portable. */
@@ -49,6 +51,7 @@ export const normalizeAgentPlacement = (value: unknown): AgentPlacementConfig | 
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid agents.placement");
   const input = value as Record<string, unknown>;
   if (input.default !== undefined && input.default !== "local" && input.default !== "remote") throw new Error("Invalid agents.placement.default");
+  if (input.localFallback !== undefined && input.localFallback !== "allow" && input.localFallback !== "refuse") throw new Error("Invalid agents.placement.localFallback");
   const capabilities = normalizeAgentCapabilityTokens(input.capabilities ?? [], "agents.placement.capabilities")!;
   if (capabilities.includes("local")) throw new AgentInputError("agents.placement.capabilities", 'Invalid agents.placement.capabilities: "local" is a reserved need, never a launcher capability');
   if ((input.resultDirectory === undefined) === (input.resultCommand === undefined)) throw new Error("agents.placement requires exactly one of resultDirectory or resultCommand");
@@ -83,7 +86,7 @@ export const normalizeAgentPlacement = (value: unknown): AgentPlacementConfig | 
   if (usesAlias && !Object.keys(sshAliases ?? {}).length) throw new Error("agents.placement {sshAlias} requires sshAliases mapping");
   const commandTimeoutMs = bound(input.commandTimeoutMs, 30_000, 100, 120_000, "commandTimeoutMs");
   return {
-    command, default: input.default ?? "local", capabilities,
+    command, default: input.default ?? "local", localFallback: input.localFallback ?? "allow", capabilities,
     ...(sharedMounts ? { sharedMounts } : {}),
     ...(pickerCommand ? { pickerCommand } : {}),
     ...(sshAliases ? { sshAliases } : {}),

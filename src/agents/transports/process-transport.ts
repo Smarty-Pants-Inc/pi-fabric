@@ -17,7 +17,7 @@ import { configureTaskGitReadOnlyEnvironment } from "../task-git-credential.js";
 import { applyTaskReturnAddress } from "../task-return-address.js";
 import type { AgentPlacementConfig } from "../placement-config.js";
 import { agentPlacementProbe, liveAgentPlacement } from "../placement-config.js";
-import { normalizeAgentCapabilityTokens } from "../../host-compatibility.js";
+import { AgentInputError, normalizeAgentCapabilityTokens } from "../../host-compatibility.js";
 import { assertAgentRequiredInputsExist, normalizeAgentRequires } from "../input-validation.js";
 import { isInside, readWritePolicy } from "../write-guard.js";
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
@@ -348,7 +348,8 @@ export class ProcessTransport implements AgentTransportAdapter {
       // --src ships the Main's workspace, unlike --cwd which names a target-local
       // lane. Require the launcher's tracked/unignored manifest branch; home,
       // non-Git and ignored roots must never enter its recursive-copy branch.
-      if (!reason && shipsSource) {
+      // source: "none" ships nothing: the launcher argv drops --src {cwd}.
+      if (!reason && shipsSource && request.source !== "none") {
         try {
           const cwd = fs.realpathSync(request.cwd);
           if (cwd === path.parse(cwd).root || cwd === fs.realpathSync(os.homedir())) throw new Error("home or root source");
@@ -381,6 +382,15 @@ export class ProcessTransport implements AgentTransportAdapter {
       for (let i = 0; i < request.workerArguments.length; i += 2) args.set(request.workerArguments[i]!, request.workerArguments[i + 1]!);
       const log = args.get("--log-file");
       if (!log) throw new Error("Placement audit requires a run event log");
+      // Only an explicit local need, actors and durable residency are local by design.
+      if (placement.default === "remote" && placement.localFallback === "refuse" && !needs?.includes("local")
+        && !isActorLaunch(request.workerArguments) && !request.placementLocalByDesign) {
+        fs.appendFileSync(log, JSON.stringify({ type: "placement.refused", ts: Date.now(), id: request.id, reason, needs: request.needs ?? [] }) + "\n", { mode: 0o600 });
+        const fix = reason === "cwd-not-shippable"
+          ? `${request.cwd} is not a shippable Git source: set source: "none" if the task doesn't need this folder, or spawn from a Git work tree.`
+          : 'Remove the cause, or declare needs: ["local"] to run on this host.';
+        throw new AgentInputError("placement", `Local fallback refused (agents.placement.localFallback "refuse"): ${reason}; no task started. ${fix}`);
+      }
       fs.appendFileSync(log, JSON.stringify({ type: "placement.local", ts: Date.now(), id: request.id, reason, needs: request.needs ?? [] }) + "\n", { mode: 0o600 });
       // Policy pins and fixed worker/cwd incompatibilities are not actionable
       // fallbacks. Gate the request independently: unmet needs/default-local can

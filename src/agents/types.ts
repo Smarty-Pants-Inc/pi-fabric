@@ -595,6 +595,8 @@ export interface AgentTransportLaunch {
   requires?: string[];
   /** Host-derived incompatibility, never accepted from guest arguments. */
   placementLocalReason?: string | undefined;
+  /** Actor, durable-residency or resident-probe run: local even when local fallback is refused. */
+  placementLocalByDesign?: true;
   /** Placement API admission; absent means the exact legacy transport path. */
   placementAdmission?: AgentPlacementAdmission;
   /** Report the default policy's actual local/remote launch boundary once; host-owned audit only. */

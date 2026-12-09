@@ -17,7 +17,7 @@ import { configureTaskGitReadOnlyEnvironment } from "../task-git-credential.js";
 import { applyTaskReturnAddress } from "../task-return-address.js";
 import type { AgentPlacementConfig } from "../placement-config.js";
 import { agentPlacementProbe, liveAgentPlacement } from "../placement-config.js";
-import { normalizeAgentCapabilityTokens } from "../../host-compatibility.js";
+import { AgentInputError, normalizeAgentCapabilityTokens } from "../../host-compatibility.js";
 import { assertAgentRequiredInputsExist, normalizeAgentRequires } from "../input-validation.js";
 import { isInside, readWritePolicy } from "../write-guard.js";
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
@@ -381,6 +381,13 @@ export class ProcessTransport implements AgentTransportAdapter {
       for (let i = 0; i < request.workerArguments.length; i += 2) args.set(request.workerArguments[i]!, request.workerArguments[i + 1]!);
       const log = args.get("--log-file");
       if (!log) throw new Error("Placement audit requires a run event log");
+      // Only an explicit local need, actors and durable residency are local by design.
+      if (placement.default === "remote" && placement.localFallback === "refuse" && !needs?.includes("local")
+        && !isActorLaunch(request.workerArguments) && !request.placementLocalByDesign) {
+        fs.appendFileSync(log, JSON.stringify({ type: "placement.refused", ts: Date.now(), id: request.id, reason, needs: request.needs ?? [] }) + "\n", { mode: 0o600 });
+        const cause = reason === "cwd-not-shippable" ? `${reason}: ${request.cwd} is not a shippable Git source` : reason;
+        throw new AgentInputError("placement", `Local fallback refused (agents.placement.localFallback "refuse"): ${cause}; no task started. Remove the cause, or declare needs: ["local"] to run on this host.`);
+      }
       fs.appendFileSync(log, JSON.stringify({ type: "placement.local", ts: Date.now(), id: request.id, reason, needs: request.needs ?? [] }) + "\n", { mode: 0o600 });
       // Policy pins and fixed worker/cwd incompatibilities are not actionable
       // fallbacks. Gate the request independently: unmet needs/default-local can

@@ -90,10 +90,12 @@ describe("host process task placement", () => {
     expect(normalizeFabricConfig({}).agents.placement).toBeUndefined();
     const f = fixture();
     expect(normalizeFabricConfig({agents:{placement:{...f.raw,default:undefined}}}).agents.placement?.default).toBe("local");
-    expect(f.config.placement).toMatchObject({default:"remote",capabilities:[],pollIntervalMs:10});
+    expect(f.config.placement).toMatchObject({default:"remote",localFallback:"allow",capabilities:[],pollIntervalMs:10});
+    expect(normalizeFabricConfig({agents:{placement:{...f.raw,localFallback:"refuse"}}}).agents.placement?.localFallback).toBe("refuse");
     for (const change of [{command:"shell string"},{default:"auto"},{command:["{typo}"]},{cancelCommand:[]},{resultDirectory:undefined},{resultDirectory:"relative/{id}"},{pollIntervalMs:0},{capabilities:[1]},{sshAliases:[]},{sshAliases:{ryzen3:"-oProxyCommand=bad"}},{command:["fake","{sshAlias}"]},{resultCommand:["fake","{sshAlias}"],resultDirectory:undefined}]) {
       expect(() => normalizeFabricConfig({agents:{placement:{...f.raw,...change}}})).toThrow();
     }
+    for (const localFallback of ["deny", true]) expect(() => normalizeFabricConfig({agents:{placement:{...f.raw,localFallback}}})).toThrow("Invalid agents.placement.localFallback");
   });
   it("defaults the picker budget to min(commandTimeoutMs, 20000) and accepts independent bounds", () => {
     const f = fixture();
@@ -660,6 +662,64 @@ describe("host process task placement", () => {
   it("allows an explicit extension opt-in to override the disabled host default", async () => {
     const f = fixture(); f.config.extensions = false;
     expect(await f.manager.run({ task: "enabled", extensions: true, transport: "process" })).toMatchObject({ status: "completed", text: "REMOTE: enabled" });
+  });
+  // Strict remote placement: every local fallback of a remote-default task is a typed, unlaunched refusal.
+  it.each((([
+    ["non-Git --src cwd", "cwd-not-shippable"],
+    ["unmet need", "unmet needs: corpus"],
+    ["worker features", "requested worker features cannot be preserved by one-shot placement"],
+    ["picker", "placement-picker-local:"],
+    ["probe", "placement-probe-failed:"],
+    ["24-hour timeout", "launcher supports at most 240 minutes"],
+  ] as const).flatMap(([cause, reason]) => (["spawn", "run"] as const).map(method => ({ cause, reason, method })))))("refuses a $cause local fallback through $method when localFallback is refuse", async ({ cause, reason, method }) => {
+    const f = fixture(false, cause === "24-hour timeout" ? DEFAULT_FABRIC_CONFIG.agents.timeoutMs : 1_000);
+    f.config.placement.localFallback = "refuse";
+    if (cause === "non-Git --src cwd") f.config.placement.command = f.config.placement.command.map(entry => entry === "--cwd" ? "--src" : entry);
+    if (cause === "picker") f.config.placement.pickerCommand = [path.join(f.root, "absent-picker")];
+    if (cause === "probe") f.config.placement.command[0] = path.join(f.root, "missing");
+    const start = vi.spyOn(processUtils, "spawnDetached");
+    const request = { task: "must not run here", transport: "process" as const,
+      ...(cause === "unmet need" ? { needs: ["corpus"] } : {}), ...(cause === "worker features" ? { tools: ["read"] } : {}) };
+    const refused = f.manager[method](request);
+    await expect(refused).rejects.toBeInstanceOf(AgentInputError);
+    await expect(refused).rejects.toMatchObject({ code: "FABRIC_AGENT_INPUT_ERROR", field: "placement", launchOutcome: "unlaunched",
+      message: expect.stringContaining(`agents.placement.localFallback "refuse"): ${reason}`) });
+    if (cause === "non-Git --src cwd") await expect(refused).rejects.toThrow(`${f.root} is not a shippable Git source`);
+    expect(start).not.toHaveBeenCalled();
+    expect(fs.existsSync(f.results)).toBe(false);
+    expect(f.manager.list()).toEqual([]);
+  });
+  it("refuses a fixed host incompatibility before any worker when localFallback is refuse", async () => {
+    const f = fixture(); f.config.placement.localFallback = "refuse";
+    const request = launch(f, "fixed local requirement");
+    request.workerPath = path.join(f.root, "local.mjs");
+    request.placementLocalReason = "Claude exception reason requires the local worker";
+    const start = vi.spyOn(processUtils, "spawnDetached");
+    await expect(new ProcessTransport(undefined, f.config.placement).launch(request)).rejects.toThrow("Claude exception reason requires the local worker; no task started");
+    expect(start).not.toHaveBeenCalled();
+    const events = fs.readFileSync(path.join(f.root, "direct/events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(events).toEqual([expect.objectContaining({ type: "placement.refused", reason: "Claude exception reason requires the local worker" })]);
+    expect(fs.existsSync(f.results)).toBe(false);
+  });
+  it("keeps explicit local needs, actors, durable residency and a local default local when localFallback is refuse", async () => {
+    const f = fixture(); f.config.placement.localFallback = "refuse";
+    for (const request of [{ task: "needs local", tools: ["read"], needs: ["local"] }, { task: "actor", actorId: "actor-probe" }, { task: "durable", residency: "durable" as const }]) {
+      const result = await f.manager.run(request);
+      expect(result.text).toBe("LOCAL");
+      expect(result.warnings).toContain("worker fixture warning");
+      expect(fs.readFileSync(path.join(f.manager.runDirectory(result.id)!, "events.jsonl"), "utf8")).toContain('"type":"placement.local"');
+    }
+    const request = launch(f, "actor flag");
+    request.workerPath = path.join(f.root, "local.mjs");
+    request.workerArguments.push("--actor-id", "actor-probe");
+    request.needs = ["corpus"];
+    await (await new ProcessTransport(undefined, f.config.placement).launch(request)).waitForClose?.();
+    expect(JSON.parse(fs.readFileSync(path.join(f.root, "direct/status.json"), "utf8"))).toMatchObject({ text: "LOCAL" });
+    f.config.placement.default = "local";
+    expect(await f.manager.run({ task: "default local", tools: ["read"] })).toMatchObject({ text: "LOCAL" });
+    expect(fs.existsSync(f.results)).toBe(false);
+    f.config.placement.default = "remote";
+    expect(await f.manager.run({ task: "still remote" })).toMatchObject({ status: "completed", text: "REMOTE: still remote" });
   });
   it("keeps actor and durable requests local with a recorded reason", async () => {
     const f=fixture();

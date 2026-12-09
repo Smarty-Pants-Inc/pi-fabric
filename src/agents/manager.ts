@@ -3601,6 +3601,8 @@ export class AgentManager {
           ...(placementAdmission ? { placementAdmission } : {}),
           ...(applyTaskWriteDefault ? { onWritePolicyDisposition } : {}),
           placementLocalReason: placementApiConfig ? placementApiLocalReason : legacyPlacementLocalReason,
+          ...(request.actorId || request.actorName || residency === "durable" || request.residentStartupProbe
+            ? { placementLocalByDesign: true as const } : {}),
           signal,
           onUnconfirmedExit: this.#handleUnconfirmedExit.bind(this, id, runDirectory, adapter.kind),
           ...(authorize ? { authorize: assertAuthorized } : {}),

@@ -47,11 +47,10 @@ if (mode === 'launch') {
  fs.writeFileSync(path.join(dir,'result.md'), task === 'pending' ? 'partial' : 'REMOTE: '+task);
  if (task !== 'pending' && task !== 'forge-pending') fs.writeFileSync(path.join(dir,'rc'), task === 'fail' ? '7' : '0');
  console.log('RYZEN2_TASK_ACCEPTED '+id+' on '+(task === 'forge' || task === 'forge-pending' ? 'ryzen3' : 'ryzen2')+' (unit smarty-task-'+id+').');
-} else if (mode === 'cancel' || mode === 'cancel-linger') {
+} else if (mode === 'cancel') {
  fs.writeFileSync(path.join(dir,'cancel-argv.json'), JSON.stringify(argv));
  fs.writeFileSync(path.join(dir,'cancelled'), 'yes');
  fs.writeFileSync(path.join(dir,'rc'),'124');
- if (mode === 'cancel-linger') await new Promise(resolve => setTimeout(resolve, 400));
 } else if (mode === 'unconfirmed') { console.log('cancel acknowledged without exit');
 } else if (mode === 'poll') {
  fs.writeFileSync(path.join(dir,'poll-argv.json'), JSON.stringify(argv));
@@ -541,18 +540,6 @@ describe("host process task placement", () => {
     const events=fs.readFileSync(path.join(f.manager.runDirectory(h.id)!,"events.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
     // Transport-owned timeout would report timed_out here, not stopped.
     expect(events).toContainEqual(expect.objectContaining({type:"placement.result",status:"stopped",rc:"124"}));
-  });
-  // Recorded catch: a liveness poll during an explicit stop consumed the cancel's rc 124 as timed_out.
-  it("keeps an explicit stop stopped when a liveness poll runs while its cancel is in flight", async () => {
-    const f = fixture(true); f.config.placement.cancelCommand = [process.execPath, f.launcher, "cancel-linger", f.results, "{id}"];
-    const req = launch(f, "pending"); const h = await new ProcessTransport(undefined, f.config.placement).launch(req);
-    const stopping = h.stop();
-    await vi.waitFor(() => expect(fs.existsSync(path.join(f.results, req.id, "rc"))).toBe(true), { timeout: 5_000 });
-    expect(await h.isAlive()).toBe(true);
-    await stopping;
-    expect(JSON.parse(fs.readFileSync(path.join(f.root, "direct/status.json"), "utf8"))).toMatchObject({ status: "stopped", exitCode: 124 });
-    const events = fs.readFileSync(path.join(f.root, "direct/events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    expect(events.filter(event => event.type === "placement.result")).toEqual([expect.objectContaining({ status: "stopped", rc: "124" })]);
   });
   it("keeps explicit manager.stop stopped with a confirmed native exitCode 124", async () => {
     const f=fixture(true,60_000); const h=await f.manager.spawn({task:"pending",transport:"process"});

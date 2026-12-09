@@ -1919,17 +1919,20 @@ export class MainAgentController implements FabricMainAgentTarget {
   /**
    * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
    * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
-   * it promotes, so one boundary keeps send order across both lanes. False when an older one
-   * that can still flush is held (the batch byte bound): the carrier waits, and so does every
-   * followUp sent after it, until a later boundary has sent the older ones. A delay, not a reorder.
+   * it promotes, so one boundary keeps send order across both lanes. Returns how many older ones
+   * that can still flush are held (the batch byte bound): while any are, the carrier waits, and so
+   * does every followUp sent after it, until later boundaries have sent them. The caller times the
+   * wait by this count, so it can tell a draining queue from a stuck one. With `flush` false it only
+   * counts, for a carrier that already waits behind an earlier one.
    */
-  flushDueThrough(through: number): boolean {
-    if (this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
+  flushDueThrough(through: number, flush = true): number {
+    if (flush && this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
     // Only a followUp this drain can still hand over blocks: one parked by a session-switch fence,
     // an owner halt or a provider hold goes at no near boundary, so the carrier does not wait for it.
-    if (!this.#flushable() || !this.#held.some(item => item.sentAt <= through)) return true;
-    this.#flushThrough = Math.min(this.#flushThrough, through);
-    return false;
+    if (!this.#flushable()) return 0;
+    const left = this.#held.filter(item => item.sentAt <= through).length;
+    if (left && flush) this.#flushThrough = Math.min(this.#flushThrough, through);
+    return left;
   }
 
   /** Whether #flushDue can hand held followUps to Pi at a boundary now (its own early returns). */

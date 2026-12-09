@@ -1,6 +1,6 @@
 import type { AgentRunRequest } from "./types.js";
 import { normalizeAgentRequires } from "./input-validation.js";
-import { normalizeAgentCapabilityTokens } from "../host-compatibility.js";
+import { AgentInputError, normalizeAgentCapabilityTokens } from "../host-compatibility.js";
 import { isFabricThinking, normalizeThinkingBounds } from "../thinking.js";
 import { parseAgentNice } from "./priority.js";
 import { MAX_ACTOR_BASH_TIMEOUT_S } from "../guards/actor-bash-timeout.js";
@@ -82,6 +82,7 @@ export const normalizeAgentRunRequest = (
   }
   const requires = normalizeAgentRequires(args.requires);
   const needs = normalizeAgentCapabilityTokens(args.needs);
+  if (args.source !== undefined && args.source !== "none") throw new AgentInputError("source", 'Invalid agent source: expected "none"');
   // Preserve explicit bounds, including ignored tiny values, for the manager's
   // deadline policy and typed receipt. Unset still inherits its configured default.
   const timeoutMs = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined;
@@ -127,6 +128,7 @@ export const normalizeAgentRunRequest = (
     ...(tools ? { tools } : {}),
     ...(needs !== undefined ? { needs } : {}),
     ...(requires !== undefined ? { requires } : {}),
+    ...(args.source === "none" ? { source: "none" as const } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(typeof args.extensions === "boolean"
       ? { extensions: args.extensions }

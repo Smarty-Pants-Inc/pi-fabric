@@ -591,9 +591,10 @@ export class FabricState {
     const placement = config.agents.placement;
     if (!placement) { this.#placementProbeLine = undefined; return; }
     const probe = probeAgentPlacement(placement, cwd);
+    const refuse = placement.default === "remote" && placement.localFallback === "refuse";
     const line = probe.reason
-      ? `[pi-fabric] agents.placement startup probe: ${probe.reason}; falling back to local`
-      : `[pi-fabric] agents.placement startup probe: executable ${probe.executable}; default=${placement.default}`;
+      ? `[pi-fabric] agents.placement startup probe: ${probe.reason}; ${refuse ? "refusing tasks that need a local fallback" : "falling back to local"}`
+      : `[pi-fabric] agents.placement startup probe: executable ${probe.executable}; default=${placement.default}${refuse ? "; localFallback=refuse" : ""}`;
     if (startup || line !== this.#placementProbeLine) diagnostics.warn("src/fabric-state.ts", line);
     this.#placementProbeLine = line;
   }

@@ -620,7 +620,7 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
 
   // Pi reads its followUp queue only when the run would stop, so a carrier queued there waited
   // out a whole tool-driven run. It now goes in by the followUp drain's rule (followUpFlushMs).
-  it.each([[1, 3], [120_000, 14]])("brings work addressed during a tool-driven run by the followUp drain's rule (flush %i ms: turn %i)", async (followUpFlushMs, expectedTurn) => {
+  it.each([[1, 3, 5], [120_000, 14, 15]])("brings work addressed during a tool-driven run by the followUp drain's rule (flush %i ms: turns %i and %i)", async (followUpFlushMs, expectedTurn, secondTurn) => {
     const { session, faux, inboxMessages, missedWork, meshRoot } = await start(100_000, false, { persisted: true, config: { mesh: { followUpFlushMs } } });
     const { MeshStore } = await import("../src/mesh/store.js");
     const mesh = new MeshStore(meshRoot, 64 * 1024, 500);
@@ -629,14 +629,17 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     const cursor = () => mesh.get(key, { fresh: true })!.value as { after: number; pending?: unknown };
     const ids = () => inboxMessages().flatMap(message => (message as { details?: { ids?: string[] } }).details?.ids ?? []);
     const toolTurns = 12;
-    let receipt = "", inferences = 0, settled = 0, seenAt: number | undefined;
+    let receipt = "", second = "", inferences = 0, settled = 0, seenAt: number | undefined, secondAt: number | undefined;
     const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
     try {
       // Every turn is a tool call and nothing steers: the run never stops to read followUps.
-      faux.setResponses(Array.from({ length: toolTurns + 2 }, (_, index) => () => {
+      faux.setResponses(Array.from({ length: toolTurns + 8 }, (_, index) => () => {
         const turn = index + 1; inferences++;
         if (turn === 1) receipt = missedWork("request started", undefined, 120_000, "receipt");
+        // Behind the first carrier's original in Pi's one-at-a-time followUp queue.
+        if (turn === 3) second = missedWork("second request started", undefined, 120_000, "receipt");
         if (seenAt === undefined && ids().includes(receipt)) seenAt = turn;
+        if (secondAt === undefined && ids().includes(second)) secondAt = turn;
         return turn <= toolTurns ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code: "return 1" }))
           : fauxAssistantMessage(`done at turn ${turn}`);
       }));
@@ -644,10 +647,12 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       // Queued at turn 1's boundary; due by the next one, it goes in as a steer. Not yet due, it
       // waits for the run's end, as a held followUp command does.
       expect(seenAt).toBe(expectedTurn);
+      expect(secondAt).toBe(secondTurn);
       expect(settled).toBe(1);
-      expect(ids()).toEqual([receipt]);
-      // The original followUp drains at the run's end as an emptied duplicate: no extra inference.
-      expect(inferences).toBe(toolTurns + 2);
+      expect(ids()).toEqual([receipt, second]);
+      // Each original followUp drains once at the run's end, emptied when its steer went first;
+      // none is re-sent while it waits behind the other in Pi's one-at-a-time queue.
+      expect(inferences).toBe(toolTurns + 3);
       expect(cursor().pending).toBeUndefined();
     } finally { unsubscribe(); mesh.closeState(); }
   }, 60_000);

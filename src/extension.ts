@@ -840,7 +840,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // an opaque steer preview from pinning a lost or starved carrier indefinitely.
   const ROOT_INBOX_QUEUE_LEASE_TURNS = 2;
   let inboxIssuer = rootInboxReceiptIssuer();
-  // When this issuer first queued each carrier; Infinity once it was re-sent as a steer.
+  // When this issuer first queued each carrier as a followUp; Infinity once sent as a steer.
   const inboxSentAt = new WeakMap<object, Map<string, number>>();
   const inboxSent = (): Map<string, number> => {
     let sent = inboxSentAt.get(inboxIssuer);
@@ -865,8 +865,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   };
   const inboxEventsToQueue = (inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[]) => {
     const pending = new Set(inbox.events.map(event => event.id));
-    const steerIds = new Set<string>(), starved = new Set<string>(), sent = inboxSent();
-    let hiddenBySteer = false;
+    const steerIds = new Set<string>(), sent = inboxSent();
+    let hiddenBySteer = false, queueHeld = false;
     for (const message of pendingMessages ?? []) {
       if (message.role !== "custom" || message.customType !== ROOT_INBOX_CUSTOM_TYPE) {
         // Pi's preview can select only steers when both queues have work. A different
@@ -874,21 +874,27 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         hiddenBySteer = true;
         continue;
       }
-      for (const id of issuedInboxCarrier(message.details, message)?.ids ?? []) {
-        if (!pending.has(id) || !inboxIssuer.queued.has(id)) continue;
-        // Pi reads followUps only when the run would stop: a tool-driven run never does. A carrier
-        // still queued goes in at a tool boundary by the followUp drain's rule, as a steer, once.
-        const sentAt = sent.get(id);
-        if (Number.isFinite(sentAt) && state.followUpDue(sentAt!)) starved.add(id);
-        else inboxIssuer.queued.set(id, inboxIssuer.turn);
+      const issued = issuedInboxCarrier(message.details, message);
+      if (issued) queueHeld = true;
+      for (const id of issued?.ids ?? []) {
+        if (pending.has(id) && inboxIssuer.queued.has(id)) inboxIssuer.queued.set(id, inboxIssuer.turn);
       }
+    }
+    // Pi's followUp queue is FIFO and its one-at-a-time preview shows only the head. While one of
+    // our carriers still heads it, every later followUp carrier is queued behind it, not lost.
+    if (queueHeld) for (const id of inboxIssuer.queued.keys()) {
+      if (pending.has(id) && Number.isFinite(sent.get(id))) inboxIssuer.queued.set(id, inboxIssuer.turn);
     }
     for (const id of inboxIssuer.queued.keys()) if (!pending.has(id)) inboxIssuer.queued.delete(id);
     for (const id of sent.keys()) if (!pending.has(id)) sent.delete(id);
     const events = inbox.events.filter(event => {
       const queuedAt = inboxIssuer.queued.get(event.id);
       if (queuedAt === undefined) return true;
-      if (starved.has(event.id) && !event.deliveredLate) {
+      // Pi reads followUps only when the run would stop, and its one-at-a-time preview shows only
+      // the queue's head: by inbox id, a followUp carrier goes in at a tool boundary by the
+      // followUp drain's rule, as a steer, once, wherever it sits in that queue.
+      const sentAt = sent.get(event.id);
+      if (!event.deliveredLate && Number.isFinite(sentAt) && state.followUpDue(sentAt!)) {
         steerIds.add(event.id);
         return true;
       }
@@ -934,7 +940,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     const sent = inboxSent(), now = Date.now();
     for (const id of deliverRootInbox(pi, events, undefined, registerIssuedInbox, steerIds)) {
       inboxIssuer.queued.set(id, inboxIssuer.turn);
-      sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : sent.get(id) ?? now);
+      // A carrier re-sent as a followUp after a lost steer is due again from its new send.
+      sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : Math.min(sent.get(id) ?? now, now));
     }
   };
   const stopInboxWake = (): void => {

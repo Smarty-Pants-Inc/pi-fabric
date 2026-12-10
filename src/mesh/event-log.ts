@@ -1900,13 +1900,10 @@ export class EventLog {
       const lastByte = Buffer.allocUnsafe(1);
       fs.readSync(descriptor, lastByte, 0, 1, size - 1);
       if (lastByte[0] === 0x0a) return;
-      const readBytes = Math.min(size, this.maxEventBytes + 1);
-      const tail = Buffer.allocUnsafe(readBytes);
-      fs.readSync(descriptor, tail, 0, readBytes, size - readBytes);
-      const newline = tail.lastIndexOf(0x0a);
+      const complete = this.#completeEnd(descriptor, size);
       capacityHeadroom?.invalidate();
       consumeInitialMeshLockAdmission(this.root);
-      fs.ftruncateSync(descriptor, newline >= 0 ? size - readBytes + newline + 1 : 0);
+      fs.ftruncateSync(descriptor, complete);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
     } finally {
@@ -1948,12 +1945,8 @@ export class EventLog {
       descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       if (size === 0) return 0;
-      const window = Math.min(size, this.maxEventBytes + 1);
-      const tail = Buffer.allocUnsafe(window);
-      this.#readProbe(descriptor, tail, size - window, cost);
-      const newline = tail.lastIndexOf(0x0a);
-      if (newline < 0) return 0;
-      const complete = size - window + newline + 1;
+      const complete = this.#completeEnd(descriptor, size, cost);
+      if (complete === 0) return 0;
       return this.#lastSequenceIn(descriptor, complete, Math.min(complete, this.maxEventBytes + 2), true, cost) ?? 0;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return 0;
@@ -1961,6 +1954,24 @@ export class EventLog {
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
     }
+  }
+
+  /**
+   * The offset just after the file's last newline: where its last complete line ends. Bytes after
+   * it are an append in progress or one a crash cut, and such a cut line can be longer than this
+   * store's maxEventBytes (a store with a larger limit wrote it). So a window without a newline
+   * is not a log without a complete line: step back a window at a time. Zero only when the whole
+   * file holds no newline.
+   */
+  #completeEnd(descriptor: number, size: number, cost?: RecoveryReadCost): number {
+    for (let end = size; end > 0;) {
+      const tail = Buffer.allocUnsafe(Math.min(end, this.maxEventBytes + 1));
+      this.#readProbe(descriptor, tail, end - tail.length, cost);
+      const newline = tail.lastIndexOf(0x0a);
+      if (newline >= 0) return end - tail.length + newline + 1;
+      end -= tail.length;
+    }
+    return 0;
   }
 
   /** Recovery probes count readSync attempts/returned bytes once; readFile's internals are not probes. */

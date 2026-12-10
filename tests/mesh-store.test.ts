@@ -15,6 +15,7 @@ import {
   type MeshStateEntry,
   type MeshStoreOptions,
 } from "../src/mesh/store.js";
+import { expectSyncDurableOrRefused } from "./helpers/mesh-sync-platform.js";
 
 const roots: string[] = [];
 const identity: MeshIdentity = {
@@ -720,6 +721,44 @@ describe("MeshStore", () => {
       { sequence: 1, text: "one" },
       { sequence: 2, text: "two" },
     ]);
+  });
+
+  // A store with a larger maxEventBytes died mid-append: the cut line it left is longer than the
+  // window (maxEventBytes + 1) a smaller-limit store on the same root reads from the end.
+  const cutLongAppend = async (): Promise<{ root: string; live: string; complete: number }> => {
+    const writer = createStore();
+    for (let index = 1; index <= 20; index++) await writer.publish({ topic: "team.auth", from: identity, text: `small ${index}` });
+    const live = path.join(writer.root, "events.jsonl");
+    const complete = fs.statSync(live).size;
+    const append = fs.appendFileSync.bind(fs);
+    const crash = vi.spyOn(fs, "appendFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (file === live) {
+        append(file, String(rest[0]).slice(0, 8_000));
+        throw new Error("cut append");
+      }
+      return (append as (...args: unknown[]) => void)(file, ...rest);
+    }) as typeof fs.appendFileSync);
+    try {
+      await expect(writer.publish({ topic: "team.auth", from: identity, text: "x".repeat(16_000) })).rejects.toThrow("cut append");
+    } finally { crash.mockRestore(); }
+    expect(fs.statSync(live).size).toBe(complete + 8_000);
+    return { root: writer.root, live, complete };
+  };
+
+  it("repairs a cut append longer than its own event limit without dropping the committed log", async () => {
+    const { root, live } = await cutLongAppend();
+    const store = new MeshStore(root, 1024, 100);
+    const next = await store.publish({ topic: "team.auth", from: identity, text: "after the repair" });
+    const committed = [...Array.from({ length: 20 }, (_, index) => index + 1), 22];
+    expect(next.sequence).toBe(22);
+    expect(fs.readFileSync(live, "utf8").split("\n").filter(Boolean).map(line => (JSON.parse(line) as { sequence: number }).sequence)).toEqual(committed);
+    expect(store.read({ after: 0, limit: 100 }).map(event => event.sequence)).toEqual(committed);
+  });
+
+  it("reports the committed sequence behind a cut append longer than its own event limit", async () => {
+    const { root, live, complete } = await cutLongAppend();
+    await expectSyncDurableOrRefused(new MeshStore(root, 1024, 100).sync(), { through: 20 });
+    expect(fs.statSync(live).size).toBe(complete + 8_000);
   });
 
   it("invalidates cached state when another store replaces the file", async () => {

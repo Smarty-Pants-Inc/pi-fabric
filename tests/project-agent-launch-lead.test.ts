@@ -142,6 +142,11 @@ describe("#16723 projectAgent launch binding", () => {
       name: "FabricProjectAgentUnresolvedError", code: "FABRIC_PROJECT_AGENT_UNRESOLVED",
       message: expect.stringMatching(/no launch lead is recorded.*SMARTY_LEAD_SESSION=session:<uuid>.*\.local\/lead/s),
     });
+    if (kind !== "mirrored") return;
+    await f.publish(leadId); // A fresh same-repository mirror tagged project-agent is still never returned.
+    expect(f.directory.sessions().find(root => root.id === leadId))
+      .toMatchObject({ remoteHost: "remote", role: "project-agent", repository });
+    await expect(f.call()).rejects.toMatchObject({ code: "FABRIC_PROJECT_AGENT_UNRESOLVED" });
   });
 
   it.each(["marker", "env"] as const)("returns the recorded lead whatever the roles say via %s", async binding => {

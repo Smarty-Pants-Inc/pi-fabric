@@ -19,6 +19,12 @@ const until = async (check: () => boolean, timeoutMs = 3_000) => {
   expect(check()).toBe(true);
 };
 const CHILDREN = ["host-leases", "participants"] as const;
+// Windows reports a file created, removed or renamed inside a child directory to the root watch
+// too, as a change under the child directory's own name: its last write-time moved
+// (ReadDirectoryChangesW, FILE_NOTIFY_CHANGE_LAST_WRITE). Node documents that a moved directory's
+// own watch emits nothing there, so the root watch is the only place a replaced child directory
+// shows up, and it keeps its rebind check and its notification for that name.
+const windows = process.platform === "win32";
 const fixture = (children: readonly string[] = CHILDREN) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-change-notifier-"));
   cleanups.push(() => fs.rmSync(root, { force: true, recursive: true }));
@@ -45,6 +51,11 @@ const expectNotified = async (changes: BridgeChange[], file: string): Promise<vo
 describe("mesh change notifier", () => {
   it("notifies every lease and participant replace without a stat of the directory", async () => {
     const f = fixture();
+    const rootEvents: string[] = [];
+    if (windows) {
+      const probe = fs.watch(f.root, (event, name) => rootEvents.push(`${event} ${name}`));
+      cleanups.push(() => probe.close());
+    }
     const stats = vi.spyOn(fs, "statSync");
     const directories = new Set(CHILDREN.map(child => path.join(f.root, child)));
     const directoryStats = () => stats.mock.calls.filter(([target]) => directories.has(String(target))).length;
@@ -57,7 +68,8 @@ describe("mesh change notifier", () => {
     }
     await settle();
     expect(f.changes.filter(kind => kind === "presence").length).toBeGreaterThanOrEqual(40);
-    expect(directoryStats()).toBe(0);
+    if (windows) expect(rootEvents).toContain("change host-leases");
+    else expect(directoryStats()).toBe(0);
     expect(f.failures).toEqual([]);
   });
 
@@ -72,7 +84,7 @@ describe("mesh change notifier", () => {
       }
     }
     await settle();
-    expect(f.changes).toEqual([]);
+    if (!windows) expect(f.changes).toEqual([]);
     await expectNotified(f.changes, path.join(f.root, "host-leases", "a.json"));
     expect(f.failures).toEqual([]);
   });
@@ -112,7 +124,7 @@ describe("mesh change notifier", () => {
     expect(f.failures).toEqual([]);
   });
 
-  it("keeps the root notifications and still fails when the root is replaced", async () => {
+  it("keeps the root notifications", async () => {
     const f = fixture();
     for (const [name, kind] of [["events.jsonl", "events"], ["generation", "events"], ["state.json", "presence"]] as const) {
       await settle();
@@ -121,6 +133,12 @@ describe("mesh change notifier", () => {
       await until(() => f.changes.includes(kind));
     }
     expect(f.failures).toEqual([]);
+  });
+
+  // Windows refuses to rename a directory while a handle is open below it (EPERM), and the
+  // notifier's two child watches are such handles: the root cannot be moved aside there.
+  it.skipIf(windows)("fails when the root is replaced", async () => {
+    const f = fixture();
     const aside = `${f.root}.aside`;
     cleanups.push(() => fs.rmSync(aside, { force: true, recursive: true }));
     fs.renameSync(f.root, aside);

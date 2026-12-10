@@ -288,6 +288,101 @@ describe("durable mesh dedupe receipt retention", () => {
     }
   });
 
+  // At the cap, admission used to free exactly one slot, so every later new key paid the same full
+  // receipt scan under the lock. Receipt payload reads are the cost counted here.
+  const roomy = (maxDedupeReceipts: number) => createStore({ maxDedupeReceipts, maxEventLogBytes: 1 << 20, retainedEventLogBytes: 1 << 19 });
+  const settled = (store: MeshStore) => fs.readdirSync(path.join(store.root, "event-receipts"))
+    .filter(name => /^[a-f0-9]{64}\.json$/.test(name));
+  // One real publish prepares the store; the remaining settled receipts are written directly (each real
+  // publish syncs its directory chain), strictly older than any later publish and oldest at index 0.
+  const seed = async (store: MeshStore, count: number) => {
+    const first = await store.publish(packet(`seed-${count - 1}`));
+    const seeds = Array.from({ length: count }, (_, index) => index === count - 1 ? first : {
+      ...first, id: `seed-event-${index}`, dedupeKey: `seed-${index}`,
+      sequence: first.sequence + 1 + index, createdAt: first.createdAt - (count - index),
+    });
+    for (const event of seeds.slice(0, -1)) fs.writeFileSync(receipt(store, event.dedupeKey!), JSON.stringify(event));
+    expect(settled(store)).toHaveLength(count);
+    return seeds;
+  };
+  const countPayloadReads = (store: MeshStore) => {
+    const directory = path.join(store.root, "event-receipts") + path.sep;
+    const read = fs.readFileSync;
+    let reads: string[] = [];
+    vi.spyOn(fs, "readFileSync").mockImplementation((...args) => {
+      if (typeof args[0] === "string" && args[0].startsWith(directory) && /^[a-f0-9]{64}\.json$/.test(path.basename(args[0]))) reads.push(args[0]);
+      return Reflect.apply(read, fs, args);
+    });
+    // Other keys' receipts only: a publish may confirm its own new receipt.
+    return (own: string) => { const taken = reads.filter(file => file !== receipt(store, own)).length; reads = []; return taken; };
+  };
+
+  it("at the cap one admission scan frees a batch, so the next new keys read no receipt payloads", async () => {
+    clock();
+    const cap = 200, batch = 10; // 1/20 of the cap: a 95% low-water mark.
+    const store = roomy(cap);
+    await seed(store, cap);
+    const take = countPayloadReads(store);
+    const reads: number[] = [];
+    for (let index = 0; index < batch + 1; index++) {
+      await store.publish(packet(`fresh-${index}`));
+      reads.push(take(`fresh-${index}`));
+    }
+    // One full scan at the cap, none while the freed batch lasts, then one more scan at the cap again.
+    expect(reads).toEqual([cap, ...Array.from({ length: batch - 1 }, () => 0), cap]);
+    // Oldest first, and no further than the low-water mark: two passes evicted exactly two batches.
+    for (let index = 0; index < cap; index++) {
+      expect(fs.existsSync(receipt(store, `seed-${index}`))).toBe(index >= 2 * batch);
+    }
+    expect(settled(store)).toHaveLength(cap - batch + 1);
+    for (let index = 0; index < batch + 1; index++) expect(fs.existsSync(receipt(store, `fresh-${index}`))).toBe(true);
+  });
+
+  it("batch eviction never takes a pending intent's key and still fails closed when protected keys fill the cap", async () => {
+    clock();
+    const cap = 40; // Batch of two.
+    const store = roomy(cap);
+    const seeds = await seed(store, cap);
+    const protect = (index: number) => fs.writeFileSync(receipt(store, `seed-${index}`, ".pending.json"), JSON.stringify({
+      dedupeKey: `seed-${index}`, reservedSequence: seeds[index]!.sequence, eventId: seeds[index]!.id, liveOffset: 0,
+    }));
+    const directory = path.join(store.root, "event-receipts");
+    // Directory fsyncs of one publish, by path: the eviction pass may add exactly one namespace sync.
+    const directorySyncs = async (key: string) => {
+      const open = fs.openSync, sync = fs.fsyncSync;
+      const opened = new Map<number, string>();
+      const synced: string[] = [];
+      const opens = vi.spyOn(fs, "openSync").mockImplementation((...args) => {
+        const fd = Reflect.apply(open, fs, args) as number;
+        opened.set(fd, String(args[0]));
+        return fd;
+      });
+      const syncs = vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+        if (fs.fstatSync(fd).isDirectory()) synced.push(opened.get(fd) ?? "?");
+        Reflect.apply(sync, fs, [fd]);
+      });
+      try { return { event: await store.publish(packet(key)), synced }; }
+      finally { opens.mockRestore(); syncs.mockRestore(); }
+    };
+    const receiptSyncs = (synced: string[]) => synced.filter(entry => entry === directory).length;
+    protect(0); // The oldest key is protected: the batch is the next two.
+    const evicting = await directorySyncs("fresh");
+    expect(evicting.event.sequence).toBe(seeds[cap - 1]!.sequence + 1); // Admitted: the next real sequence.
+    expect([0, 1, 2, 3].map(index => fs.existsSync(receipt(store, `seed-${index}`)))).toEqual([true, false, false, true]);
+    expect(fs.existsSync(receipt(store, "seed-0", ".pending.json"))).toBe(true);
+    expect(settled(store)).toHaveLength(cap - 2 + 1);
+    // Below the cap again: the next new key evicts nothing. The batch cost one namespace sync, not one per receipt.
+    const plain = await directorySyncs("filler");
+    expect(receiptSyncs(evicting.synced) - receiptSyncs(plain.synced)).toBe(process.platform === "win32" ? 0 : 1);
+    // Every remaining key protected: nothing is evictable, so a new key is refused, not admitted past the cap.
+    for (const name of settled(store)) fs.copyFileSync(path.join(directory, name), path.join(directory, name.replace(/\.json$/, ".pending.json")));
+    const before = fs.readFileSync(path.join(store.root, "events.jsonl"));
+    const rejected = await store.publish(packet("overflow")).catch(error => error);
+    expect(rejected).toBeInstanceOf(MeshDedupeStoreFullError);
+    expect(fs.readFileSync(path.join(store.root, "events.jsonl"))).toEqual(before);
+    expect(settled(store)).toHaveLength(cap);
+  });
+
   it.each(["dedupeReceiptTtlMs", "maxDedupeReceipts"] as const)("rejects invalid %s bounds", option => {
     for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => createStore({ [option]: value })).toThrow(`${option} must be a positive safe integer`);

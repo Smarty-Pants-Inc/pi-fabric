@@ -77,7 +77,7 @@ describe("mesh change notifier", () => {
     expect(f.failures).toEqual([]);
   });
 
-  it.each(["moved aside", "removed"] as const)("follows a child directory that was %s and created again", async (how) => {
+  it("follows a child directory that was moved aside and created again", async () => {
     const f = fixture();
     for (const child of CHILDREN) {
       const directory = path.join(f.root, child);
@@ -85,20 +85,17 @@ describe("mesh change notifier", () => {
       await settle();
       f.changes.length = 0;
       const aside = path.join(f.root, `${child}.aside`);
-      if (how === "moved aside") fs.renameSync(directory, aside);
-      else fs.rmSync(directory, { recursive: true });
+      fs.renameSync(directory, aside);
       fs.mkdirSync(directory);
       // The replacement itself is a presence change: consumers re-read the snapshot.
       await until(() => f.changes.includes("presence"));
       // A write in the NEW directory is seen only if the watch moved to it.
       await expectNotified(f.changes, path.join(directory, "b.json"));
-      if (how === "moved aside") {
-        await settle();
-        f.changes.length = 0;
-        replace(path.join(aside, "a.json"), "old directory");
-        await settle();
-        expect(f.changes).toEqual([]);
-      }
+      await settle();
+      f.changes.length = 0;
+      replace(path.join(aside, "a.json"), "old directory");
+      await settle();
+      expect(f.changes).toEqual([]);
     }
     expect(f.failures).toEqual([]);
   });

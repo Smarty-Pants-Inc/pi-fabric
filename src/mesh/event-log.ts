@@ -124,6 +124,9 @@ const DEFAULT_RETAINED_EVENT_LOG_BYTES = 16 * 1024 * 1024;
 const DEFAULT_DEDUPE_RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_DEDUPE_RECEIPTS = 100_000;
 const DEDUPE_CAPACITY_HEADROOM_SLACK = 10_000;
+/** Admission eviction frees this share of the cap (1/20: a 95% low-water mark), not one slot: a full
+ * receipt scan then buys room for the next ~5% of new keys instead of being paid by every publish at the cap. */
+const DEDUPE_EVICTION_BATCH_DIVISOR = 20;
 const EVENT_READ_PAGE_BYTES = 4 * 1024 * 1024;
 const EVENT_READ_CHUNK_BYTES = 64 * 1024;
 /** First read of the live log's last line (see #readLastEventSequence). */
@@ -1824,7 +1827,9 @@ export class EventLog {
    * One key consumes one slot even while both receipt and pending intent are present.
    * This full fallback listing is authoritative admission/retention state. Only an
    * off-lock names count validated against its reservation stamp skips capacity work; compaction
-   * always keeps this serialized scan, payload reads and retirement with other writes. */
+   * always keeps this serialized scan, payload reads and retirement with other writes.
+   * Admission pressure evicts down to a low-water mark so the scan is amortized over many new keys;
+   * compaction (no reserve) still stops at the cap itself. */
   #pruneDedupeReceipts(reserve = 0): number {
     const directory = path.join(this.root, "event-receipts");
     let names: string[];
@@ -1838,6 +1843,11 @@ export class EventLog {
     const limit = this.#maxDedupeReceipts - reserve;
     // TTL remains maintenance-driven below capacity; no receipt payload reads are needed.
     if (reserve && count <= limit) return count;
+    // Never above the admission limit: the batch is at least the reserved slot, so a cap of 20 or fewer
+    // keeps evicting exactly one key.
+    const target = reserve
+      ? Math.min(limit, this.#maxDedupeReceipts - Math.ceil(this.#maxDedupeReceipts / DEDUPE_EVICTION_BATCH_DIVISOR))
+      : limit;
     const candidates = receipts.filter(name => !pending.has(name.slice(0, -".json".length))).map(name => {
       const file = path.join(directory, name);
       // The judged receipt's identity, captured before its age is read (smarty-dev#8907).
@@ -1854,7 +1864,7 @@ export class EventLog {
     const now = Date.now();
     try {
       for (const receipt of candidates) {
-        if (now - receipt.createdAt < this.#dedupeReceiptTtlMs && count <= limit) break;
+        if (now - receipt.createdAt < this.#dedupeReceiptTtlMs && count <= target) break;
         // A replaced or refreshed receipt is refused and still counts: admission fails closed.
         // File-only (main's non-recursive rmSync); the names above are exact hex patterns, so verifiedRemove's
         // `.retention-graveyard-<pid>` directory (and a refused entry left inside it) is never enumerated or counted.

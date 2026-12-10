@@ -200,7 +200,7 @@ whether a new key has already published. New-key admission now enumerates the
 receipt/intent directory once under the lock to enforce hard capacity across
 writers; its work depends on the bounded dedupe population, not event history.
 Below capacity it reads no receipt payloads. At capacity it reads/sorts only
-non-protected settled receipts for eviction. Actual compaction enumerates the
+non-protected settled receipts for eviction, once per low-water batch. Actual compaction enumerates the
 directory to settle pending files; reboot recovery/archive catch-up/day sealing
 retain their existing non-constant work. These operations are not claimed O(1).
 
@@ -243,8 +243,12 @@ Both options must be positive safe integers. Before a **new dedupe-keyed** event
 reserves a sequence, creates an intent, or appends live/archive bytes, admission
 checks capacity **under the mesh lock**. If a new slot would exceed the cap,
 remove expired non-protected receipts first, then the oldest remaining settled
-receipts (including younger-than-TTL receipts) until there is room. Equal
-publication times are ordered by sequence, then receipt filename. Removals are
+receipts (including younger-than-TTL receipts). Count eviction does not stop at
+one free slot: it continues down to a **low-water mark of 95% of the cap** (it
+frees one twentieth of the cap, rounded up, and always at least the one slot), so
+the full receipt scan is paid once per batch of new keys instead of by every
+new key published at the cap. A cap of 20 or fewer still evicts exactly one key.
+Equal publication times are ordered by sequence, then receipt filename. Removals are
 namespace-synced before admitting the new event. Pending intents and any receipt
 with the same key are protected and never evicted to make room.
 
@@ -273,7 +277,8 @@ removed, that key is **NEW** on its next publication: it gets a new event ID and
 sequence, even if the original event still exists in the live log or archive.
 There is no historical search or stale-finalizer receipt resurrection. Choose
 limits large enough for the producer's uncertain-reply/restart retry window;
-count pressure can shorten it below seven days. Durable intent recovery remains
+count pressure can shorten it below seven days, and a store that stays at the
+cap retains between 95% and 100% of `maxDedupeReceipts` keys. Durable intent recovery remains
 protected while unresolved, without allowing fresh keyed events past the cap.
 
 ## Consumer and rollout contract

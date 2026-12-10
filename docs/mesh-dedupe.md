@@ -246,8 +246,8 @@ remove expired non-protected receipts first, then the oldest remaining settled
 receipts (including younger-than-TTL receipts). Count eviction does not stop at
 one free slot: it continues down to a **low-water mark of 95% of the cap** (it
 frees one twentieth of the cap, rounded up, and always at least the one slot), so
-the full receipt scan is paid once per batch of new keys instead of by every
-new key published at the cap. A cap of 20 or fewer still evicts exactly one key.
+the full receipt scan is paid once per batch of new keys, and the other new keys
+published at the cap skip it. A cap of 20 or fewer still evicts exactly one key.
 Equal publication times are ordered by sequence, then receipt filename. Removals are
 namespace-synced before admitting the new event. Pending intents and any receipt
 with the same key are protected and never evicted to make room.

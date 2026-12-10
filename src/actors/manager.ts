@@ -2300,14 +2300,14 @@ export class ActorManager {
 
   list(readOwnership?: ActorListOwnershipRead): FabricActorInfo[] {
     this.#syncActorsFromRegistry();
-    this.#loadCleanupObligations(readOwnership);
-    return this.#listedActors();
+    return this.#listedActors(this.#loadCleanupObligations(readOwnership));
   }
 
-  #listedActors(): FabricActorInfo[] {
+  #listedActors(hiddenCleanup?: ReadonlySet<string>): FabricActorInfo[] {
     // Revoked rows are stopped cleanup obligations, not runnable actors or presence entries.
     return [...this.#actors.values()].map((actor) => this.#publicInfo(actor)).concat(
       [...this.#removalCleanup.keys()].flatMap((id) => {
+        if (hiddenCleanup?.has(id)) return [];
         const obligation = this.cleanupObligation(id);
         return obligation ? [obligation] : [];
       }),
@@ -4986,8 +4986,9 @@ export class ActorManager {
     return this.#canManageActor === undefined || cleanup.owner?.rootId === this.#rootId;
   }
 
-  #loadCleanupObligations(readOwnership?: ActorListOwnershipRead): void {
+  #loadCleanupObligations(readOwnership?: ActorListOwnershipRead): ReadonlySet<string> | undefined {
     if (!this.#persistent || !this.meshConfig.enabled) return;
+    let hiddenCleanup: Set<string> | undefined;
     try {
       const registry = this.#registry.read() as { actors?: Array<{ id: string }> } | null;
       if (!Array.isArray(registry?.actors) || !registry.actors.every((actor) => actor && typeof actor.id === "string")) return;
@@ -4998,8 +4999,13 @@ export class ActorManager {
         if (this.#revoked.has(id) && !files.includes(`removal-${id}.json`) &&
             !this.#removeCalls.has(id) && !this.#finishCalls.has(id) && !this.#removals.has(id) &&
             (!("treeRemoval" in cleanup) || !this.#ownsCleanup(cleanup, readOwnership))) {
-          this.#removalCleanup.delete(id);
-          this.#revoked.delete(id);
+          if (readOwnership) {
+            // The frame may hide a row, but only the fresh point-read path may forget it.
+            (hiddenCleanup ??= new Set()).add(id);
+          } else {
+            this.#removalCleanup.delete(id);
+            this.#revoked.delete(id);
+          }
         }
       }
       for (const file of files) {
@@ -5010,6 +5016,7 @@ export class ActorManager {
         if (cleanup) { this.#removalCleanup.set(cleanup.id, cleanup); this.#revoked.add(cleanup.id); }
       }
     } catch { /* An unreadable registry/directory proves no revocation; retry later. */ }
+    return hiddenCleanup;
   }
 
   #registryRevoked(id: string): boolean {

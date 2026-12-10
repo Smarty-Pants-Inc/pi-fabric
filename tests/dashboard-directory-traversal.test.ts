@@ -12,6 +12,7 @@ import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import type { FabricState } from "../src/fabric-state.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
+import { fleetSessionArchive } from "../src/storage/session-archive.js";
 import { ParticipantDirectory, type FabricPeerListOptions } from "../src/topology/participant-directory.js";
 import { hostLeasePath, writeHostLease } from "../src/topology/host-leases.js";
 import * as hostLeases from "../src/topology/host-leases.js";
@@ -19,6 +20,8 @@ import { writeParticipantFile } from "../src/topology/participant-files.js";
 import * as participantFiles from "../src/topology/participant-files.js";
 import type { FabricParticipantRecord } from "../src/topology/types.js";
 import { FabricUiController } from "../src/ui/controller.js";
+import { collectDashboardSnapshotInputs } from "../src/ui/snapshot.js";
+import { failActorTreeRemoval } from "./helpers/actor-tree-removal.js";
 
 // Keep reason: #13895 real Main display performance path, plus the display/authority trust boundary.
 const NOW = 1_800_000_000_000;
@@ -153,30 +156,16 @@ it("uses one directory traversal per idle Main controller refresh over 50 stale 
   expect(listings).toHaveBeenCalledTimes(100);
 });
 
-it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI refresh", async () => {
-  const { root, mesh, directory, rows } = await fixture();
+const actorId = (n: number) => n.toString(16).padStart(32, "0");
+const actorDashboardFixture = async () => {
+  const { root, mesh, directory, rows, controller: idleController } = await fixture();
+  idleController.stop();
   const self = identity("self");
   const scopes = { project: path.join(root, "actors"), session: path.join(root, "actors", "self") };
-  const actorId = (n: number) => n.toString(16).padStart(32, "0");
-  const cleanupMarker = (actorRoot: string, id: string) => {
-    const sessionDir = path.join(actorRoot, id);
-    const marker = path.join(actorRoot, `removal-${id}.json`);
-    fs.writeFileSync(marker, JSON.stringify({ id, sessionDir, presenceKey: `actors/self/${id}`,
-      owner: { name: `retired-${id}`, rootId: self.id, residency: "durable", requestedAt: NOW },
-      treeRemoval: { location: sessionDir, dev: 1, ino: 1, uid: 1, type: 0o040000, status: "complete" } }));
-    return marker;
-  };
-  const markers: string[] = [];
   for (const [index, actorRoot] of Object.values(scopes).entries()) {
-    const id = actorId(index + 1);
     fs.mkdirSync(actorRoot, { recursive: true });
-    new ActorRegistryStore(actorRoot).write([{ id, name: `actor-${index}`, instructions: "Observe.",
+    new ActorRegistryStore(actorRoot).write([{ id: actorId(index + 1), name: `actor-${index}`, instructions: "Observe.",
       rootId: self.id, residency: "session", status: "idle", createdAt: NOW, updatedAt: NOW }]);
-    for (let n = 0; n < 4; n++) {
-      // A passive session observes durable cleanup in its own lineage, but does not own it.
-      // The actor no longer has a participant row, so an individual fresh get falls back to list.
-      markers.push(cleanupMarker(actorRoot, actorId(10 + 4 * index + n)));
-    }
   }
   const agents = new AgentManager(root, DEFAULT_FABRIC_CONFIG.agents, { runRoot: path.join(root, "runs") });
   const actors = new ActorDirectory(["self", self, mesh,
@@ -190,14 +179,46 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
         directory.actorOwnership(self.id, { fresh, ...(fresh ? {} : { actorIds }) }),
     }], scopes, "project");
   const activity = new FabricActivityStore();
-  const controller = new FabricUiController({
+  const state = {
     initialized: true, config: { ui: { ...DEFAULT_FABRIC_CONFIG.ui, widget: "auto", refreshMs: 1000 }, mesh: { enabled: false } },
     activity, agents, actors, globalActors: { list: () => [] },
     participantInfos: directory.list.bind(directory),
     peerInfos: (options: FabricPeerListOptions) => directory.peers(undefined, options),
     mainAgentInfo: () => ({ id: self.id, name: "Main", status: "idle", local: true }),
-  } as unknown as FabricState);
+  } as unknown as FabricState;
+  const controller = new FabricUiController(state);
+  const close = async () => {
+    controller.stop();
+    vi.useRealTimers();
+    await actors.close();
+    await agents.close();
+  };
+  let version = 0;
+  const publishOwner = (id: string, name: "self" | "native") => {
+    const owner = identity(name);
+    const host = rows.find(row => row.id === owner.id)!;
+    const updatedAt = NOW + ++version;
+    writeParticipantFile(root, { key: key("topology/participants/", id),
+      value: { ...host, id, name: `participant-${id}`, kind: "actor", residency: "session", updatedAt },
+      version, updatedAt, updatedBy: owner });
+  };
+  return { root, mesh, directory, rows, self, scopes, actors, activity, state, controller, close, publishOwner };
+};
+
+it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI refresh", async () => {
+  const { root, directory, rows, self, scopes, actors, activity, controller, close } = await actorDashboardFixture();
+  const cleanupMarker = (actorRoot: string, id: string) => {
+    const sessionDir = path.join(actorRoot, id);
+    const marker = path.join(actorRoot, `removal-${id}.json`);
+    fs.writeFileSync(marker, JSON.stringify({ id, sessionDir, presenceKey: `actors/self/${id}`,
+      owner: { name: `retired-${id}`, rootId: self.id, residency: "durable", requestedAt: NOW },
+      treeRemoval: { location: sessionDir, dev: 1, ino: 1, uid: 1, type: 0o040000, status: "complete" } }));
+    return marker;
+  };
   try {
+    const markers = Object.values(scopes).flatMap((actorRoot, index) =>
+      // A passive session doesn't own this durable cleanup; a fresh point miss would fall back to a list.
+      Array.from({ length: 4 }, (_, n) => cleanupMarker(actorRoot, actorId(10 + 4 * index + n))));
     expect(actors.list().filter(actor => actor.removal)).toHaveLength(markers.length);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const notify = vi.fn();
@@ -205,7 +226,7 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
     expect(notify).not.toHaveBeenCalled();
     const actorRows = controller.snapshot().actors;
     expect(actorRows.map(actor => [actor.name, actor.instructions]).sort()).toEqual([["actor-0", "Observe."], ["actor-1", "Observe."]]);
-    // The owner's marker is gone; the already-loaded passive manager must forget the obligation.
+    // The UI may hide settled cleanup, but only a non-UI listing may forget it.
     for (const marker of markers) fs.unlinkSync(marker);
     const gets = vi.spyOn(directory, "get");
     const lists = vi.mocked(directory.list);
@@ -225,8 +246,10 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
         registryLists: registryLists.mock.calls.length,
       };
     };
-    const forgotten = refresh("forget");
+    const settled = refresh("settled");
+    expect(actors.cleanupObligation(actorId(10))).toBeDefined();
     expect(actors.list().filter(actor => actor.removal)).toEqual([]);
+    expect(actors.cleanupObligation(actorId(10))).toBeUndefined();
 
     // Owned obligations survive the initial list with their markers gone. The old
     // per-actor instructions/messages routing would then check them again on every relist.
@@ -243,20 +266,96 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
     const kept = refresh("retain");
     for (const { id } of retained) expect(actors.cleanupObligation(id)).toBeDefined();
     const oneObservation = { freshGets: 0, freshLists: 1, registryLists: 2 };
-    expect({ forgotten, kept }, `${markers.length} settled + ${retained.length} retained obligations, ${rows.length} fleet hosts`)
-      .toEqual({ forgotten: oneObservation, kept: oneObservation });
+    expect({ settled, kept }, `${markers.length} settled + ${retained.length} retained obligations, ${rows.length} fleet hosts`)
+      .toEqual({ settled: oneObservation, kept: oneObservation });
 
     const { id } = retained[0]!;
     gets.mockClear();
     expect(actors.owns(id)).toBe(true);
     expect(gets).toHaveBeenCalledWith(id, undefined, { fresh: true });
     expect(gets.mock.calls.every(([, , options]) => options?.fresh === true)).toBe(true);
-  } finally {
-    controller.stop();
-    vi.useRealTimers();
-    await actors.close();
-    await agents.close();
-  }
+  } finally { await close(); }
+});
+
+const outstandingArchive = async (fixture: Awaited<ReturnType<typeof actorDashboardFixture>>, scope: "project" | "session") => {
+  const id = actorId(scope === "project" ? 1 : 2);
+  const actorRoot = fixture.scopes[scope];
+  const tree = path.join(actorRoot, id);
+  const trace = path.join(tree, "session.jsonl");
+  fs.mkdirSync(tree, { recursive: true });
+  const bytes = Buffer.from('{"message":"preserve this history"}\n');
+  fs.writeFileSync(trace, bytes);
+  fixture.publishOwner(id, "self");
+  const fault = failActorTreeRemoval(tree, () => { throw new Error("fixture archive move unavailable"); });
+  try {
+    await expect(fixture.actors.remove(id)).resolves.toMatchObject({ removed: true, cleaned: false,
+      pending: expect.stringContaining("fixture archive move unavailable") });
+  } finally { fault.mockRestore(); }
+  const marker = path.join(actorRoot, `removal-${id}.json`);
+  expect(JSON.parse(fs.readFileSync(marker, "utf8"))).toMatchObject({ treeRemoval: { status: "outstanding" } });
+  expect(fs.readFileSync(trace)).toEqual(bytes);
+  const archive = path.join(fleetSessionArchive(fixture.root, fixture.self.id, id), "session.jsonl");
+  return { id, marker, trace, archive, bytes };
+};
+
+it.skipIf(process.platform !== "linux")("keeps an unfinished session archive when the former owner has closed", async () => {
+  const f = await actorDashboardFixture();
+  try {
+    const pending = await outstandingArchive(f, "session");
+    f.publishOwner(pending.id, "native");
+    const former = identity("native");
+    // The old participant and live lease are still on disk, alongside the closure.
+    expect(f.directory.get(pending.id, undefined, { fresh: true })?.ownerHostId).toBe(former.id);
+    await f.mesh.put({ key: key("topology/lineage-closures/", former.id), identity: former,
+      value: { format: 1, rootId: former.id, ownerHostId: former.id, ownerIdentityId: former.id, closedAt: NOW } });
+    expect(f.directory.get(pending.id, undefined, { fresh: true })).toBeUndefined();
+    expect(f.directory.actorOwnership(f.self.id, { fresh: true }).get(pending.id)).toBe(false);
+    fs.unlinkSync(pending.marker);
+    expect(f.actors.cleanupObligation(pending.id)).toBeDefined();
+
+    collectDashboardSnapshotInputs(f.state);
+
+    expect.soft(f.actors.cleanupObligation(pending.id)).toBeDefined();
+    await expect(f.actors.remove(pending.id)).resolves.toEqual({ removed: true });
+    expect(fs.existsSync(pending.trace)).toBe(false);
+    expect(fs.readFileSync(pending.archive)).toEqual(pending.bytes);
+  } finally { await f.close(); }
+});
+
+it.skipIf(process.platform !== "linux")("keeps an unfinished session archive when ownership moves here between scope reads", async () => {
+  const f = await actorDashboardFixture();
+  try {
+    const primary = await outstandingArchive(f, "project");
+    const pending = await outstandingArchive(f, "session");
+    f.publishOwner(pending.id, "native");
+    expect(f.directory.get(pending.id, undefined, { fresh: true })?.ownerHostId).toBe(identity("native").id);
+    fs.unlinkSync(primary.marker);
+    fs.unlinkSync(pending.marker);
+    expect(f.actors.cleanupObligation(pending.id)).toBeDefined();
+
+    // Publish at the second real registry-directory read, without changing its result.
+    const readdir = fs.readdirSync.bind(fs);
+    let sawProject = false;
+    let handedOff = false;
+    const schedule = vi.spyOn(fs, "readdirSync").mockImplementation(((target: fs.PathLike, options?: unknown) => {
+      if (target === f.scopes.project) sawProject = true;
+      if (target === f.scopes.session && !handedOff) {
+        expect(sawProject).toBe(true);
+        f.publishOwner(pending.id, "self");
+        handedOff = true;
+      }
+      return readdir(target, options as never);
+    }) as typeof fs.readdirSync);
+    try { collectDashboardSnapshotInputs(f.state); }
+    finally { schedule.mockRestore(); }
+
+    expect(handedOff).toBe(true);
+    expect(f.directory.get(pending.id, undefined, { fresh: true })?.ownerHostId).toBe(f.self.id);
+    expect.soft(f.actors.cleanupObligation(pending.id)).toBeDefined();
+    await expect(f.actors.remove(pending.id)).resolves.toEqual({ removed: true });
+    expect(fs.existsSync(pending.trace)).toBe(false);
+    expect(fs.readFileSync(pending.archive)).toEqual(pending.bytes);
+  } finally { await f.close(); }
 });
 
 it("does not let a display projection weaken fresh owner, lease or bound routing reads", async () => {

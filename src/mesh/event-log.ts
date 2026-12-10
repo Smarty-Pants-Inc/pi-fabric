@@ -1516,6 +1516,17 @@ export class EventLog {
     return Math.max(this.#readSequence(), this.#readLastEventSequence());
   }
 
+  /**
+   * The sequence of the last complete event line in the live log (it ends in a newline). Never
+   * the reservation counter, which latestSequence() includes and a publisher advances under
+   * `.lock` before it appends, and never a last line still without its newline. Events are
+   * appended in sequence order, so a reader may move its cursor up to this value, and no further,
+   * without skipping an event. Zero only when the log has no complete event line.
+   */
+  lastEventSequence(): number {
+    return this.#readLastEventSequence();
+  }
+
   latestOffset(): number {
     return this.latestCursor().cursor;
   }
@@ -1933,7 +1944,14 @@ export class EventLog {
         const found = this.#lastSequenceIn(descriptor, size, LAST_LINE_PROBE_BYTES, false);
         if (found !== undefined) return found;
       }
-      return this.#lastSequenceIn(descriptor, size, window, true) ?? 0;
+      // A window that decodes no line is not an empty log: the last line may be longer than this
+      // store's maxEventBytes (a store with a larger limit wrote it) or a long torn append. Zero
+      // there parked a reader that had events to read, and cut the archive read short
+      // (pi-fabric#2106). Widen until a line decodes; zero only when no line of the log does.
+      for (let bytes = window; ; bytes = Math.min(size, bytes * 2)) {
+        const found = this.#lastSequenceIn(descriptor, size, bytes, bytes === size);
+        if (found !== undefined || bytes === size) return found ?? 0;
+      }
     } catch (error) {
       if (errorCode(error) === "ENOENT") return 0;
       throw error;
@@ -2000,14 +2018,15 @@ export class EventLog {
     return filled;
   }
 
-  /** The last parsable sequence among the lines of the file's last `bytes`, last line first,
-   * decoding only the lines it tries. UTF-8 never has a 0x0a byte inside a character, so these
-   * are the lines a whole-text split yields. A probe (`whole` false) never parses its first
-   * segment, which may be a cut line: undefined sends the caller to the whole window. */
+  /** The last parsable sequence among the complete lines of the file's last `bytes`, last line
+   * first, decoding only the lines it tries. Bytes after the last newline are an append in
+   * progress or one cut short, never an event. UTF-8 never has a 0x0a byte inside a character,
+   * so these are the lines a whole-text split yields. A probe (`whole` false) never parses its
+   * first segment, which may be a cut line: undefined sends the caller to a wider window. */
   #lastSequenceIn(descriptor: number, size: number, bytes: number, whole: boolean, cost?: RecoveryReadCost): number | undefined {
     const tail = Buffer.allocUnsafe(bytes);
     if (this.#readProbe(descriptor, tail, size - bytes, cost) !== bytes) throw eventLogShortRead();
-    for (let end = bytes; end > 0;) {
+    for (let end = tail.lastIndexOf(0x0a); end > 0;) {
       const newline = tail.lastIndexOf(0x0a, end - 1);
       if (newline < 0 && !whole) return undefined;
       const line = tail.toString("utf8", newline + 1, end).trim();

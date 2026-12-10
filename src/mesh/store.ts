@@ -926,6 +926,11 @@ export class MeshStore {
     return this.#events.latestSequence();
   }
 
+  /** The last event appended to the live log, never a reservation: the bound for a reader's cursor. */
+  lastEventSequence(): number {
+    return this.#events.lastEventSequence();
+  }
+
   latestOffset(): number {
     return this.#events.latestOffset();
   }

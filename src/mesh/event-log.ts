@@ -1510,6 +1510,16 @@ export class EventLog {
     return Math.max(this.#readSequence(), this.#readLastEventSequence());
   }
 
+  /**
+   * The sequence of the last event in the live log: the highest one a read can return now. Never
+   * the reservation counter, which latestSequence() includes and a publisher advances under
+   * `.lock` before it appends. Events are appended in sequence order, so a reader may move its
+   * cursor up to this value, and no further, without skipping an event. Zero for an empty log.
+   */
+  lastEventSequence(): number {
+    return this.#readLastEventSequence();
+  }
+
   latestOffset(): number {
     return this.latestCursor().cursor;
   }

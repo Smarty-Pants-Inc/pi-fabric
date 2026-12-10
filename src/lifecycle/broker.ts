@@ -466,7 +466,9 @@ export class LifecycleBroker {
       // participant and host record, and ran for every subscription on every poll of every
       // host, about a quarter of a core per idle Pi on the fleet mesh (smarty-dev#557).
       if (this.participants.publishes?.(subscription.to) === false) continue;
-      latestSequence ??= this.mesh.latestSequence();
+      // The last appended event, never mesh.latestSequence(): that counts a sequence a publisher
+      // has reserved but not appended yet, and a cursor moved onto it skips that event for good.
+      latestSequence ??= this.mesh.lastEventSequence();
       if (latestSequence <= this.#cursor(subscription)) continue;
       directory ??= new Map(
         this.participants.list({ scope: "project" }).map((record) => [record.id, record]),
@@ -504,7 +506,7 @@ export class LifecycleBroker {
     let entry = initialEntry;
     let subscription = initial;
     while (!this.#gated()) {
-      const latestSequence = this.mesh.latestSequence();
+      const latestSequence = this.mesh.lastEventSequence();
       const from = this.#cursor(subscription);
       if (latestSequence <= from) return;
       const events = this.mesh.read({

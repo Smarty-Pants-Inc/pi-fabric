@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -466,6 +467,101 @@ describe("LifecycleBroker", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(new Set(delivered).size).toBe(2);
     await second.close(); await publisher.close(); mesh.closeState();
+  });
+
+  // A publisher writes the sequence counter under the lock BEFORE it appends the event (and, with
+  // the event archive on, syncs the archive in between). mesh.latestSequence() counts that
+  // reservation. A drain that ran in that window found no event to read and moved the cursor onto
+  // the reserved sequence, so the event was never delivered once it was appended.
+  describe.skipIf(process.platform === "win32")("a sequence that is reserved but not appended yet", () => {
+    const settled = (occurredAt: number) => ({ topic: FABRIC_PARTICIPANT_LIFECYCLE_TOPIC, kind: "pi.agent_settled",
+      from: sourceIdentity, data: { version: 1, event: "pi.agent_settled", source, occurredAt } });
+    // One delivered event, then a second publisher (another process) held between its reservation and its append.
+    const reserve = async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-lifecycle-"));
+      roots.push(root);
+      const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100, { stateBackend: "file" });
+      const delivered: FabricLifecycleEvent[] = [];
+      const broker = new LifecycleBroker(mesh, targetIdentity, participants(targetIdentity.id),
+        { enabled: true, pollMs: 20, maxReadEvents: 100 }, (_subscription, event) => { delivered.push(event); });
+      brokers.push(broker);
+      const { id } = await broker.subscribe({
+        from: source.id, events: ["pi.agent_settled"], to: targetIdentity.id,
+        delivery: "followUp", triggerTurn: false, once: false,
+      });
+      broker.start();
+      const first = await mesh.publish(settled(1));
+      await waitFor(() => delivered.length === 1);
+      const pause = path.join(root, "pause");
+      const child = spawn(process.execPath,
+        [path.resolve("tests/fixtures/mesh-sync-reserve-pause.mjs"), mesh.root, JSON.stringify(settled(2))],
+        { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PI_FABRIC_TEST_PAUSE_AFTER_RESERVE: pause } });
+      const output = { stdout: "", stderr: "" };
+      child.stdout.on("data", chunk => { output.stdout += String(chunk); });
+      child.stderr.on("data", chunk => { output.stderr += String(chunk); });
+      const exited = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
+      const stop = async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await exited; await broker.close(); mesh.closeState();
+      };
+      try {
+        await waitFor(() => {
+          if (child.exitCode !== null) throw new Error(`publisher exited early: ${output.stderr}`);
+          return fs.existsSync(`${pause}.reserved`);
+        }, 20_000);
+        // The window: the counter already holds the next sequence, the log does not hold its event.
+        expect(mesh.latestSequence()).toBe(first.sequence + 1);
+        expect(mesh.lastEventSequence()).toBe(first.sequence);
+        expect(mesh.read({ after: first.sequence })).toEqual([]);
+      } catch (error) { await stop(); throw error; }
+      // Drain passes, as any wake starts them (a lease renewal, a state commit).
+      const drain = async (count: number) => {
+        const passes = vi.spyOn(mesh, "stateToken");
+        for (let pass = 1; pass <= count; pass += 1) {
+          broker.resume();
+          await waitFor(() => passes.mock.calls.length >= pass);
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        passes.mockRestore();
+      };
+      const cursor = () => (mesh.get(`topology/subscriptions/${id}`, { fresh: true })!.value as FabricLifecycleSubscription).afterSequence;
+      return { mesh, broker, delivered, first, child, exited, output, drain, cursor, stop, release: () => fs.writeFileSync(`${pause}.go`, "") };
+    };
+
+    it("is delivered when a drain ran between the reservation and the append", async () => {
+      const race = await reserve();
+      try {
+        await race.drain(3);
+        expect(race.child.exitCode, "the publisher is still paused before its append").toBeNull();
+        race.release();
+        expect(await race.exited, race.output.stderr).toBe(0);
+        const appended = JSON.parse(race.output.stdout) as { id: string; sequence: number };
+        expect(appended.sequence).toBe(race.first.sequence + 1);
+        race.broker.resume();
+        await waitFor(() => race.delivered.length === 2);
+        expect(race.delivered[1]!.id).toBe(appended.id);
+        await waitFor(() => race.cursor() === appended.sequence);
+      } finally { await race.stop(); }
+    }, 30_000);
+
+    // The publisher died before its append: the reserved sequence stays a gap. The broker must
+    // not read the log again on every wake while it waits for an event that never comes.
+    it("costs at most one event read when its publisher dies before the append, and the next event is delivered", async () => {
+      const race = await reserve();
+      try {
+        race.child.kill("SIGKILL");
+        await race.exited;
+        const reads = vi.spyOn(race.mesh, "read");
+        await race.drain(5);
+        expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
+        reads.mockRestore();
+        const next = await race.mesh.publish(settled(3));
+        expect(next.sequence).toBe(race.first.sequence + 2);
+        race.broker.resume();
+        await waitFor(() => race.delivered.length === 2);
+        expect(race.delivered[1]!.id).toBe(next.id);
+      } finally { await race.stop(); }
+    }, 30_000);
   });
 
   // review/astra on #49: with the runtime read cache, a publisher's cached listing must not

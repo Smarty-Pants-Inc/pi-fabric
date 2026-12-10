@@ -8,7 +8,7 @@ import { readOwned, writeOnce } from "../seat-drain/run.js";
 const CREATE_KEYS = ["name", "scope", "instructions", "events", "eventsStartAt", "topics", "delivery", "responseMode", "triggerTurn",
   "coalesce", "coalesceKey", "dedupeKey", "activation", "activationFilter", "deadLetterReplayMaxAgeMs", "batchWindowMs",
   "batchMax", "batchMaxBytes", "residency", "runner", "kernel", "pythonRuntime", "model", "modelReason", "thinking",
-  "modelPolicyOriginalModel", "routeClass", "protected", "tools", "transport", "timeoutMs", "nice", "bashTimeoutSeconds",
+  "modelPolicyOriginalModel", "routeClass", "policyClass", "protected", "tools", "transport", "timeoutMs", "nice", "bashTimeoutSeconds",
   "extensions", "inferenceContext", "validWhile", "records", "principalScope"] as const;
 
 export interface DrainActorSpec { id: string; spec: Record<string, unknown>; stoppedAt: number }

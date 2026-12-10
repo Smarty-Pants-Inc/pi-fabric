@@ -41,6 +41,7 @@ const runProperties = {
       "Pi provider/id copied from agents.models({ runner: \"pi\" }), a configured models.aliases name, or a search term resolved to the closest authenticated model (recency from pi-model-sort breaks ties). Reuse returned keys; never infer version numbers from agent names. Exact keys win; near-miss IDs resolve to the closest visible model on the same provider. Handles report the canonical model. Without host model policy, Claude runtime values and Veda backend models/aliases are forwarded verbatim. Under active policy, Claude aliases must resolve through its native CLI catalog; Veda requires backend pi and an exact visible provider/model (unresolved aliases/defaults are refused).",
   },
   routeClass: { type: "string", pattern: "^[a-z][a-z0-9:-]{0,63}$", description: "Explicit class, never inferred from task text. model: auto supports bounded-lookup/status-groom on spawn and task:merge-additive, task:ci-test-fixture, task:exact-checks on spawn/run. Live requires trusted liveClasses opt-in and clear protection." },
+  policyClass: { type: "string", description: "Row of the host's model-policy class table (for example task-normal). Required when agents.modelPolicy.classTablePath is configured: the resolved model and thinking must be inside that row or a current exception of it. Ignored otherwise." },
   protected: { type: "boolean", description: "Trusted issue/PR protection snapshot, never task text: true for review/security/audit/named passes/needs-security-pass; false only for known-clear state. Omitted stays unknown and excluded from routing." },
   modelReason: {
     type: "string",
@@ -266,6 +267,7 @@ const handoffSchema = {
     },
     thinking: runProperties.thinking,
     routeClass: runProperties.routeClass,
+    policyClass: runProperties.policyClass,
     protected: runProperties.protected,
     tools: runProperties.tools,
     timeoutMs: runProperties.timeoutMs,
@@ -594,6 +596,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         deadLetterReplayMaxAgeMs: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Dead-letter replay age from each entry's recorded time (default 6 h). Older entries are archived, never deleted. 0 = unlimited." },
         routeClass: { type: "string", enum: ["status-groom"], description: "Per-activation shadow Choice for checks/grooming producing a status line or no-op; explicit model/thinking pins required." },
         protected: { type: "boolean", description: "Trusted protection snapshot; true for review/security/audit/needs-security-pass. Omitted excludes before Jev." },
+        policyClass: { ...runProperties.policyClass, description: "Row of the host's model-policy class table for every activation of this actor, fixed at creation. Required when agents.modelPolicy.classTablePath is configured; ignored otherwise." },
         residency: residencySchema,
         idempotencyKey: residentIdempotencyKeySchema,
         slotClaim: actorSlotClaimSchema,

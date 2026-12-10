@@ -1206,6 +1206,10 @@ const main = async (): Promise<void> => {
     },
     admitted(model, effectiveThinking) {
       if (terminalStatus) return;
+      if (options.modelPolicy && (model !== options.model || !thinking || effectiveThinking !== thinking)) {
+        modelControl.fail("model class policy pair was not admitted; task was not sent");
+        return;
+      }
       if ((options.routeHeader || options.judgment) && (!thinking || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effectiveThinking ?? "") || effectiveThinking !== thinking)) {
         modelControl.fail("routed effort pin was not admitted; task was not sent");
         return;
@@ -1218,7 +1222,7 @@ const main = async (): Promise<void> => {
       if (["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effectiveThinking ?? "")) {
         record.thinking = effectiveThinking as NonNullable<AgentRunRecord["thinking"]>;
       }
-      if (options.routeHeader) {
+      if (options.routeHeader || options.modelPolicy) {
         if (record.model) record.admittedModel = record.model;
         if (effectiveThinking) record.admittedThinking = effectiveThinking as NonNullable<AgentRunRecord["thinking"]>;
       }

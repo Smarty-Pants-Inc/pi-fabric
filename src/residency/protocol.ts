@@ -832,13 +832,15 @@ export interface ResidentCommandResponse {
   /** requeueArchived (smarty-dev#16416). */
   requeued?: import("../actors/types.js").FabricActorRequeueResult;
   error?: string;
-  errorCode?: "RESIDENT_ACTOR_FORBIDDEN" | "RESIDENT_COMMAND_UNSUPPORTED" | "RESIDENT_REQUEST_EXPIRED" | "FABRIC_MODEL_DENIED" | "ACTOR_SESSION_RESET_CANCELLED" | "FABRIC_ACTOR_QUEUED_WORK" | "CLEANUP_CUSTODY_DEFERRED" | ResidentSlotErrorCode;
+  errorCode?: "RESIDENT_ACTOR_FORBIDDEN" | "RESIDENT_COMMAND_UNSUPPORTED" | "RESIDENT_REQUEST_EXPIRED" | "FABRIC_MODEL_DENIED" | "FABRIC_MODEL_CLASS_DENIED" | "ACTOR_SESSION_RESET_CANCELLED" | "FABRIC_ACTOR_QUEUED_WORK" | "CLEANUP_CUSTODY_DEFERRED" | ResidentSlotErrorCode;
   /** Allowlisted FabricActorQueuedWorkError payload (smarty-dev#16416). */
   queuedWork?: { operation: "stop" | "setActivationFilter" | "remove"; actorId: string; counts: Record<string, number> };
   /** Narrow native slot error payload; no arbitrary Error properties cross the wire. */
   slotError?: ResidentSlotErrorDetails;
   /** Allowlisted policy-refusal payload, never arbitrary host Error properties. */
   modelDenied?: { model: string; replacement?: string };
+  /** Allowlisted class-table refusal kind; the one-line message travels in `error`. */
+  modelClassDenied?: { denial: import("../core/model-policy.js").ModelClassDenial };
   /** Set when a claimed request was interrupted; the same concept as a run record's outcome. */
   outcome?: FabricRunOutcome;
   completedAt: number;

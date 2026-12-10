@@ -4,6 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
+import { FabricActivityStore } from "../src/activity/store.js";
+import { ActorDirectory } from "../src/actors/directory.js";
+import { ActorRegistryStore } from "../src/actors/registry-store.js";
+import { AgentManager } from "../src/agents/manager.js";
+import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import type { FabricState } from "../src/fabric-state.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { ParticipantDirectory, type FabricPeerListOptions } from "../src/topology/participant-directory.js";
@@ -145,6 +150,101 @@ it("uses one directory traversal per idle Main controller refresh over 50 stale 
   expect(f.controller.snapshot().peers).toEqual(standalone);
   expect(hostStats / 100).toBe(f.rows.length);
   expect(listings).toHaveBeenCalledTimes(100);
+});
+
+it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI refresh", async () => {
+  const { root, mesh, directory, rows } = await fixture();
+  const self = identity("self");
+  const scopes = { project: path.join(root, "actors"), session: path.join(root, "actors", "self") };
+  const actorId = (n: number) => n.toString(16).padStart(32, "0");
+  const cleanupMarker = (actorRoot: string, id: string) => {
+    const sessionDir = path.join(actorRoot, id);
+    const marker = path.join(actorRoot, `removal-${id}.json`);
+    fs.writeFileSync(marker, JSON.stringify({ id, sessionDir, presenceKey: `actors/self/${id}`,
+      owner: { name: `retired-${id}`, rootId: self.id, residency: "durable", requestedAt: NOW },
+      treeRemoval: { location: sessionDir, dev: 1, ino: 1, uid: 1, type: 0o040000, status: "complete" } }));
+    return marker;
+  };
+  const markers: string[] = [];
+  for (const [index, actorRoot] of Object.values(scopes).entries()) {
+    const id = actorId(index + 1);
+    fs.mkdirSync(actorRoot, { recursive: true });
+    new ActorRegistryStore(actorRoot).write([{ id, name: `actor-${index}`, instructions: "Observe.",
+      rootId: self.id, residency: "session", status: "idle", createdAt: NOW, updatedAt: NOW }]);
+    for (let n = 0; n < 4; n++) {
+      // A passive session observes durable cleanup in its own lineage, but does not own it.
+      // The actor no longer has a participant row, so an individual fresh get falls back to list.
+      markers.push(cleanupMarker(actorRoot, actorId(10 + 4 * index + n)));
+    }
+  }
+  const agents = new AgentManager(root, DEFAULT_FABRIC_CONFIG.agents, { runRoot: path.join(root, "runs") });
+  const actors = new ActorDirectory(["self", self, mesh,
+    { ...DEFAULT_FABRIC_CONFIG.mesh, enabled: true, actorPollMs: 60_000 }, agents, () => {}, {
+      persistent: true, claimResidency: "session", canConsumeMesh: () => false, reapDeadSessionPresence: false,
+      canManageActor: (id, fresh = true) => {
+        const record = directory.get(id, undefined, { fresh });
+        return record ? record.ownerHostId === self.id : undefined;
+      },
+      snapshotActorOwnership: (fresh = true, actorIds) =>
+        directory.actorOwnership(self.id, { fresh, ...(fresh ? {} : { actorIds }) }),
+    }], scopes, "project");
+  const activity = new FabricActivityStore();
+  const controller = new FabricUiController({
+    initialized: true, config: { ui: { ...DEFAULT_FABRIC_CONFIG.ui, widget: "auto", refreshMs: 1000 }, mesh: { enabled: false } },
+    activity, agents, actors, globalActors: { list: () => [] },
+    participantInfos: directory.list.bind(directory),
+    peerInfos: (options: FabricPeerListOptions) => directory.peers(undefined, options),
+    mainAgentInfo: () => ({ id: self.id, name: "Main", status: "idle", local: true }),
+  } as unknown as FabricState);
+  try {
+    expect(actors.list().filter(actor => actor.removal)).toHaveLength(markers.length);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const notify = vi.fn();
+    controller.start({ mode: "tui", isIdle: () => true, ui: { notify, setWidget: () => {} } } as unknown as ExtensionContext);
+    expect(notify).not.toHaveBeenCalled();
+    const actorRows = controller.snapshot().actors;
+    expect(actorRows.map(actor => [actor.name, actor.instructions]).sort()).toEqual([["actor-0", "Observe."], ["actor-1", "Observe."]]);
+    // The owner's marker is gone; the already-loaded passive manager must forget the obligation.
+    for (const marker of markers) fs.unlinkSync(marker);
+    const gets = vi.spyOn(directory, "get");
+    const lists = vi.mocked(directory.list);
+    const refresh = (runId: string) => {
+      gets.mockClear();
+      lists.mockClear();
+      activity.start(runId);
+      vi.advanceTimersByTime(1000);
+      expect(lists.mock.calls.filter(([options]) => options?.background)).toHaveLength(1);
+      expect(controller.snapshot().actors).toEqual(actorRows);
+      expect(notify).not.toHaveBeenCalled();
+      return {
+        freshGets: gets.mock.calls.filter(([, , options]) => options?.fresh).length,
+        freshLists: lists.mock.calls.filter(([options]) => options?.fresh).length,
+      };
+    };
+    expect(refresh("forget"), `${markers.length} cleanup rows, ${rows.length} fleet hosts`).toEqual({ freshGets: 0, freshLists: 1 });
+    expect(actors.list().filter(actor => actor.removal)).toEqual([]);
+
+    // A missing marker alone cannot discard a locally owned obligation. It stays
+    // in the manager's list during detail lookups, which must share the same read.
+    const id = actorId(20);
+    const marker = cleanupMarker(scopes.project, id);
+    const participant = key("topology/participants/", id);
+    writeParticipantFile(root, { key: participant, value: { ...rows[0]!, id, kind: "actor", name: "retained" },
+      version: 1, updatedAt: NOW, updatedBy: self });
+    expect(actors.list().find(actor => actor.id === id)?.removal).toBeDefined();
+    fs.unlinkSync(marker);
+    expect(refresh("retain")).toEqual({ freshGets: 0, freshLists: 1 });
+    expect(actors.cleanupObligation(id)).toBeDefined();
+    gets.mockClear();
+    expect(actors.owns(id)).toBe(true);
+    expect(gets).toHaveBeenCalledWith(id, undefined, { fresh: true });
+    expect(gets.mock.calls.every(([, , options]) => options?.fresh === true)).toBe(true);
+  } finally {
+    controller.stop();
+    vi.useRealTimers();
+    await actors.close();
+    await agents.close();
+  }
 });
 
 it("does not let a display projection weaken fresh owner, lease or bound routing reads", async () => {

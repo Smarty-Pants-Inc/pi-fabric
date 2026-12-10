@@ -466,7 +466,7 @@ export class LifecycleBroker {
       // participant and host record, and ran for every subscription on every poll of every
       // host, about a quarter of a core per idle Pi on the fleet mesh (smarty-dev#557).
       if (this.participants.publishes?.(subscription.to) === false) continue;
-      // The last appended event, never mesh.latestSequence(): that counts a sequence a publisher
+      // The last complete event line, never mesh.latestSequence(): that counts a sequence a publisher
       // has reserved but not appended yet, and a cursor moved onto it skips that event for good.
       latestSequence ??= this.mesh.lastEventSequence();
       if (latestSequence <= this.#cursor(subscription)) continue;
@@ -509,10 +509,12 @@ export class LifecycleBroker {
       const latestSequence = this.mesh.lastEventSequence();
       const from = this.#cursor(subscription);
       if (latestSequence <= from) return;
-      const events = this.mesh.read({
+      const page = this.mesh.read({
         after: from,
         limit: this.#maxReadEvents,
       });
+      // Only up to the sampled head: a line after it may be an append that has no newline yet.
+      const events = page.filter((event) => event.sequence <= latestSequence);
       if (events.length === 0) {
         if (this.#keepUnsaved(subscription, latestSequence)) return;
         await this.#replace(entry, {
@@ -574,7 +576,7 @@ export class LifecycleBroker {
 
       if (this.#paused) return;
       if (!decided && this.#keepUnsaved(subscription, cursor)) {
-        if (events.length < this.#maxReadEvents) return;
+        if (page.length < this.#maxReadEvents) return;
         continue;
       }
       const updated: FabricLifecycleSubscription = {
@@ -586,7 +588,7 @@ export class LifecycleBroker {
       };
       delete updated.lastError;
       if (cursor === subscription.afterSequence && subscription.lastError === undefined) {
-        if (events.length < this.#maxReadEvents) return;
+        if (page.length < this.#maxReadEvents) return;
         continue;
       }
       const next = await this.#replace(entry, updated, () => {
@@ -596,7 +598,7 @@ export class LifecycleBroker {
       this.#unsaved.delete(subscription.id);
       entry = next;
       subscription = updated;
-      if (events.length < this.#maxReadEvents) return;
+      if (page.length < this.#maxReadEvents) return;
     }
     this.#dirty = true; // a gate closed mid-drain: resume() or the next notification finishes it
   }

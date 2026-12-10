@@ -564,6 +564,122 @@ describe("LifecycleBroker", () => {
     }, 30_000);
   });
 
+  // The store reads the log's last sequence from a bounded window at its end (maxEventBytes + 1).
+  // A last line that window cannot hold (a store with a larger limit wrote it, or an append was cut
+  // short) decodes to nothing there. That is not an empty log: read as "sequence 0" it parked a
+  // subscription that had a complete event to read, and it cut the archive read short so the page
+  // came from the retained live suffix instead, passing over archived events (pi-fabric#2106).
+  describe("a log whose last line does not fit this store's tail window", () => {
+    const settled = (occurredAt: number) => ({ topic: FABRIC_PARTICIPANT_LIFECYCLE_TOPIC, kind: "pi.agent_settled",
+      from: sourceIdentity, data: { version: 1, event: "pi.agent_settled", source, occurredAt } });
+    // A subscription at sequence 0 and one matching event; `tail` then makes the last line too long for a 64 KiB store.
+    const pending = async (tail: (root: string) => Promise<void>, archive = false) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-lifecycle-"));
+      roots.push(root);
+      const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100, { stateBackend: "file" });
+      const delivered: FabricLifecycleEvent[] = [];
+      const broker = new LifecycleBroker(mesh, targetIdentity, participants(targetIdentity.id),
+        { enabled: true, pollMs: 20, maxReadEvents: 100 }, (_subscription, event) => { delivered.push(event); });
+      brokers.push(broker);
+      const { id } = await broker.subscribe({
+        from: source.id, events: ["pi.agent_settled"], to: targetIdentity.id,
+        delivery: "followUp", triggerTurn: false, once: false,
+      });
+      const cursor = () => (mesh.get(`topology/subscriptions/${id}`, { fresh: true })!.value as FabricLifecycleSubscription).afterSequence;
+      if (archive) {
+        const dir = path.join(root, "archive");
+        fs.mkdirSync(dir, { mode: 0o700 });
+        fs.writeFileSync(path.join(mesh.root, "event-archive.json"), JSON.stringify({ version: 1, dir }));
+      }
+      await tail(mesh.root);
+      // Wakes, as a lease renewal or a state commit starts them; nothing is appended meanwhile.
+      const drain = async () => {
+        broker.start();
+        for (let wake = 0; wake < 5; wake += 1) {
+          broker.resume();
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+      };
+      return { mesh, delivered, drain, cursor };
+    };
+    const wide = (root: string, options: { maxEventLogBytes?: number; retainedEventLogBytes?: number } = {}) =>
+      new MeshStore(root, 256 * 1024, 100, { stateBackend: "file", ...options });
+    const other = (bytes: number) => ({ topic: "ops.other", from: sourceIdentity, text: "x".repeat(bytes) });
+
+    it("delivers the event before a line longer than this store's limit", async () => {
+      let first: { id: string; sequence: number } | undefined;
+      const { mesh, delivered, drain } = await pending(async root => {
+        const writer = wide(root);
+        try {
+          first = await writer.publish(settled(1));
+          await writer.publish(other(72 * 1024));
+        } finally { writer.closeState(); }
+      });
+      try {
+        expect(mesh.read({ after: 0 }).map(event => event.sequence)).toEqual([first!.sequence]);
+        await drain();
+        expect(delivered.map(event => event.id)).toEqual([first!.id]);
+        // The long line is an appended event: the last sequence, though this store's reads pass over it.
+        expect(mesh.lastEventSequence()).toBe(first!.sequence + 1);
+      } finally { mesh.closeState(); }
+    });
+
+    it("delivers the event before a long torn append", async () => {
+      let first: { id: string; sequence: number } | undefined;
+      const { mesh, delivered, drain } = await pending(async root => {
+        const writer = wide(root);
+        try { first = await writer.publish(settled(1)); } finally { writer.closeState(); }
+        // A writer that died inside its append: most of a line, no newline.
+        fs.appendFileSync(path.join(root, "events.jsonl"),
+          `{"id":"torn","sequence":${first!.sequence + 1},"topic":"ops.other","text":"${"x".repeat(70 * 1024)}`);
+      });
+      try {
+        expect(mesh.read({ after: 0 }).map(event => event.sequence)).toEqual([first!.sequence]);
+        await drain();
+        expect(delivered.map(event => event.id)).toEqual([first!.id]);
+        expect(mesh.lastEventSequence()).toBe(first!.sequence);
+      } finally { mesh.closeState(); }
+    });
+
+    // A write cut at its last byte leaves a whole JSON line without its newline. Its publisher was
+    // told the publish failed, and the next publish truncates it: it is not an event.
+    it.each([["short", 0], ["longer than this store's limit", 72 * 1024]] as const)(
+      "neither delivers nor passes a %s last line that has no newline yet", async (_name, padding) => {
+        let first: { id: string; sequence: number } | undefined;
+        const { mesh, delivered, drain, cursor } = await pending(async root => {
+          const writer = wide(root);
+          try { first = await writer.publish(settled(1)); } finally { writer.closeState(); }
+          fs.appendFileSync(path.join(root, "events.jsonl"), JSON.stringify({ ...settled(2), id: "cut",
+            sequence: first!.sequence + 1, text: "x".repeat(padding), createdAt: Date.now() }));
+        });
+        try {
+          await drain();
+          expect(delivered.map(event => event.id)).toEqual([first!.id]);
+          expect(mesh.lastEventSequence()).toBe(first!.sequence);
+          expect(cursor()).toBe(first!.sequence);
+        } finally { mesh.closeState(); }
+      });
+
+    it("delivers an archived event that compaction took out of the live log", async () => {
+      let first: { id: string; sequence: number } | undefined;
+      const { mesh, delivered, drain } = await pending(async root => {
+        // The smallest live log a 256 KiB store keeps: 22 mid-size events push the first one out of it.
+        const writer = wide(root, { maxEventLogBytes: 288 * 1024, retainedEventLogBytes: 256 * 1024 + 1 });
+        try {
+          first = await writer.publish(settled(1));
+          for (let index = 0; index < 22; index += 1) await writer.publish(other(16_000));
+          await writer.publish(other(72 * 1024));
+        } finally { writer.closeState(); }
+      }, true);
+      try {
+        expect(mesh.oldestSequence(), "the live log no longer holds the first event").toBeGreaterThan(first!.sequence);
+        expect(mesh.read({ after: 0, limit: 1 }).map(event => event.id)).toEqual([first!.id]);
+        await drain();
+        expect(delivered.map(event => event.id)).toEqual([first!.id]);
+      } finally { mesh.closeState(); }
+    });
+  });
+
   // review/astra on #49: with the runtime read cache, a publisher's cached listing must not
   // hide a subscription another host created a moment ago; the event would be lost for good.
   it("delivers an event emitted right after another host subscribes, despite the read cache", async () => {

@@ -812,10 +812,46 @@ describe("MeshStore", () => {
     const reads = shortWindowReads(live, then, boundary);
     try {
       await expect(store.publish({ topic: "team.auth", from: identity, text: "after the repair" })).rejects.toMatchObject({ code });
-      await expect(store.sync()).rejects.toMatchObject({ code: meshSyncRefusedOnThisPlatform() ? "FABRIC_MESH_EVENTS_NOT_DURABLE" : code });
+      // The repair refuses to cut. The unlocked read has no answer when the file ends early; a read that throws is an error.
+      if (then === "ends") await expectSyncDurableOrRefused(store.sync(), { through: undefined });
+      else await expect(store.sync()).rejects.toMatchObject({ code: meshSyncRefusedOnThisPlatform() ? "FABRIC_MESH_EVENTS_NOT_DURABLE" : code });
     } finally { reads.restore(); }
     expect(reads.injected()).toBe(meshSyncRefusedOnThisPlatform() ? 1 : 2);
     expect(fs.readFileSync(live).equals(torn)).toBe(true);
+  });
+
+  // sync() reads the log without the lock. Another store's repair may cut the torn suffix in place
+  // between this reader's size sample and its read. Nothing is injected into the read: the hook only
+  // times a real truncate of the real file, to the offset the repair cuts at.
+  it.skipIf(meshSyncRefusedOnThisPlatform())("reports an unknown sequence when the log shrinks under a sync, and the reader keeps its cursor", async () => {
+    const { root, live, complete } = await cutLongAppend();
+    const store = new MeshStore(root, 1024, 100);
+    const inode = fs.statSync(live).ino;
+    const fstat = fs.fstatSync.bind(fs) as (...args: unknown[]) => fs.Stats;
+    let cuts = 0;
+    const sample = vi.spyOn(fs, "fstatSync").mockImplementation(((...args: unknown[]) => {
+      const stat = fstat(...args);
+      if (stat.ino === inode && stat.size > complete) { cuts++; fs.truncateSync(live, complete); }
+      return stat;
+    }) as typeof fs.fstatSync);
+    // A reader that moves its cursor only to `through`, as the sync contract says.
+    let cursor = 0;
+    const wake = async (): Promise<number[]> => {
+      const { through } = await store.sync();
+      if (through === undefined) return [];
+      const delivered = store.read({ after: cursor, limit: 100 }).filter(event => event.sequence <= through).map(event => event.sequence);
+      cursor = through;
+      return delivered;
+    };
+    try {
+      expect(await wake()).toEqual([]);
+      expect(cuts).toBe(1);
+      expect(cursor).toBe(0);
+      expect(fs.statSync(live).size).toBe(complete);
+      expect(await wake()).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+      expect(cursor).toBe(20);
+    } finally { sample.mockRestore(); }
+    expect(cuts).toBe(1);
   });
 
   it("invalidates cached state when another store replaces the file", async () => {

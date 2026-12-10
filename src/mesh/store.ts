@@ -893,11 +893,13 @@ export class MeshStore {
    * Callers must advance an event cursor only to `through`, never to latestSequence(): that
    * includes the reservation counter, which a publisher advances under `.lock` before it appends,
    * so a cursor past `through` could skip an event appended after the barrier (pi-fabric#894).
+   * `through` is undefined when that sequence is unknown: the log shrank while it was read (a
+   * repair cut a torn suffix in place). The barrier ran; keep the cursor where it is and sync again.
    */
-  async sync(budgetMs = 1_000): Promise<{ through: number }> {
+  async sync(budgetMs = 1_000): Promise<{ through: number | undefined }> {
     if (!Number.isFinite(budgetMs) || budgetMs < 0) throw new Error("Mesh sync budgetMs must be a finite number >= 0");
     const deadline = Date.now() + budgetMs;
-    let through: number;
+    let through: number | undefined;
     for (;;) {
       try { through = await this.#events.sync(); break; }
       catch (error) {

@@ -129,11 +129,12 @@ const EVENT_READ_CHUNK_BYTES = 64 * 1024;
 /** First read of the live log's last line (see #readLastEventSequence). */
 const LAST_LINE_PROBE_BYTES = 16 * 1024;
 
+const EVENT_LOG_SHORT_READ = "FABRIC_MESH_EVENT_LOG_SHORT_READ";
 /** A window at the live log's end could not be read in full: the file ended before it, so its
  * size moved after it was sampled. Nothing is concluded from such a window, and nothing is cut. */
 const eventLogShortRead = (): Error => Object.assign(
   new Error("Mesh event log ended before a sampled window could be read; nothing was truncated"),
-  { code: "FABRIC_MESH_EVENT_LOG_SHORT_READ" });
+  { code: EVENT_LOG_SHORT_READ });
 // Line ends remembered from recent read({ after }) scans: enough for every reader near the log head.
 const READ_HINT_LINES = 128;
 const CURSOR_OFFSET_BASE = 2 ** 32;
@@ -489,13 +490,15 @@ export class EventLog {
    * when the barrier was requested, read before its fsync starts, so the fsync covers that line and
    * every line before it. Never the reservation counter (latestSequence): a publisher advances that
    * under `.lock` before it appends, so a reserved sequence may not be in the log yet
-   * (pi-fabric#894). Zero when the live log holds no complete event.
+   * (pi-fabric#894). Zero when the live log holds no complete event. Undefined when that sequence
+   * is unknown: the log shrank under this unlocked read (a repair cut a torn suffix in place). The
+   * barrier still runs; a caller keeps its cursor and asks again.
    *
    * Fails closed with MeshEventsNotDurableError on a platform with no namespace barrier (win32),
    * before any I/O: neither the live log's renames nor the archive's new segments can be confirmed
    * there (pi-fabric#894 CODE_REVIEW), so no claim is made, even for an empty root.
    */
-  async sync(): Promise<number> {
+  async sync(): Promise<number | undefined> {
     requireNamespaceBarrier(meshEventsNotDurable);
     if (!fs.existsSync(this.#eventsPath)) return 0;
     // Sample first, then queue the barrier: a queued barrier has not started (it runs in a later
@@ -1246,7 +1249,11 @@ export class EventLog {
         const head = this.latestCursor(cost);
         // Lastless recovery is deliberately stricter than ordinary sequence reconciliation:
         // only complete committed lines authorize archive visibility, never reservations.
-        return head.last?.sequence ?? this.#readCommittedSequence(cost);
+        if (head.last) return head.last.sequence;
+        // A recovery page is complete or it is an error: there is no page for an unknown horizon.
+        const committed = this.#readCommittedSequence(cost);
+        if (committed === undefined) throw eventLogShortRead();
+        return committed;
       },
       generation: cost => this.#readGeneration(cost),
       hint: (after, generation, inode) => {
@@ -1964,19 +1971,25 @@ export class EventLog {
    * The highest committed sequence: the last parsable line that ends in a newline. A line without
    * its newline is an append in progress (or one a crash cut, which repair truncates), and the
    * reservation counter is never read. Zero without a complete event line (smarty-dev#9313).
+   *
+   * Undefined when the sequence is unknown: the file ended before a sampled window could be read.
+   * This read holds no lock, so a repair may cut a torn suffix in place between the size sample
+   * and the read. That is an ordinary race, not a fault, and not zero either: zero says the log
+   * has no complete event. A caller makes no progress on unknown and reads again.
    */
-  #readCommittedSequence(cost?: RecoveryReadCost): number {
+  #readCommittedSequence(cost?: RecoveryReadCost): number | undefined {
     let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       if (size === 0) return 0;
       const complete = this.#completeEnd(descriptor, size, cost);
-      if (complete === undefined) throw eventLogShortRead();
+      if (complete === undefined) return undefined;
       if (complete === 0) return 0;
       return this.#lastSequenceIn(descriptor, complete, Math.min(complete, this.maxEventBytes + 2), true, cost) ?? 0;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return 0;
+      if (errorCode(error) === EVENT_LOG_SHORT_READ) return undefined;
       throw error;
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);

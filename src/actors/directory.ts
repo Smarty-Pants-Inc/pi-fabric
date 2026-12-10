@@ -92,9 +92,8 @@ export class ActorDirectory extends ActorManager {
       ? new SessionActorOrphans(base[2], base[1], options.claimResidency === "durable" ? undefined : base[0], roots.project, options.lineageAlive) : undefined;
   }
 
-  #isPrimary(id: string, readOwnership?: ActorListOwnershipRead): boolean {
+  #isPrimary(id: string, actors = this.#localActors()): boolean {
     // Foreign terminal records are observational only, never mutation/removal targets.
-    const actors = this.#localActors(readOwnership);
     const exact = actors.find((actor) => actor.id === id);
     if (exact) return exact.scope === this.#defaultScope;
     let matches = actors.filter((actor) => actor.id.startsWith(id) || actor.name === id);
@@ -187,19 +186,23 @@ export class ActorDirectory extends ActorManager {
     this.#orphanRetirements.add(pending);
     return pending;
   }
-  override list(readOwnership?: ActorListOwnershipRead): FabricActorInfo[] {
+  override list(): FabricActorInfo[] {
+    return this.#withSessionOrphans(this.#localActors());
+  }
+
+  #withSessionOrphans(localActors: readonly FabricActorInfo[]): FabricActorInfo[] {
     // UI snapshots observe known registries; explicit/maintenance reconciliation discovers foreign roots.
-    const actors = new Map(this.#localActors(readOwnership).map(actor => [actor.id, actor]));
+    const actors = new Map(localActors.map(actor => [actor.id, actor]));
     for (const orphan of this.#sessionOrphans?.list({ discover: false }) ?? []) actors.set(orphan.id, orphan);
     return [...actors.values()];
   }
 
-  /** One synchronous UI observation, shared by both registry scopes and detail lookups. */
+  /** One synchronous UI observation: details route against the listed scopes, not a relist. */
   observeForUi() {
-    const readOwnership = this.listOwnershipRead();
+    const localActors = this.#localActors(this.listOwnershipRead());
     return {
-      list: () => this.list(readOwnership),
-      details: (id: string, limit: number) => this.#isPrimary(id, readOwnership)
+      list: () => this.#withSessionOrphans(localActors),
+      details: (id: string, limit: number) => this.#isPrimary(id, localActors)
         ? { instructions: super.instructions(id), recentMessages: super.messages(id, limit) }
         : { instructions: this.#secondary.instructions(id), recentMessages: this.#secondary.messages(id, limit) },
     };

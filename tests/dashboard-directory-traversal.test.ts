@@ -6,6 +6,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, vi } from "vitest";
 import { FabricActivityStore } from "../src/activity/store.js";
 import { ActorDirectory } from "../src/actors/directory.js";
+import { ActorManager } from "../src/actors/manager.js";
 import { ActorRegistryStore } from "../src/actors/registry-store.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -208,9 +209,11 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
     for (const marker of markers) fs.unlinkSync(marker);
     const gets = vi.spyOn(directory, "get");
     const lists = vi.mocked(directory.list);
+    const registryLists = vi.spyOn(ActorManager.prototype, "list");
     const refresh = (runId: string) => {
       gets.mockClear();
       lists.mockClear();
+      registryLists.mockClear();
       activity.start(runId);
       vi.advanceTimersByTime(1000);
       expect(lists.mock.calls.filter(([options]) => options?.background)).toHaveLength(1);
@@ -219,22 +222,31 @@ it("takes one fresh ownership snapshot for both actor scopes in a scheduled UI r
       return {
         freshGets: gets.mock.calls.filter(([, , options]) => options?.fresh).length,
         freshLists: lists.mock.calls.filter(([options]) => options?.fresh).length,
+        registryLists: registryLists.mock.calls.length,
       };
     };
-    expect(refresh("forget"), `${markers.length} cleanup rows, ${rows.length} fleet hosts`).toEqual({ freshGets: 0, freshLists: 1 });
+    const forgotten = refresh("forget");
     expect(actors.list().filter(actor => actor.removal)).toEqual([]);
 
-    // A missing marker alone cannot discard a locally owned obligation. It stays
-    // in the manager's list during detail lookups, which must share the same read.
-    const id = actorId(20);
-    const marker = cleanupMarker(scopes.project, id);
-    const participant = key("topology/participants/", id);
-    writeParticipantFile(root, { key: participant, value: { ...rows[0]!, id, kind: "actor", name: "retained" },
-      version: 1, updatedAt: NOW, updatedBy: self });
-    expect(actors.list().find(actor => actor.id === id)?.removal).toBeDefined();
-    fs.unlinkSync(marker);
-    expect(refresh("retain")).toEqual({ freshGets: 0, freshLists: 1 });
-    expect(actors.cleanupObligation(id)).toBeDefined();
+    // Owned obligations survive the initial list with their markers gone. The old
+    // per-actor instructions/messages routing would then check them again on every relist.
+    const retained = Object.values(scopes).map((actorRoot, index) => {
+      const id = actorId(20 + index);
+      const marker = cleanupMarker(actorRoot, id);
+      writeParticipantFile(root, { key: key("topology/participants/", id),
+        value: { ...rows[0]!, id, kind: "actor", name: `retained-${index}` },
+        version: 1, updatedAt: NOW, updatedBy: self });
+      return { id, marker };
+    });
+    expect(actors.list().filter(actor => actor.removal).map(actor => actor.id)).toEqual(retained.map(({ id }) => id));
+    for (const { marker } of retained) fs.unlinkSync(marker);
+    const kept = refresh("retain");
+    for (const { id } of retained) expect(actors.cleanupObligation(id)).toBeDefined();
+    const oneObservation = { freshGets: 0, freshLists: 1, registryLists: 2 };
+    expect({ forgotten, kept }, `${markers.length} settled + ${retained.length} retained obligations, ${rows.length} fleet hosts`)
+      .toEqual({ forgotten: oneObservation, kept: oneObservation });
+
+    const { id } = retained[0]!;
     gets.mockClear();
     expect(actors.owns(id)).toBe(true);
     expect(gets).toHaveBeenCalledWith(id, undefined, { fresh: true });

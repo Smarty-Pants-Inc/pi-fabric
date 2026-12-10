@@ -1140,8 +1140,16 @@ export class FabricRuntimeState {
     // NATS consumers stay closed until native recovery and source publication commit.
     this.#meshActivationReady = () => meshActivationReady && live.current() &&
       (!transport || natsPublicationReady && participants.canConsumeMesh());
+    // One activation per epoch. Each run registers its own inbox activation and attaches a drain
+    // fenced on it, so an overlapping second run would leave the superseded fence attached last
+    // and refuse every control delivery. A concurrent caller joins the running attempt; a settled
+    // attempt clears, so the existing heartbeat/publication retry can run after a failure.
+    let meshActivation: Promise<void> | undefined;
     const initializeMeshActivation = async (): Promise<void> => {
       if (meshActivationReady) return;
+      await (meshActivation ??= activateMesh().finally(() => { meshActivation = undefined; }));
+    };
+    const activateMesh = async (): Promise<void> => {
       if (!live.current()) throw new Error("Pi Fabric mesh activation lifecycle retired");
       let inboxActivation: string | undefined;
       if (meshConfig.enabled && mainAgent.local) {

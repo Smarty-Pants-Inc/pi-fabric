@@ -64,6 +64,10 @@ const perRecord = async (store: MeshStore, presence: BridgePresence, now: number
   }
   for (const host of presence.hosts) {
     const { record, expiresAt, observedAt } = host;
+    // A sample of the source renewal already on disk, translating to the same deadline, keeps the file.
+    const held = readHostLeases(store.root).get(record.id);
+    if (observedAt !== undefined && held?.mirror && held.mirror.sourceUpdatedAt === record.updatedAt &&
+      held.mirror.sourceExpiresAt === expiresAt && Math.abs(held.expiresAt - until(host)) < 1_000) continue;
     // Mirror leases carry the origin's incarnation (L2b owner review: owner-matched unlease).
     // Only sampled origins carry the required-evidence marker and this link's source observation.
     writeHostLease(store.root, { id: record.id, rootId: record.rootId, identityId: record.identity.id, startedAt: record.startedAt,
@@ -128,7 +132,7 @@ describe("one presence transaction (smarty-dev#3752)", () => {
       lease.mirror?.remoteHost === "forge" && lease.mirror.observedAt === now)).toHaveLength(250);
     now += 1;
     presence.participants = presence.participants.map(p => ({ ...p, status: "running", updatedAt: now }));
-    // Each pass is a new source observation, even with unchanged host leases.
+    // Each pass is a new source observation; a host lease its owner did not renew keeps its mirror lease file.
     presence.hosts = presence.hosts.map(host => ({ ...host, observedAt: now }));
     probe.reset();
     await side.mirror(presence);

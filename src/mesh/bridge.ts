@@ -126,6 +126,8 @@ const LOCK_RETRY_MAX_MS = 2_000;
 const BRIDGE_NOTIFICATION_WINDOW_MS = LOCK_RETRY_MIN_MS;
 /** Bound full observer scans, independently of the leading-edge/100 ms event wakes. */
 const BRIDGE_SCAN_WINDOW_MS = 1_000;
+/** Two samples of ONE source renewal translate to the same deadline, give or take transport jitter. */
+const MIRROR_DEADLINE_JITTER_MS = 1_000;
 // A WAL-cap refusal (FABRIC_MESH_STATE_WAL_CAP) can last until the operator rolls back: log it at most once a minute.
 const WAL_CAP_LOG_MS = 60_000;
 // A capped WAL stays capped until a reader lets go or the operator rolls back: back off 1 s doubling to 30 s,
@@ -2719,9 +2721,21 @@ export class StoreBridgeSide implements BridgeSide {
       { seen: lease.historySeenFloor },
       ...(onDisk?.rootId === lease.rootId ? [{ tokens: onDisk.bridgeSupersededTokens, seen: onDisk.bridgeSupersededTokenSeen }] : []),
     ]);
+    // Every pass samples every source lease again, whether or not its owner renewed it. A sample of the
+    // renewal already on disk moves only the two observation stamps: the deadline it translates to is the
+    // one on disk. Replacing the file for that grants nothing, and each replace wakes every Main on this
+    // host. Keep the disk lease until the source renews, dies, the deadline moves, or this bridge process
+    // changes. The history repair below still runs.
+    const diskSample = onDisk?.mirror;
+    const sameSourceRenewal = sample !== undefined && diskSample !== undefined && onDisk !== undefined &&
+      diskSample.remoteHost === sample.remoteHost && onDisk.updatedAt === lease.updatedAt &&
+      diskSample.sourceUpdatedAt === sample.sourceUpdatedAt && diskSample.sourceExpiresAt === sample.sourceExpiresAt &&
+      diskSample.sourceExpiresAt > diskSample.sourceObservedAt && sample.sourceExpiresAt > sample.sourceObservedAt &&
+      Math.abs(onDisk.expiresAt - lease.expiresAt) < MIRROR_DEADLINE_JITTER_MS &&
+      JSON.stringify(diskSample.bridgeProcess) === JSON.stringify(sample.bridgeProcess);
     const keepDiskLease = sameIncarnation && onDisk && (
       (replay && (onDisk.mirror?.observedAt ?? onDisk.expiresAt) >= (sample?.observedAt ?? lease.expiresAt)) ||
-      (sample ? (onDisk.mirror?.observedAt ?? -Infinity) >= sample.observedAt ||
+      (sample ? (onDisk.mirror?.observedAt ?? -Infinity) >= sample.observedAt || sameSourceRenewal ||
         (onDisk.mirror?.sourceObservedAt === sample.sourceObservedAt &&
           onDisk.mirror.sourceUpdatedAt === sample.sourceUpdatedAt && onDisk.mirror.sourceExpiresAt === sample.sourceExpiresAt)
         // An older unsampled effect must retain the disk lease's whole sample, not just

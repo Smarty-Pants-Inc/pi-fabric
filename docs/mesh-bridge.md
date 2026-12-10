@@ -61,7 +61,10 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   the same keys, with `remoteHost: <side name>` and the source identity as `updatedBy`. A mirrored
   lease carries the native renewal and expiry plus the source clock at which they were read
   (`mirror.sourceUpdatedAt`, `sourceExpiresAt`, `sourceObservedAt`). Its local `observedAt` is
-  captured before the mirror's dispatch/write wait, not when a delayed write committed. Source lease
+  captured before the mirror's dispatch/write wait, not when a delayed write committed. A pass that
+  samples a native renewal already on disk, translating to the same deadline (within 1 s), leaves
+  the lease file as it is: the file is replaced when the native lease renews, its translated
+  deadline moves or the bridge process changes, not on every pass. Source lease
   age is judged on the source clock; bridge freshness lasts 15 s on the receiving clock. A
   root is lease-stale only when that host's bridge observation is fresh and its sampled native
   lease is old: routing refuses it immediately, naming that remote host, without waiting or

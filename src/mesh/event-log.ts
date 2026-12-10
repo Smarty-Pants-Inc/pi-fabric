@@ -128,6 +128,13 @@ const EVENT_READ_PAGE_BYTES = 4 * 1024 * 1024;
 const EVENT_READ_CHUNK_BYTES = 64 * 1024;
 /** First read of the live log's last line (see #readLastEventSequence). */
 const LAST_LINE_PROBE_BYTES = 16 * 1024;
+
+const EVENT_LOG_SHORT_READ = "FABRIC_MESH_EVENT_LOG_SHORT_READ";
+/** A window at the live log's end could not be read in full: the file ended before it, so its
+ * size moved after it was sampled. Nothing is concluded from such a window, and nothing is cut. */
+const eventLogShortRead = (): Error => Object.assign(
+  new Error("Mesh event log ended before a sampled window could be read; nothing was truncated"),
+  { code: EVENT_LOG_SHORT_READ });
 // Line ends remembered from recent read({ after }) scans: enough for every reader near the log head.
 const READ_HINT_LINES = 128;
 const CURSOR_OFFSET_BASE = 2 ** 32;
@@ -483,13 +490,15 @@ export class EventLog {
    * when the barrier was requested, read before its fsync starts, so the fsync covers that line and
    * every line before it. Never the reservation counter (latestSequence): a publisher advances that
    * under `.lock` before it appends, so a reserved sequence may not be in the log yet
-   * (pi-fabric#894). Zero when the live log holds no complete event.
+   * (pi-fabric#894). Zero when the live log holds no complete event. Undefined when that sequence
+   * is unknown: the log shrank under this unlocked read (a repair cut a torn suffix in place). The
+   * barrier still runs; a caller keeps its cursor and asks again.
    *
    * Fails closed with MeshEventsNotDurableError on a platform with no namespace barrier (win32),
    * before any I/O: neither the live log's renames nor the archive's new segments can be confirmed
    * there (pi-fabric#894 CODE_REVIEW), so no claim is made, even for an empty root.
    */
-  async sync(): Promise<number> {
+  async sync(): Promise<number | undefined> {
     requireNamespaceBarrier(meshEventsNotDurable);
     if (!fs.existsSync(this.#eventsPath)) return 0;
     // Sample first, then queue the barrier: a queued barrier has not started (it runs in a later
@@ -1240,7 +1249,11 @@ export class EventLog {
         const head = this.latestCursor(cost);
         // Lastless recovery is deliberately stricter than ordinary sequence reconciliation:
         // only complete committed lines authorize archive visibility, never reservations.
-        return head.last?.sequence ?? this.#readCommittedSequence(cost);
+        if (head.last) return head.last.sequence;
+        // A recovery page is complete or it is an error: there is no page for an unknown horizon.
+        const committed = this.#readCommittedSequence(cost);
+        if (committed === undefined) throw eventLogShortRead();
+        return committed;
       },
       generation: cost => this.#readGeneration(cost),
       hint: (after, generation, inode) => {
@@ -1909,15 +1922,14 @@ export class EventLog {
       const size = fs.fstatSync(descriptor).size;
       if (size === 0) return;
       const lastByte = Buffer.allocUnsafe(1);
-      fs.readSync(descriptor, lastByte, 0, 1, size - 1);
+      if (this.#readProbe(descriptor, lastByte, size - 1) !== 1) throw eventLogShortRead();
       if (lastByte[0] === 0x0a) return;
-      const readBytes = Math.min(size, this.maxEventBytes + 1);
-      const tail = Buffer.allocUnsafe(readBytes);
-      fs.readSync(descriptor, tail, 0, readBytes, size - readBytes);
-      const newline = tail.lastIndexOf(0x0a);
+      // An end that could not be read is not an end to cut at, and not a tail to append behind.
+      const complete = this.#completeEnd(descriptor, size);
+      if (complete === undefined) throw eventLogShortRead();
       capacityHeadroom?.invalidate();
       consumeInitialMeshLockAdmission(this.root);
-      fs.ftruncateSync(descriptor, newline >= 0 ? size - readBytes + newline + 1 : 0);
+      fs.ftruncateSync(descriptor, complete);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
     } finally {
@@ -1959,34 +1971,64 @@ export class EventLog {
    * The highest committed sequence: the last parsable line that ends in a newline. A line without
    * its newline is an append in progress (or one a crash cut, which repair truncates), and the
    * reservation counter is never read. Zero without a complete event line (smarty-dev#9313).
+   *
+   * Undefined when the sequence is unknown: the file ended before a sampled window could be read.
+   * This read holds no lock, so a repair may cut a torn suffix in place between the size sample
+   * and the read. That is an ordinary race, not a fault, and not zero either: zero says the log
+   * has no complete event. A caller makes no progress on unknown and reads again.
    */
-  #readCommittedSequence(cost?: RecoveryReadCost): number {
+  #readCommittedSequence(cost?: RecoveryReadCost): number | undefined {
     let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       if (size === 0) return 0;
-      const window = Math.min(size, this.maxEventBytes + 1);
-      const tail = Buffer.allocUnsafe(window);
-      this.#readProbe(descriptor, tail, size - window, cost);
-      const newline = tail.lastIndexOf(0x0a);
-      if (newline < 0) return 0;
-      const complete = size - window + newline + 1;
+      const complete = this.#completeEnd(descriptor, size, cost);
+      if (complete === undefined) return undefined;
+      if (complete === 0) return 0;
       return this.#lastSequenceIn(descriptor, complete, Math.min(complete, this.maxEventBytes + 2), true, cost) ?? 0;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return 0;
+      if (errorCode(error) === EVENT_LOG_SHORT_READ) return undefined;
       throw error;
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
     }
   }
 
-  /** Recovery probes count readSync attempts/returned bytes once; readFile's internals are not probes. */
+  /**
+   * The offset just after the file's last newline: where its last complete line ends. Bytes after
+   * it are an append in progress or one a crash cut, and such a cut line can be longer than this
+   * store's maxEventBytes (a store with a larger limit wrote it). So a window without a newline
+   * is not a log without a complete line: step back a window at a time. Zero only when the whole
+   * file holds no newline. Undefined when a window could not be read in full: only bytes read
+   * from the file are searched, so an unread window says nothing about where a line ends.
+   */
+  #completeEnd(descriptor: number, size: number, cost?: RecoveryReadCost): number | undefined {
+    for (let end = size; end > 0;) {
+      const tail = Buffer.allocUnsafe(Math.min(end, this.maxEventBytes + 1));
+      if (this.#readProbe(descriptor, tail, end - tail.length, cost) !== tail.length) return undefined;
+      const newline = tail.lastIndexOf(0x0a);
+      if (newline >= 0) return end - tail.length + newline + 1;
+      end -= tail.length;
+    }
+    return 0;
+  }
+
+  /** Fills `bytes` from `position` and returns the bytes read. One readSync may return fewer bytes
+   * than asked, so this reads on from where it stopped; fewer than `bytes.length` only when the
+   * file ends first, and the rest of the buffer is then not file content. Recovery probes count
+   * readSync attempts/returned bytes once; readFile's internals are not probes. */
   #readProbe(descriptor: number, bytes: Buffer, position: number, cost?: RecoveryReadCost): number {
-    if (cost) cost.probeReadCalls++;
-    const count = fs.readSync(descriptor, bytes, 0, bytes.length, position);
-    if (cost) cost.probeReadBytes += count;
-    return count;
+    let filled = 0;
+    while (filled < bytes.length) {
+      if (cost) cost.probeReadCalls++;
+      const count = fs.readSync(descriptor, bytes, filled, bytes.length - filled, position + filled);
+      if (!(count > 0)) break;
+      if (cost) cost.probeReadBytes += count;
+      filled += count;
+    }
+    return filled;
   }
 
   /** The last parsable sequence among the complete lines of the file's last `bytes`, last line
@@ -1996,7 +2038,7 @@ export class EventLog {
    * first segment, which may be a cut line: undefined sends the caller to a wider window. */
   #lastSequenceIn(descriptor: number, size: number, bytes: number, whole: boolean, cost?: RecoveryReadCost): number | undefined {
     const tail = Buffer.allocUnsafe(bytes);
-    this.#readProbe(descriptor, tail, size - bytes, cost);
+    if (this.#readProbe(descriptor, tail, size - bytes, cost) !== bytes) throw eventLogShortRead();
     for (let end = tail.lastIndexOf(0x0a); end > 0;) {
       const newline = tail.lastIndexOf(0x0a, end - 1);
       if (newline < 0 && !whole) return undefined;

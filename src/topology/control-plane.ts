@@ -3376,7 +3376,10 @@ export class FabricControlPlane {
   async #cleanupSeen(now: number): Promise<void> {
     // Read inside the owned drain so a state outage uses its bounded retry, not
     // an unhandled scheduling error. No shared records means no cleanup timer.
-    this.#legacySeenPending = this.mesh.listAll(CONTROL_SEEN_PREFIX).length > 0;
+    // Records already known keep that timer until the sweep below recounts them. Reading them
+    // again here copied every shared record on every drain, including drains for events
+    // addressed to other hosts, only to learn that the set was still not empty.
+    if (!this.#legacySeenPending) this.#legacySeenPending = this.mesh.listAll(CONTROL_SEEN_PREFIX).length > 0;
     if (now - this.#seenCleanupAt < this.#ackTimeoutMs) return;
     this.#seenCleanupAt = now;
     // A restarting owner replays the retained log from its start, so a record stays while its

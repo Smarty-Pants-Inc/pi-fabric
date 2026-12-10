@@ -107,6 +107,46 @@ describe("control plane idle wakes", () => {
     expect(ownerTail).toHaveBeenCalled(); // woken by the event-log notification, not a timer
   });
 
+  it("drains events addressed to another host without re-reading known shared claims, then still runs its own command once", async () => {
+    const root = meshRoot();
+    const store = new MeshStore(root, 64 * 1024, 1_000);
+    const other = identity("host:other");
+    await store.writeBatch({ identity: other, ops: Array.from({ length: 50 }, (_, n) => ({ kind: "put" as const,
+      key: `topology/control-seen/retained-${n}`, value: {
+        format: 1, hostId: "host:other", commandId: `retained-${n}`, targetId: "agent:other", expiresAt: Date.now() + 3_600_000,
+      } })) });
+    // An 80 ms cleanup throttle: the waits below put every drain past it.
+    const owner = plane(root, "host:owner", { pollMs: 20, acknowledgementTimeoutMs: 80 });
+    const sharedClaimReads = vi.spyOn(owner.mesh, "listAll");
+    const tail = vi.spyOn(owner.mesh, "tail");
+    const handler = vi.fn(() => ({ accepted: true, messageId: "m1" }));
+    owner.start(handler);
+    // The start drain learns once that shared claims exist; that arms their sweep deadline.
+    await vi.waitFor(() => expect(sharedClaimReads).toHaveBeenCalledWith("topology/control-seen/"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    sharedClaimReads.mockClear();
+    for (let n = 0; n < 3; n++) {
+      const drains = tail.mock.calls.length;
+      await store.publish({ topic: "fabric.control.command", from: other, to: "host:other", data: { commandId: `foreign-${n}` } });
+      await vi.waitFor(() => expect(tail.mock.calls.length).toBeGreaterThan(drains));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    expect(sharedClaimReads.mock.calls.filter(([prefix]) => prefix === "topology/control-seen/")).toEqual([]);
+    expect(handler).not.toHaveBeenCalled();
+    // Dedupe is unchanged: the owner's own command is claimed and handled exactly once.
+    const sender = plane(root, "host:sender", { pollMs: 20, acknowledgementTimeoutMs: 5_000 });
+    sender.start(() => ({ accepted: false }));
+    await expect(sender.request("host:owner", "agent:target", "steer", { message: "hi", ownerIncarnation: owner.incarnation }, "host:owner"))
+      .resolves.toMatchObject({ acknowledged: true, messageId: "m1" });
+    const command = commands(owner).find((event) => event.to === "host:owner")!;
+    await store.publish({ topic: command.topic, kind: command.kind, from: command.from, to: "host:owner", data: command.data });
+    // The redelivered copy is answered from the saved outcome, not handled again.
+    await vi.waitFor(() => expect(store.read({ topic: "fabric.control.ack", limit: 100 })
+      .map((event) => (event.data as { messageId?: string }).messageId)).toEqual(["m1", "m1"]));
+    expect(handler).toHaveBeenCalledOnce();
+    expect(store.listAll("topology/control-seen/").filter((entry) => (entry.value as { hostId?: string }).hostId === "host:owner")).toHaveLength(1);
+  });
+
   it("drains its own publish without any watcher, and warns once truthfully on the inotify limit", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(fs, "watch").mockImplementation(() => { throw watchLimit(); });

@@ -40,6 +40,12 @@ const DRAIN_RETRY_MAX_MS = 30_000;
 const WATCH_REARM_BASE_MS = 1_000;
 const WATCH_REARM_MAX_MS = 60_000;
 const WATCH_REARM_ATTEMPTS = 6;
+/**
+ * A file-state commit is announced by its rename; the writer appends the read journal after it. A drain
+ * in the same tick finds no delta yet and parses the whole state instead, so a wake that only a commit
+ * caused waits this long first. The read stays exact either way; only its cost depends on the wait.
+ */
+const STATE_COMMIT_SETTLE_MS = 10;
 
 export class LifecycleBroker {
   readonly #backgroundPoll = new MeshBackgroundRetry("lifecycle cursor poll")
@@ -88,6 +94,14 @@ export class LifecycleBroker {
   readonly #delivered = new Map<string, { entry: MeshStateEntry; subscription: FabricLifecycleSubscription }>();
   /** Complete prefix selection and its conservative SQLite witness; never delivery/ownership authority. */
   #selection: { revision: string; entries: readonly Readonly<MeshStateEntry>[] } | undefined;
+  /**
+   * What the last complete drain left for a presence notification to change: the state stamp it read
+   * at (and whether that state is the journalled file), the passed-over targets this host did not
+   * publish, and whether a subscription with unread events found no live local target.
+   * Undefined (no complete drain) means every notification drains.
+   */
+  #settled: { stateStamp: string | undefined; journalled: boolean; unpublished: ReadonlySet<string>; awaitsTarget: boolean } | undefined;
+  #commitTimer: NodeJS.Timeout | undefined;
 
   constructor(
     readonly mesh: MeshStore,
@@ -117,9 +131,10 @@ export class LifecycleBroker {
   #armWatch(): void {
     if (this.#closed || this.#stopWatch) return;
     try {
-      this.#stopWatch = watchBridgeStore(this.mesh.root, () => {
+      this.#stopWatch = watchBridgeStore(this.mesh.root, (kind) => {
         this.#rearmAttempts = 0; // a delivered notification proves the watch works
-        this.#wake();
+        if (kind !== "presence") this.#wake();
+        else this.#presenceChanged();
       }, (error) => this.#watchFailed(error));
     } catch (error) {
       this.#watchFailed(error);
@@ -159,6 +174,27 @@ export class LifecycleBroker {
   #wake(): void {
     this.#dirty = true;
     this.#schedulePoll();
+  }
+
+  // "presence" is every lease, participant and state write of every process on the mesh: hundreds a
+  // second on a busy host, nearly all of them other hosts' heartbeats. After a complete drain such a
+  // write can change the next drain's result only through unserved work, a passed-over target this
+  // host has begun to publish, the record of a target that unread events wait for, or a state commit.
+  // The first three drain at once, as does anything unknown; a commit alone drains after its journal.
+  // New events always arrive as "events".
+  #presenceChanged(): void {
+    const settled = this.#settled;
+    if (this.#dirty || !settled || settled.awaitsTarget) return this.#wake();
+    for (const id of settled.unpublished) if (this.participants.publishes?.(id) !== false) return this.#wake();
+    if (this.#commitTimer) return; // a commit is already waiting for its drain
+    const stateStamp = this.mesh.stateStamp();
+    if (stateStamp !== undefined && stateStamp === settled.stateStamp) return;
+    if (!settled.journalled) return this.#wake();
+    this.#commitTimer = setTimeout(() => {
+      this.#commitTimer = undefined;
+      this.#wake();
+    }, STATE_COMMIT_SETTLE_MS);
+    this.#commitTimer.unref?.();
   }
 
   publish(
@@ -343,6 +379,8 @@ export class LifecycleBroker {
     this.#rearmTimer = undefined;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = undefined;
+    clearTimeout(this.#commitTimer);
+    this.#commitTimer = undefined;
     await this.#backgroundPublish.close();
     await this.#publishTail;
     await this.#polling?.catch(() => undefined);
@@ -430,6 +468,8 @@ export class LifecycleBroker {
     // Capture BEFORE proof/listing: stamping after either could skip a concurrent prefix write.
     // A cheap key/version feed proof avoids both SQL value reads and filtering the entire mesh
     // array for unrelated commits. False/unknown/gap falls back to the backend's delta snapshot.
+    this.#settled = undefined;
+    const stateStamp = this.mesh.stateStamp();
     const revision = this.mesh.stateRevision?.();
     const cached = this.#selection;
     let selected: readonly Readonly<MeshStateEntry>[];
@@ -447,6 +487,8 @@ export class LifecycleBroker {
     // need not change state. Handlers may mutate their copy, never this retained selection.
     const entries = selected.map((entry) => structuredClone(entry));
     const listed = new Set<string>();
+    const unpublished = new Set<string>();
+    let awaitsTarget = false;
     let latestSequence: number | undefined;
     // One directory rebuild serves every subscription in this cycle that still
     // needs a target lookup (upstream ee2b27b85).
@@ -465,20 +507,21 @@ export class LifecycleBroker {
       // memory) and caught-up subscriptions before the directory read: that read parses every
       // participant and host record, and ran for every subscription on every poll of every
       // host, about a quarter of a core per idle Pi on the fleet mesh (smarty-dev#557).
-      if (this.participants.publishes?.(subscription.to) === false) continue;
+      if (this.participants.publishes?.(subscription.to) === false) { unpublished.add(subscription.to); continue; }
       latestSequence ??= this.mesh.latestSequence();
       if (latestSequence <= this.#cursor(subscription)) continue;
       directory ??= new Map(
         this.participants.list({ scope: "project" }).map((record) => [record.id, record]),
       );
       const target = directory.get(subscription.to) ?? this.participants.get(subscription.to);
-      if (!target || target.stale || !target.local) continue;
+      if (!target || target.stale || !target.local) { awaitsTarget = true; continue; }
       if (this.#paused) return;
       await this.#drainSubscription(entry, subscription);
       if (this.#paused) return;
     }
     if (this.#paused) return;
     for (const id of this.#unsaved.keys()) if (!listed.has(id)) this.#unsaved.delete(id);
+    this.#settled = { stateStamp, journalled: revision === undefined, unpublished, awaitsTarget };
   }
 
   #cursor(subscription: FabricLifecycleSubscription): number {

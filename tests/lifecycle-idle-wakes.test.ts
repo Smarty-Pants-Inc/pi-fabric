@@ -225,7 +225,8 @@ describe("LifecycleBroker wakes", () => {
       return unchanged;
     });
     restores.push(() => proofs.mockRestore());
-    fake.root(mesh.root).callback("change", "state.db-wal");
+    // An event notification: a state notification with no commit behind it no longer drains.
+    fake.root(mesh.root).callback("change", "events.jsonl");
     await flush();
     expect(concurrent).toBeDefined();
     await concurrent;
@@ -304,6 +305,96 @@ describe("LifecycleBroker wakes", () => {
     broker.resume();
     await flush();
     expect(delivered.map(event => event.occurredAt)).toEqual([13, 14]);
+  });
+
+  it("does not drain for lease or participant writes that cannot change a settled drain", async () => {
+    const fake = fakeWatch();
+    const delivered: FabricLifecycleEvent[] = [];
+    const { mesh, broker, settle } = await setup((event) => { delivered.push(event); });
+    const selections = vi.spyOn(mesh, "listAllShared");
+    restores.push(() => selections.mockRestore());
+    broker.start();
+    await flush();
+    const presence = async (count: number) => {
+      for (let index = 0; index < count; index++) fake.root(mesh.root).callback("rename", index % 2 ? "participants" : "host-leases");
+      await flush();
+    };
+    await presence(50);                                                // other hosts' heartbeats
+    expect(selections).toHaveBeenCalledTimes(1);                       // the drain at start, only
+    await settle(31);
+    fake.root(mesh.root).callback("change", "events.jsonl");
+    await flush();
+    expect(delivered.map((event) => event.occurredAt)).toEqual([31]);
+    await presence(1);                                                 // the delivery's own cursor commit is a state change
+    await realDelay(60);
+    const settled = selections.mock.calls.length;
+    await presence(50);
+    expect(selections).toHaveBeenCalledTimes(settled);
+    await settle(32);                                                  // still awake for what does matter
+    fake.root(mesh.root).callback("change", "events.jsonl");
+    await flush();
+    expect(delivered.map((event) => event.occurredAt)).toEqual([31, 32]);
+  });
+
+  // The subscriber waiting on its target: the event is already in the log and no state commit or new
+  // event will follow, so the lease notification that makes the target local is the only wake there is.
+  it.each(["a target this host does not publish", "a target record that is not local"] as const)(
+    "serves a waiting subscription on a lease notification alone: %s", async (waiting) => {
+      const fake = fakeWatch();
+      const delivered: FabricLifecycleEvent[] = [];
+      const { mesh, broker, settle, directory } = await setup((event) => { delivered.push(event); });
+      const targetRecord = directory.get(target.id)!;
+      targetRecord.local = false;
+      if (waiting === "a target this host does not publish") directory.publishes = (id) => directory.get(id)?.local === true;
+      broker.start();
+      await flush();
+      await settle(41);
+      fake.root(mesh.root).callback("change", "events.jsonl");
+      await flush();
+      fake.root(mesh.root).callback("rename", "host-leases");          // a lease write while the target is still away
+      await flush();
+      expect(delivered).toEqual([]);
+      const before = { state: mesh.stateStamp(), sequence: mesh.latestSequence() };
+      targetRecord.local = true;                                       // the target arrives on this host
+      fake.root(mesh.root).callback("rename", "host-leases");
+      expect({ state: mesh.stateStamp(), sequence: mesh.latestSequence() }).toEqual(before); // no commit, no event
+      await flush();
+      expect(delivered.map((event) => event.sequence)).toEqual([before.sequence]);
+    });
+
+  it("file: a commit alone drains once after its journal wait, and subscription changes are still seen", async () => {
+    const fake = fakeWatch();
+    const delivered: FabricLifecycleEvent[] = [];
+    const { mesh, broker, settle } = await setup((event) => { delivered.push(event); });
+    const initial = broker.list()[0]!;
+    const key = FABRIC_LIFECYCLE_SUBSCRIPTION_PREFIX + initial.id;
+    const foreign = new MeshStore(mesh.root, 64 * 1024, 100);          // another process's store
+    restores.push(() => foreign.closeState());
+    const selections = vi.spyOn(mesh, "listAllShared");
+    restores.push(() => selections.mockRestore());
+    broker.start();
+    await flush();
+    const committed = async () => { fake.root(mesh.root).callback("change", "state.json"); await flush(); };
+    for (let index = 0; index < 3; index++) await foreign.put({ key: `noise/${index}`, value: { index }, identity: target });
+    for (let index = 0; index < 3; index++) fake.root(mesh.root).callback("change", "state.json"); // a burst of commits
+    await Promise.resolve();
+    expect(selections).toHaveBeenCalledTimes(1);                       // not in the commits' own tick
+    await realDelay(60);
+    expect(selections).toHaveBeenCalledTimes(2);                       // one drain for the burst
+    await foreign.put({ key, value: { ...initial, events: ["pi.agent_start"] }, identity: target });
+    await settle(51);
+    await committed();
+    await realDelay(60);
+    expect(delivered).toEqual([]);                                     // the new filter, not the old selection
+    await foreign.delete({ key });
+    await settle(52);
+    await committed();
+    await realDelay(60);
+    expect(delivered).toEqual([]);
+    await foreign.put({ key, value: { ...initial, afterSequence: mesh.latestSequence() }, identity: target });
+    await settle(53);
+    await committed();
+    await vi.waitFor(() => expect(delivered.map((event) => event.occurredAt)).toEqual([53]), { timeout: 2_000, interval: 10 });
   });
 
   it("drains at start and then holds no recurring timer while idle", async () => {

@@ -363,7 +363,8 @@ hostDescriptors.push({
   name: "sync",
   description: "Durability barrier: resolve once every mesh event and state write made before the call is on disk; " +
     "await it before fsyncing an external cursor or delivered mark that covers them. Returns { synced, through }: " +
-    "advance an event cursor only to through, the highest sequence committed to the log that the barrier made durable",
+    "advance an event cursor only to through, the highest sequence committed to the log that the barrier made durable. " +
+    "through is absent when the log changed size while it was read: keep the cursor and sync again",
   inputSchema: {
     type: "object",
     properties: { budgetMs: { type: "number", minimum: 0, maximum: MAX_SYNC_BUDGET_MS, description: "SQLite state checkpoint budget, default 1000" } },
@@ -509,7 +510,8 @@ export class MeshProvider implements FabricProvider {
         assertPublishArguments(actionName, args, context);
         context.signal?.throwIfAborted();
         // `through` is the highest sequence committed to the log before the barrier's fsync, never the
-        // reservation counter (latestSequence), which runs ahead of an append (pi-fabric#894).
+        // reservation counter (latestSequence), which runs ahead of an append (pi-fabric#894). Undefined
+        // (absent on the wire) when that sequence is unknown: the caller keeps its cursor and syncs again.
         const { through } = await this.store.sync(typeof args.budgetMs === "number" ? args.budgetMs : undefined);
         return { synced: true, through };
       }

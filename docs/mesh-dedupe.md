@@ -96,6 +96,8 @@ SQLite state commits with `synchronous=NORMAL`. The barrier is:
   `{ synced: true, through }`; `MeshStore.sync()` resolves with `{ through }`.
 - `through` is the highest sequence committed to the log (a complete line)
   before the barrier's fsync, so every live event at or below it is on disk.
+  It is absent (`undefined`) when the log changed size while it was read: the
+  barrier ran, the sequence is unknown, so keep the cursor and sync again.
   Advance an event cursor only to `through`. It is never `latestSequence()`:
   that includes the reservation counter, which a publisher advances under
   `.lock` before its append, so a cursor fsynced past `through` could skip an

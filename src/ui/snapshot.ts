@@ -119,9 +119,10 @@ export const collectDashboardSnapshotInputs = (
   // read displayOnly, and the state listing opts in directly. Deciders keep bound reads.
   const participants = typeof state.participantInfos === "function"
     ? state.participantInfos({ scope: "project", background: true }) : [];
-  const actorRecords = state.actors.list();
+  const actorView = state.actors.observeForUi?.();
+  const actorRecords = actorView ? actorView.list() : state.actors.list();
   const shells = state.shellJobs?.list().filter(job => job.spilledAt !== undefined || job.monitor) ?? [];
-  return { runs, agentRecords, participants, actorRecords, main, shells,
+  return { runs, agentRecords, participants, actorRecords, actorView, main, shells,
     widgetDismissedAt: state.widgetDismissedAt };
 };
 
@@ -139,11 +140,11 @@ export const createDashboardSnapshot = (
   // or lose an actor to a registry refresh. Reconcile before caching the view.
   const actorRecords = observed.actorRecords.flatMap((actor) => {
     try {
-      return [{
-        ...actor,
+      const details = observed.actorView ? observed.actorView.details(actor.id, 12) : {
         instructions: state.actors.instructions(actor.id),
         recentMessages: state.actors.messages(actor.id, 12),
-      }];
+      };
+      return [{ ...actor, ...details }];
     } catch (error) {
       if (error instanceof Error && error.message === `Unknown Fabric actor: ${actor.id}`) return [];
       throw error;

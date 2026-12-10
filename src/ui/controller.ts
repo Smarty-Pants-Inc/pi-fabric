@@ -884,8 +884,9 @@ export class FabricUiController {
       // before their TUI attaches. Only the closed widget may reuse this projection.
       if (!this.#dashboardOpen && !this.#conversationOpen) {
         const observed = collectDashboardSnapshotInputs(this.state, context, this.#activityRuns, main);
+        const { actorView: _actorView, ...data } = observed;
         const inputs = {
-          ...observed,
+          ...data,
           main: { id: main.id, status: main.status },
           // The collector already filters shell visibility. Preserve row order,
           // identity and completion leases, not output/monitor-only metadata.

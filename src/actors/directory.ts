@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { FabricActorInfo, FabricActorRequest, FabricActorStorageScope } from "./types.js";
-import { ActorManager } from "./manager.js";
+import { ActorManager, type ActorListOwnershipRead } from "./manager.js";
 import { SessionActorOrphans } from "./session-orphans.js";
 import { ActorSlotRecovery } from "./slot-recovery.js";
 import { slotAdmissionFor } from "./slot-admission.js";
@@ -92,9 +92,8 @@ export class ActorDirectory extends ActorManager {
       ? new SessionActorOrphans(base[2], base[1], options.claimResidency === "durable" ? undefined : base[0], roots.project, options.lineageAlive) : undefined;
   }
 
-  #isPrimary(id: string): boolean {
+  #isPrimary(id: string, actors = this.#localActors()): boolean {
     // Foreign terminal records are observational only, never mutation/removal targets.
-    const actors = this.#localActors();
     const exact = actors.find((actor) => actor.id === id);
     if (exact) return exact.scope === this.#defaultScope;
     let matches = actors.filter((actor) => actor.id.startsWith(id) || actor.name === id);
@@ -153,7 +152,9 @@ export class ActorDirectory extends ActorManager {
       ? super.create(request, fencedOptions)
       : this.#secondary.create(request, fencedOptions);
   }
-  #localActors(): FabricActorInfo[] { return [...super.list(), ...this.#secondary.list()]; }
+  #localActors(readOwnership?: ActorListOwnershipRead): FabricActorInfo[] {
+    return [...super.list(readOwnership), ...this.#secondary.list(readOwnership)];
+  }
   override reconcileSessionOrphans(): Promise<number> {
     if (this.#orphanReconcileHeld || this.releaseAdmissionHeld || !this.#sessionOrphans) return Promise.resolve(0);
     if (this.#orphanReconcilePending) return this.#orphanReconcilePending;
@@ -186,10 +187,25 @@ export class ActorDirectory extends ActorManager {
     return pending;
   }
   override list(): FabricActorInfo[] {
+    return this.#withSessionOrphans(this.#localActors());
+  }
+
+  #withSessionOrphans(localActors: readonly FabricActorInfo[]): FabricActorInfo[] {
     // UI snapshots observe known registries; explicit/maintenance reconciliation discovers foreign roots.
-    const actors = new Map(this.#localActors().map(actor => [actor.id, actor]));
+    const actors = new Map(localActors.map(actor => [actor.id, actor]));
     for (const orphan of this.#sessionOrphans?.list({ discover: false }) ?? []) actors.set(orphan.id, orphan);
     return [...actors.values()];
+  }
+
+  /** One synchronous UI observation: details route against the listed scopes, not a relist. */
+  observeForUi() {
+    const localActors = this.#localActors(this.listOwnershipRead());
+    return {
+      list: () => this.#withSessionOrphans(localActors),
+      details: (id: string, limit: number) => this.#isPrimary(id, localActors)
+        ? { instructions: super.instructions(id), recentMessages: super.messages(id, limit) }
+        : { instructions: this.#secondary.instructions(id), recentMessages: this.#secondary.messages(id, limit) },
+    };
   }
   override listOwned(registryView = false, onError?: (id: string, error: unknown) => void): FabricActorInfo[] {
     return [...super.listOwned(registryView, onError), ...this.#secondary.listOwned(registryView, onError)];

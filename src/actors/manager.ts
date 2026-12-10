@@ -908,6 +908,8 @@ const preparationFailureKind = (error: unknown): true | "timeout" | "lane-unreso
   return true;
 };
 
+export type ActorListOwnershipRead = () => ReadonlyMap<string, boolean>;
+
 export class ActorManager {
   readonly #actors = new Map<string, ManagedActor>();
   /** Each filter setter observes the preceding setter's committed and installed state. */
@@ -2288,16 +2290,24 @@ export class ActorManager {
   }
   validateSessionActorTombstone(_entry: MeshStateEntry): FabricParticipantRecord | undefined { return undefined; }
 
-  list(): FabricActorInfo[] {
-    this.#syncActorsFromRegistry();
-    this.#loadCleanupObligations();
-    return this.#listedActors();
+  /** A display observation shares one fresh directory read, only if listing needs it. */
+  protected listOwnershipRead(): ActorListOwnershipRead | undefined {
+    const snapshot = this.#snapshotActorOwnership;
+    if (!snapshot) return undefined;
+    let ownership: ReadonlyMap<string, boolean> | undefined;
+    return () => ownership ??= snapshot(true);
   }
 
-  #listedActors(): FabricActorInfo[] {
+  list(readOwnership?: ActorListOwnershipRead): FabricActorInfo[] {
+    this.#syncActorsFromRegistry();
+    return this.#listedActors(this.#loadCleanupObligations(readOwnership));
+  }
+
+  #listedActors(hiddenCleanup?: ReadonlySet<string>): FabricActorInfo[] {
     // Revoked rows are stopped cleanup obligations, not runnable actors or presence entries.
     return [...this.#actors.values()].map((actor) => this.#publicInfo(actor)).concat(
       [...this.#removalCleanup.keys()].flatMap((id) => {
+        if (hiddenCleanup?.has(id)) return [];
         const obligation = this.cleanupObligation(id);
         return obligation ? [obligation] : [];
       }),
@@ -4966,9 +4976,9 @@ export class ActorManager {
       removal: { requestedAt, state: cleanup.pending ?? "registry revoked; removal cleanup pending" } };
   }
 
-  #ownsCleanup(cleanup: RemovalCleanup): boolean {
+  #ownsCleanup(cleanup: RemovalCleanup, readOwnership?: ActorListOwnershipRead): boolean {
     if (this.#ceded.has(cleanup.id)) return false;
-    const decision = this.#canManageActor?.(cleanup.id);
+    const decision = readOwnership ? readOwnership().get(cleanup.id) : this.#canManageActor?.(cleanup.id);
     if (decision !== undefined) return decision;
     if (this.#claimResidency !== undefined) {
       return cleanup.owner?.rootId === this.#rootId && cleanup.owner.residency === this.#claimResidency;
@@ -4976,8 +4986,9 @@ export class ActorManager {
     return this.#canManageActor === undefined || cleanup.owner?.rootId === this.#rootId;
   }
 
-  #loadCleanupObligations(): void {
+  #loadCleanupObligations(readOwnership?: ActorListOwnershipRead): ReadonlySet<string> | undefined {
     if (!this.#persistent || !this.meshConfig.enabled) return;
+    let hiddenCleanup: Set<string> | undefined;
     try {
       const registry = this.#registry.read() as { actors?: Array<{ id: string }> } | null;
       if (!Array.isArray(registry?.actors) || !registry.actors.every((actor) => actor && typeof actor.id === "string")) return;
@@ -4985,10 +4996,16 @@ export class ActorManager {
       const files = fs.readdirSync(this.#actorRoot);
       for (const [id, cleanup] of this.#removalCleanup) {
         // Keep owned known-inode obligations without a marker; observers may forget the owner's settled cleanup.
-        if ((!("treeRemoval" in cleanup) || !this.#ownsCleanup(cleanup)) && this.#revoked.has(id) && !files.includes(`removal-${id}.json`) &&
-            !this.#removeCalls.has(id) && !this.#finishCalls.has(id) && !this.#removals.has(id)) {
-          this.#removalCleanup.delete(id);
-          this.#revoked.delete(id);
+        if (this.#revoked.has(id) && !files.includes(`removal-${id}.json`) &&
+            !this.#removeCalls.has(id) && !this.#finishCalls.has(id) && !this.#removals.has(id) &&
+            (!("treeRemoval" in cleanup) || !this.#ownsCleanup(cleanup, readOwnership))) {
+          if (readOwnership) {
+            // The frame may hide a row, but only the fresh point-read path may forget it.
+            (hiddenCleanup ??= new Set()).add(id);
+          } else {
+            this.#removalCleanup.delete(id);
+            this.#revoked.delete(id);
+          }
         }
       }
       for (const file of files) {
@@ -4999,6 +5016,7 @@ export class ActorManager {
         if (cleanup) { this.#removalCleanup.set(cleanup.id, cleanup); this.#revoked.add(cleanup.id); }
       }
     } catch { /* An unreadable registry/directory proves no revocation; retry later. */ }
+    return hiddenCleanup;
   }
 
   #registryRevoked(id: string): boolean {

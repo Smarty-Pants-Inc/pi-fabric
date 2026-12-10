@@ -33,6 +33,7 @@ describe("#16723 projectAgent launch binding", () => {
   });
   const leadId = "session:11111111-1111-4111-8111-111111111111";
   const otherId = "session:22222222-2222-4222-8222-222222222222";
+  const selfId = "session:observer";
   const repository = "code.example/team/lane";
   const key = (prefix: string, id: string) => prefix + createHash("sha256").update(id).digest("hex");
   const fixture = async (binding: "marker" | "env" | "none" = "marker", remote = false) => {
@@ -49,7 +50,7 @@ describe("#16723 projectAgent launch binding", () => {
       fs.writeFileSync(path.join(lane, ".local", "lead"), `${leadId}\n`);
     }
     const mesh = new MeshStore(path.join(lane, "mesh"), 64 * 1024, 1_000);
-    const identity: MeshIdentity = { id: "session:observer", name: "main", kind: "main" };
+    const identity: MeshIdentity = { id: selfId, name: "main", kind: "main" };
     const directory = new ParticipantDirectory(mesh, {
       enabled: true, hostId: identity.id, rootId: identity.id, identity, reapDeadHosts: false,
     });
@@ -96,7 +97,7 @@ describe("#16723 projectAgent launch binding", () => {
       } });
       if (mirrored) mirror(now);
     };
-    await publish(otherId); // A valid native fallback must never replace a failed recorded id.
+    await publish(otherId); // A live same-repository root tagged project-agent: never a substitute lead.
     return { mesh, directory, call, publish, mirror };
   };
   const unavailable = {
@@ -130,16 +131,32 @@ describe("#16723 projectAgent launch binding", () => {
     });
   });
 
-  it("diagnoses repository mismatch only for unbound native election", async () => {
-    const f = await fixture("none", true);
-    await f.publish(otherId, { repository: "code.example/team/other" });
-    await f.publish(leadId); // A fresh same-repository mirror still cannot be elected without a binding.
-    expect(f.directory.sessions().find(root => root.id === leadId)).toMatchObject({ remoteHost: "remote" });
+  // A role is a root's own claim about itself. Two roots share the mesh and the repository:
+  // the session that launched this one, and another that merely carries the project-agent role.
+  it.each(["native", "mirrored"] as const)("never elects a root by its role label when no lead is recorded (%s launcher)", async kind => {
+    const f = await fixture("none", kind === "mirrored");
+    await f.publish(leadId, { role: "area-lead" });
+    expect(f.directory.sessions().map(root => `${root.id} ${root.role}`).sort())
+      .toEqual([`${leadId} area-lead`, `${otherId} project-agent`]);
     await expect(f.call()).rejects.toMatchObject({
-      code: "FABRIC_PROJECT_AGENT_UNRESOLVED", message: expect.stringContaining("No recorded launch lead; live native roots belong to another repository"),
+      name: "FabricProjectAgentUnresolvedError", code: "FABRIC_PROJECT_AGENT_UNRESOLVED",
+      message: expect.stringMatching(/no launch lead is recorded.*SMARTY_LEAD_SESSION=session:<uuid>.*\.local\/lead/s),
     });
-    await f.publish(otherId);
-    await expect(f.call()).resolves.toMatchObject({ id: otherId });
+  });
+
+  it.each(["marker", "env"] as const)("returns the recorded lead whatever the roles say via %s", async binding => {
+    const f = await fixture(binding);
+    await f.publish(leadId, { role: "area-lead" });
+    await expect(f.call()).resolves.toMatchObject({ id: leadId, role: "area-lead" });
+  });
+
+  it("answers an unrecorded caller only with its own project-agent root", async () => {
+    const f = await fixture("none");
+    await f.publish(selfId, { role: "worktree-agent" });
+    expect(f.directory.sessions().map(root => root.id).sort()).toEqual([otherId, selfId]);
+    await expect(f.call()).rejects.toMatchObject({ code: "FABRIC_PROJECT_AGENT_UNRESOLVED" });
+    await f.publish(selfId);
+    await expect(f.call()).resolves.toMatchObject({ id: selfId });
   });
 
   it.each(["bridge", "source-lease"] as const)("accepts a cross-repo recorded mirror only while its %s is fresh", async kind => {

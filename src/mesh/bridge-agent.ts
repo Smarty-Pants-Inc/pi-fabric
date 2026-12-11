@@ -58,7 +58,7 @@ const TAIL_RESPONSE_GRACE_MS = 50;
 
 /** The stdio owner does no store/filesystem work. At most one exact-cursor tail page is
  * pending or ready; another boundary cannot evict it. All real operations reuse worker RPC. */
-export const serveBridgeAgentWorker = (worker: Worker, input: Readable, output: Writable): Promise<void> =>
+export const serveBridgeAgentWorker = (worker: Worker, input: Readable, output: Writable, agentRelease: string | null = null): Promise<void> =>
   new Promise((resolve, reject) => {
     let next = 1;
     let mailbox: Mailbox | undefined;
@@ -210,7 +210,8 @@ export const serveBridgeAgentWorker = (worker: Worker, input: Readable, output: 
           if (args?.changes === true) changes = true;
         }
         reply({ ...response, id: request.id,
-          ...(validHello ? { result: { ...hello, responsivePing: true, ...(busyTail ? { busyTail: true } : {}) } } : {}) });
+          ...(validHello ? { result: { ...hello, responsivePing: true, ...(busyTail ? { busyTail: true } : {}),
+            ...(agentRelease === null ? {} : { agentRelease }) } } : {}) });
       });
     }, stop);
     if (output.destroyed || output.writableEnded) stop();

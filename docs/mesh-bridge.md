@@ -393,6 +393,26 @@ not event/frame limits or the default. For example, `--max-state-bytes 67108864`
 `--ssh-port` and `--ssh-known-hosts FILE` (which also sets `StrictHostKeyChecking=yes`) reach a
 host without a global `~/.ssh/config` entry.
 
+### Checking the remote agent's release
+
+The agent's `hello` reports the 40-character lowercase hex SHA of the physical Fabric release
+it runs from, not the hub's release or an environment override. On a mismatch, the hub prints
+one `WARN` per link start: `remote agent release X differs from hub release Y`. A hub with a
+known release also warns when the agent does not report a usable SHA (for example, an older
+agent). The hub publishes the same message to its mesh as an `ops.owner` event of kind
+`bridge.release.alarm`, addressed through `PI_FABRIC_MESH_ALARM_TO` using the same recipient
+selection as stall alarms. Without a configured recipient, the warning is still logged.
+
+Use the same cursor path as `run` to inspect the most recent compatible handshake:
+
+    mesh-bridge status --cursor ~/.local/state/mesh-bridge/peer-b.cursor.json
+
+The command reads `<cursor>.status.json` and prints JSON including `hubRelease`, `agentRelease`
+(`null` when unknown), `releaseComparison` (`match`, `mismatch`, or `unknown`), `agentProtocol`,
+and `observedAt` (UTC). This is a record of the last handshake, not a liveness check; verify the
+time after a restart. Release identity is diagnostic only. A different or unknown release does
+not block a compatible link, and the existing bridge and local relay protocol checks are unchanged.
+
 ### Rolling releases on a Linux hub
 
 For direct spoke-to-spoke relay, start each hub link from its physical

@@ -51,6 +51,7 @@ export { HUB_FACTORY_RECIPIENT, isWorkTopic, parseWorkTopic } from "./bridge-top
 /** v2 requires change notifications; v1 remains the explicit pre-capability rollout path. */
 export const BRIDGE_PROTOCOL_VERSION = 2;
 const LEGACY_BRIDGE_PROTOCOL_VERSION = 1;
+export const isBridgeReleaseSha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 const HOST_PREFIX = "topology/hosts/";
 const PARTICIPANT_PREFIX = "topology/participants/";
 /** Freshness bound for an observation from one physical bridge peer. */
@@ -3108,6 +3109,7 @@ export class RemoteBridgeSide implements BridgeSide {
   #lastPresenceRenewalAt = Number.NEGATIVE_INFINITY;
   #independentRpc = false;
   #protocolVersion: number | undefined;
+  #agentRelease: string | null = null;
   #changesReady: Promise<void> | undefined;
   readonly #subscribers = new Set<{ changed: (kind: BridgeChange) => void; failed: (error: Error) => void }>();
   watchdogPing?: NonNullable<BridgeSide["watchdogPing"]>;
@@ -3265,6 +3267,8 @@ export class RemoteBridgeSide implements BridgeSide {
   }
 
   get protocolVersion(): number | undefined { return this.#protocolVersion; }
+  /** Diagnostic identity from the first hello, never a protocol or authority check. */
+  get agentRelease(): string | null { return this.#agentRelease; }
   /** Cumulative partial cycles completed as full snapshots for this legacy peer. */
   get legacyCompletedPartials(): number { return this.#legacyCompletedPartials; }
   /** Consecutive partial cycles skipped because no legacy complete baseline exists. */
@@ -3286,7 +3290,8 @@ export class RemoteBridgeSide implements BridgeSide {
 
   async hello(changes = false, presenceOnly = false): Promise<void> {
     const reply = await this.#call<{ version?: unknown; tail?: unknown; publishBatch?: unknown; publishReceipts?: unknown; changes?: unknown;
-      independentRpc?: unknown; partialPresence?: unknown; nonRootHosts?: unknown; responsivePing?: unknown; busyTail?: unknown }>("hello", {
+      independentRpc?: unknown; partialPresence?: unknown; nonRootHosts?: unknown; responsivePing?: unknown; busyTail?: unknown;
+      agentRelease?: unknown }>("hello", {
       version: BRIDGE_PROTOCOL_VERSION, busyTail: true, ...(changes ? { changes: true } : {}),
     });
     if (reply?.version !== BRIDGE_PROTOCOL_VERSION && reply?.version !== LEGACY_BRIDGE_PROTOCOL_VERSION) {
@@ -3295,6 +3300,7 @@ export class RemoteBridgeSide implements BridgeSide {
     if (this.#protocolVersion !== undefined && this.#protocolVersion !== reply.version) {
       throw new Error(`Bridge agent changed protocol ${this.#protocolVersion} to ${reply.version}; refusing protocol downgrade`);
     }
+    if (this.#protocolVersion === undefined && isBridgeReleaseSha(reply.agentRelease)) this.#agentRelease = reply.agentRelease;
     this.#protocolVersion = reply.version;
     const supportsPartialPresence = reply.partialPresence === true;
     this.#supportsPartialPresence = supportsPartialPresence;

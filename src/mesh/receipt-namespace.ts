@@ -73,10 +73,16 @@ type Mount = { id: string; dev: number };
 const canonical = (directory: string): boolean => path.isAbsolute(directory) && path.resolve(directory) === directory;
 const shardOf = (archiveDir: string, sequence: number): string => path.join(archiveDir, "sequence-index", String(Math.floor(sequence / 1024)));
 // Inode change times come from the coarse realtime clock (one tick, at most ~10 ms, behind on
-// kernels before multigrain timestamps): a second change within the tick of the first can leave
-// ctime equal. Only a ctime already older than this when read can prove "unchanged" later: any
-// change after the read then stamps a strictly newer time.
-const CTIME_SETTLED_NS = 200_000_000n;
+// kernels before multigrain timestamps), truncated to the filesystem's granularity: a second change
+// within the same tick (or stored second) as the first can leave ctime equal. Only a ctime already
+// older than its settle time when read can prove "unchanged" later: any change after the read then
+// stamps a strictly newer time. The eligible filesystems store ctime to the nanosecond or to the
+// whole second (ext2, and ext3/ext4 with 128-byte inodes: s_time_gran = NSEC_PER_SEC; an ext4
+// inode without room for the extra time fields reloads as whole seconds). A ctime with zero
+// nanoseconds may therefore be second-granular, and settles only after one second plus a tick.
+const CTIME_SETTLED_NS = 200_000_000n, WHOLE_SECOND_CTIME_SETTLED_NS = 2_000_000_000n;
+export const ctimeSettled = (ctimeNs: bigint, readAtNs: bigint): boolean =>
+  ctimeNs < readAtNs - (ctimeNs % 1_000_000_000n === 0n ? WHOLE_SECOND_CTIME_SETTLED_NS : CTIME_SETTLED_NS);
 const below = (directory: string, ancestor: string): boolean => directory === ancestor || directory.startsWith(ancestor + path.sep);
 const sameDirectory = (left: IdentitySnapshot["directories"][number], right: IdentitySnapshot["directories"][number]): boolean =>
   left.directory === right.directory && left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
@@ -199,7 +205,7 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
     // Topology inspection also opens names: finish with the same resolver's endpoint/key check,
     // so a successful-I/O replacement during that inspection cannot authorize an omission.
     return inspect(target, live?.receipt)?.key === before.key && !!checkPrepared()
-      ? { snapshot: before, common, mount, ...(times ? { times, settled: times.map(time => time < readAt - CTIME_SETTLED_NS) } : {}) } : undefined;
+      ? { snapshot: before, common, mount, ...(times ? { times, settled: times.map(time => ctimeSettled(time, readAt)) } : {}) } : undefined;
   };
   const pay = (target: string, live?: { fd: number; receipt: FileIdentity }): boolean => !!confirm(target, { live });
 

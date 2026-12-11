@@ -47,8 +47,9 @@ const startWorker = (bundle: string, base: string, role: string, writer: string,
   const child = spawn(node, [bundle, role, path.join(base, "mesh"), path.join(base, "control"), writer,
     String(count), String(cap), String(lockTimeoutMs), String(BUDGET_MS), "--variant", baseControl ? "base-late" : "offlock"], {
     stdio: ["ignore", "pipe", "pipe"], cwd: process.cwd(),
+    // Census off: this case races the off-lock names count, which is not used where the census is.
     env: { ...process.env, PI_CODING_AGENT_DIR: base, PI_FABRIC_MESH_ROOT: path.join(base, "mesh"),
-      PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off" },
+      PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off", PI_FABRIC_DEDUPE_CENSUS: "0" },
   });
   let diagnostics = "";
   const capture = (chunk: unknown): void => { diagnostics = (diagnostics + String(chunk)).slice(-65_536); };

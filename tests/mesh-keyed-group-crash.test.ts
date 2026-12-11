@@ -18,10 +18,10 @@ import { KEYED_GROUP_MAX_ADMIT_MS } from "../src/mesh/event-log.js";
 // Raw evidence: the child writes each case's trace (every boundary it passed, where it died, the hold's
 // members) outside the case's disposable fixture directory, in this run's temporary root. Teardown removes
 // that root, so a failed case writes a copy into a new directory beside the root (exclusive creates only:
-// nothing there is replaced or deleted). PI_FABRIC_KEYED_GROUP_CRASH_EVIDENCE=<directory> keeps every
+// nothing there is replaced or deleted). PI_TEST_KEYED_GROUP_CRASH_EVIDENCE=<directory> keeps every
 // case's trace, in a new directory below that one.
 const roots: string[] = [];
-const keepEvery = process.env.PI_FABRIC_KEYED_GROUP_CRASH_EVIDENCE;
+const keepEvery = process.env.PI_TEST_KEYED_GROUP_CRASH_EVIDENCE;
 let traces = "", kept: string | undefined;
 const keep = (trace: string): void => {
   if (!fs.existsSync(trace)) return;

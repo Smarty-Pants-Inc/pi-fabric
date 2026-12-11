@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { ownProcessIncarnation, readPhysicalHostIdentity, readFileRetrying, writeFileAtomic, writeJsonAtomic } from "../core/atomic-write.js";
-import { type BridgeLeaseProcess, type FabricHostLease, type FabricMirrorLease, MIRROR_FRESH_MS, hostLeaseExpiry, hostLeasePath, hostLiveness, hostLeaseDirectoryStamp, readHostLease, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, STATE_LEASE_RENEW_MS, withHostLeaseDirectoryCustody, writeHostLeaseVersionIf } from "../topology/host-leases.js";
+import { type BridgeLeaseProcess, type FabricHostLease, type FabricMirrorLease, MIRROR_FRESH_MS, hostLeaseExpiry, hostLeasePath, hostLiveness, hostLeaseDirectoryStamp, hostMirrorLease, mirroredLeaseStatus, readHostLease, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, STATE_LEASE_RENEW_MS, withHostLeaseDirectoryCustody, writeHostLeaseVersionIf } from "../topology/host-leases.js";
 import { withHostLeaseFileCustody } from "../topology/host-lease-lock.js";
 import { meshDirectoryStamp } from "../topology/publication-generation.js";
 import type { FabricHostRecord, FabricParticipantRecord } from "../topology/types.js";
@@ -55,6 +55,7 @@ const HOST_PREFIX = "topology/hosts/";
 const PARTICIPANT_PREFIX = "topology/participants/";
 /** Freshness bound for an observation from one physical bridge peer. */
 export const BRIDGE_LEASE_MS = MIRROR_FRESH_MS;
+const RELAY_LEASE_FLUSH_MS = BRIDGE_LEASE_MS / 3;
 const DEFAULT_PRESENCE_MS = 5_000;
 /** A retained source event revalidates after this delay; this is NOT an event/authority TTL. */
 const DEFAULT_MEMBERSHIP_RETRY_MS = 1_000;
@@ -455,7 +456,7 @@ export interface BridgeSide {
   /** Install before the first snapshot. Changes are latched during in-flight work.
    * Watch failure is fatal. undefined selects transitional legacy-remote polling only with
    * reported protocolVersion 1; local stores always require watches. Manual step() needs no subscription. */
-  subscribeChanges?(changed: (kind: BridgeChange) => void, failed: (error: Error) => void, log?: (message: string) => void): (() => void) | undefined | Promise<(() => void) | undefined>;
+  subscribeChanges?(changed: BridgeChangeListener, failed: (error: Error) => void, log?: (message: string) => void): (() => void) | undefined | Promise<(() => void) | undefined>;
   /** Reported hello version, required before a remote may use the pre-capability polling path. */
   readonly protocolVersion?: number | undefined;
   /** An open, negotiated traffic lane remains usable despite a retained pending mirror. */
@@ -505,6 +506,9 @@ export interface BridgeSide {
   /** Explicitly fence writes and delete this link's mirrors for operator/decommission use. */
   withdraw?(): Promise<void>;
 }
+
+// Relay-only lease signals are local to the exporting store, not a wire capability.
+type BridgeChangeListener = (kind: BridgeChange, relayOnly?: true) => void;
 
 export interface BridgedIds { ids: string[]; through: number; done: boolean }
 /** One bridgedIds page holds at most this many ids (about 2 MiB on the wire). */
@@ -1048,13 +1052,19 @@ export class StoreBridgeSide implements BridgeSide {
     return this.#presenceSnapshot();
   }
 
+  #directRelayHost(entry: MeshStateEntry): FabricHostRecord | undefined {
+    const origin = remoteHostOf(entry.value);
+    if (origin === undefined || origin === this.peer) return undefined;
+    const host = hostOf(entry.key, entry.value);
+    return host && host.bridgeVia === undefined && CANONICAL_ID.test(host.id) &&
+      host.rootId === host.id && host.identity.id === host.id && entry.updatedBy.id === host.identity.id &&
+      !participantFilePresent(this.store.root, keyFor(PARTICIPANT_PREFIX, host.id)) ? host : undefined;
+  }
+
   #relayProjection(id: string): FabricHostRecord | undefined {
     const entry = this.store.get(keyFor(HOST_PREFIX, id), { fresh: true });
-    const host = entry && hostOf(entry.key, entry.value);
-    return host && host.remoteHost !== undefined && host.remoteHost !== this.peer && host.bridgeVia === undefined &&
-      CANONICAL_ID.test(id) && host.rootId === id && host.identity.id === id &&
-      !participantFilePresent(this.store.root, keyFor(PARTICIPANT_PREFIX, id)) &&
-      entry!.updatedBy.id === host.identity.id ? host : undefined;
+    const host = entry && this.#directRelayHost(entry);
+    return host?.id === id ? host : undefined;
   }
 
   relayOrigin(id: string): string | undefined {
@@ -1071,11 +1081,8 @@ export class StoreBridgeSide implements BridgeSide {
     const hosts: BridgeHost[] = [];
     const leases = readHostLeases(this.store.root);
     for (const entry of this.store.listAll(HOST_PREFIX, { fresh: true })) {
-      const host = hostOf(entry.key, entry.value);
-      if (!host || host.remoteHost === undefined || host.remoteHost === this.peer || host.bridgeVia !== undefined ||
-          !CANONICAL_ID.test(host.id) || host.rootId !== host.id || host.identity.id !== host.id ||
-          participantFilePresent(this.store.root, keyFor(PARTICIPANT_PREFIX, host.id)) ||
-          entry.updatedBy.id !== host.identity.id) continue;
+      const host = this.#directRelayHost(entry);
+      if (!host) continue;
       const liveness = hostLiveness(leases, host);
       const observedAt = this.now();
       if (liveness.expiresAt > observedAt) hosts.push({ record: { ...host, ...liveness }, expiresAt: liveness.expiresAt, observedAt });
@@ -1096,7 +1103,7 @@ export class StoreBridgeSide implements BridgeSide {
       this.store.listAll(BRIDGE_HANDOFF_PREFIX, { fresh: true }));
   }
 
-  subscribeChanges(changed: (kind: BridgeChange) => void, failed: (error: Error) => void, log?: (message: string) => void): () => void {
+  subscribeChanges(changed: BridgeChangeListener, failed: (error: Error) => void, log?: (message: string) => void): () => void {
     let active = true;
     let queued = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1117,6 +1124,17 @@ export class StoreBridgeSide implements BridgeSide {
       let digest = digests.get(value);
       if (digest === undefined) { digest = contentDigest(value); digests.set(value, digest); }
       return digest;
+    };
+    const relayReceipts = (candidates: readonly FabricHostRecord[], leases: ReadonlyMap<string, FabricHostLease>) => {
+      const now = this.now();
+      const receipts = new Map<string, { observedAt: number; expiresAt: number }>();
+      for (const host of candidates) {
+        const mirror = hostMirrorLease(leases, host);
+        if (!mirror || mirroredLeaseStatus(mirror.remoteHost, mirror, now) !== "live") continue;
+        const expiresAt = hostLeaseExpiry(leases, host);
+        if (expiresAt > now) receipts.set(host.id, { observedAt: mirror.observedAt, expiresAt });
+      }
+      return receipts;
     };
     const snapshot = (capturedLeases?: Map<string, FabricHostLease>) => {
       const leases = capturedLeases ?? readHostLeases(this.store.root);
@@ -1151,7 +1169,14 @@ export class StoreBridgeSide implements BridgeSide {
       const projection = fileState ? { ...native, participants: native.participants.map(fingerprint) } : native;
       const topology = { ...projection, hosts: native.hosts.map(host => settled(host.record as unknown as Record<string, unknown>)) };
       const content = { ...projection, hosts: native.hosts.map(({ observedAt: _observedAt, ...host }) => host) };
-      return { native, leases, digest: contentDigest({ native: content, mirrored, relays }),
+      // Keep current and lapsed candidates: an expired export can regain valid authority
+      // with only a file receipt. The SQLite lease path reuses these structurally checked rows.
+      const relayCandidates = hostEntries.flatMap(entry => {
+        const host = this.#directRelayHost(entry);
+        return host ? [host] : [];
+      });
+      return { native, leases, relayCandidates, relayLeases: relayReceipts(relayCandidates, leases),
+        digest: contentDigest({ native: content, mirrored, relays }),
         topology: contentDigest({ topology, mirrored, relays }) };
     };
     // A WAL write can be observed before the writer's COMMIT/wal-index publication. A
@@ -1191,8 +1216,8 @@ export class StoreBridgeSide implements BridgeSide {
         if (!held || lease.expiresAt < held.expiresAt || lease.updatedAt < held.updatedAt ||
           leaseContent(held) !== leaseContent(lease)) return false;
         // An expired native becoming live may add a host/participant or void a handoff.
-        // Keep that scan, and any native writer/session live/dead transition. Mirrors on
-        // ANY link affect neither projection's TTL; their existing expiry timers resample.
+        // Keep that scan, and any native writer/session live/dead transition. Mirror
+        // liveness is tracked separately from settled topology.
         if (nativeLeaseLive(held, now) !== nativeLeaseLive(lease, now)) return false;
         if (!lease.mirror && held.expiresAt <= now) return false;
         // A source-death sample is not a routine mirror renewal, even with a later TTL.
@@ -1201,7 +1226,7 @@ export class StoreBridgeSide implements BridgeSide {
           (lease.mirror.sourceExpiresAt > lease.mirror.sourceObservedAt);
       });
     };
-    const renewNative = (previous: NonNullable<typeof baseline>, leases: Map<string, FabricHostLease>) => {
+    const renewLeases = (previous: NonNullable<typeof baseline>, leases: Map<string, FabricHostLease>) => {
       // Native updatedAt/expiry ARE content: preserve the lease notification that arms
       // the half-lease flush and refreshes before routed work. Monotonic renewals permit
       // using the previous effective liveness as the stored lower bound; shortening and
@@ -1213,7 +1238,7 @@ export class StoreBridgeSide implements BridgeSide {
       });
       const native = hosts.every((host, index) => host === previous.native.hosts[index]) ? previous.native
         : { ...previous.native, hosts };
-      return { ...previous, leases, native };
+      return { ...previous, leases, native, relayLeases: relayReceipts(previous.relayCandidates, leases) };
     };
     const capture = (): ReturnType<typeof snapshot> | undefined => {
       if (this.store.stateBackend !== "sqlite") return snapshot();
@@ -1227,7 +1252,7 @@ export class StoreBridgeSide implements BridgeSide {
           if (sameFiles(stamps, baselineFiles)) value = baseline;
           else if (stamps.participants === baselineFiles.participants) {
             leases = readHostLeases(this.store.root);
-            if (sameLeaseContent(baseline, leases)) value = renewNative(baseline, leases);
+            if (sameLeaseContent(baseline, leases)) value = renewLeases(baseline, leases);
           }
         }
         value ??= snapshot(leases);
@@ -1264,14 +1289,25 @@ export class StoreBridgeSide implements BridgeSide {
           const previous = baseline!.native.hosts[index];
           return host.record.updatedAt !== previous?.record.updatedAt || host.expiresAt !== previous?.expiresAt;
         });
-        if (!baseline || (next.digest !== baseline.digest || next.native !== baseline.native) &&
-          (next.topology !== baseline.topology || livenessChanged)) {
-          const previousExpiry = new Map(baseline?.native.hosts.map(host => [host.record.id, host.expiresAt]) ?? []);
+        const previous = baseline;
+        baseline = next; // Advance receipts even when the digest did not change.
+        if (!previous || (next.digest !== previous.digest || next.native !== previous.native) &&
+          (next.topology !== previous.topology || livenessChanged)) {
+          const previousExpiry = new Map(previous?.native.hosts.map(host => [host.record.id, host.expiresAt]) ?? []);
           const shortened = next.native.hosts.some(host => host.expiresAt < (previousExpiry.get(host.record.id) ?? -Infinity));
-          const kind = !baseline || next.topology !== baseline.topology || shortened ? "presence" : "lease";
-          baseline = next;
+          const kind = !previous || next.topology !== previous.topology || shortened ? "presence" : "lease";
           changed(kind);
-        } else baseline = next; // Advance receipts even when the digest did not change.
+          if (kind === "presence") return;
+        }
+        // Only a newly usable or renewed receipt requests an export. Expiry alone
+        // and this link's own mirror commits cannot create a lease wake.
+        if (previous && next.relayLeases !== previous.relayLeases) for (const [id, lease] of next.relayLeases) {
+          const held = previous.relayLeases.get(id);
+          if (held?.observedAt !== lease.observedAt || held.expiresAt !== lease.expiresAt) {
+            changed("lease", true);
+            break;
+          }
+        }
       } catch (error) {
         if (isMeshRetryableBusy(error)) {
           // A pending WAL writer defeated the observation fence. Retry with a fresh
@@ -2939,7 +2975,7 @@ export const serveBridgeAgent = (side: StoreBridgeSide, input: Readable, output:
               // Unsolicited frames, never a hanging wait RPC ahead of publish.
               // This topology FIFO installs before hello's response and later snapshots.
               unsubscribe = side.subscribeChanges(
-                (kind) => reply({ notification: "change", kind }),
+                (kind, relayOnly) => { if (!relayOnly) reply({ notification: "change", kind }); },
                 (error) => {
                   reply({ notification: "failure", error: isMeshStateWalCap(error) ? meshDeferredSummary(error) : error.message });
                   input.destroy(error); finish();
@@ -3771,6 +3807,8 @@ export class MeshBridge {
   #leaseVersion = 0;
   #syncedLeaseVersion = 0;
   #leaseRenewAt = Infinity;
+  #relayLeaseVersion = 0;
+  #syncedRelayLeaseVersion = 0;
   #legacyPolling = false;
   #expiryAt = Infinity;
   /** The loop's current pass, so stop() can fence it before the final withdrawal. */
@@ -4560,6 +4598,7 @@ export class MeshBridge {
     const syncedAt = Date.now();
     const presenceVersion = this.#presenceVersion;
     const leaseVersion = this.#leaseVersion;
+    const relayLeaseVersion = this.#relayLeaseVersion;
     const localPresence = this.options.local.presence();
     // StoreBridgeSide.presence() scans synchronously before returning its promise. That
     // hub work precedes the remote request; do not charge it to the inbound sample's
@@ -4640,6 +4679,7 @@ export class MeshBridge {
     this.#presenceAt = syncedAt;
     this.#syncedPresenceVersion = presenceVersion;
     this.#syncedLeaseVersion = leaseVersion;
+    this.#syncedRelayLeaseVersion = relayLeaseVersion;
     if (this.#unaddressedRefreshVersion === unaddressedRefreshVersion) {
       this.#unaddressedRefreshAt = undefined;
       // A later notification/resample can finish before the release drain. It did
@@ -4720,10 +4760,15 @@ export class MeshBridge {
     this.#membershipRetryAt[direction] = Date.now();
   }
 
+  #nextLeaseFlush(): number {
+    return Math.min(this.#leaseVersion !== this.#syncedLeaseVersion ? this.#leaseRenewAt : Infinity,
+      this.#relayLeaseVersion !== this.#syncedRelayLeaseVersion ? this.#presenceAt + RELAY_LEASE_FLUSH_MS : Infinity);
+  }
+
   #presenceDue(): boolean {
     if (!this.#notificationMode) return Date.now() - this.#presenceAt >= (this.options.presenceMs ?? DEFAULT_PRESENCE_MS);
     return this.#presenceVersion !== this.#syncedPresenceVersion || Date.now() >= this.#expiryAt ||
-      (this.#leaseVersion !== this.#syncedLeaseVersion && Date.now() >= this.#leaseRenewAt) ||
+      Date.now() >= this.#nextLeaseFlush() ||
       (this.#legacyPolling && Date.now() - this.#presenceAt >= (this.options.presenceMs ?? DEFAULT_PRESENCE_MS));
   }
 
@@ -5709,7 +5754,7 @@ export class MeshBridge {
 
   /** Follow notifications until stop() or failure. No timer is armed for empty idle.
    * Timer inventory: bounded 100 ms event bursts and a pending discard-only 1 s flush;
-   * source/held-mirror expiry and pending half-lease flush (one shot);
+   * source/held-mirror expiry and pending coalesced lease flush (one shot);
    * retained stale-membership safety net (1 s..30 s backoff), plus exact persisted relay grace;
    * outbound misses (one trailing sample per 15 s, shared by both directions);
    * actual lock/SQLite busy, including WAL notification commit settlement (100 ms..2 s);
@@ -5742,7 +5787,7 @@ export class MeshBridge {
       }
     };
     this.#notificationMode = true;
-    const changed = (kind: BridgeChange, sourceDirection: Direction): void => {
+    const changed = (kind: BridgeChange, sourceDirection: Direction, relayOnly?: true): void => {
       if (kind === "events") {
         // A log hint says nothing about the opposite log or topology. Both directions
         // wake on the leading edge: a delayed first wake lets later local publishers
@@ -5763,12 +5808,20 @@ export class MeshBridge {
         return;
       }
       if (kind === "lease") {
-        const firstPending = this.#leaseVersion === this.#syncedLeaseVersion;
-        this.#leaseVersion++;
-        // One pending half-lease flush coalesces every lane's heartbeat. Further renewals
-        // neither reschedule it nor take a lock; actual routed work refreshes immediately.
-        if (firstPending && !backingOff) this.#wake?.();
-        wakeDirections(true);
+        if (relayOnly) {
+          const firstPending = this.#relayLeaseVersion === this.#syncedRelayLeaseVersion;
+          this.#relayLeaseVersion++;
+          // Give exports headroom without letting churn from other links drive a pass
+          // for each heartbeat. A pending relay flush never slides the deadline.
+          if (firstPending && !backingOff) this.#wake?.();
+        } else {
+          const firstPending = this.#leaseVersion === this.#syncedLeaseVersion;
+          this.#leaseVersion++;
+          // Native heartbeats still use half of the sampled authority, including short
+          // source leases, and let retained routed work refresh immediately.
+          if (firstPending && !backingOff) this.#wake?.();
+          wakeDirections(true);
+        }
         return;
       }
       this.#changesPending = true;
@@ -5807,7 +5860,8 @@ export class MeshBridge {
             const side = sides[unsubscribers.length]!;
             if (!side.subscribeChanges && unsubscribers.length === 0) throw new Error("The local bridge side requires filesystem change notifications");
             const sourceDirection = unsubscribers.length === 0 ? "toRemote" : "toLocal";
-            const unsubscribe = await side.subscribeChanges?.(kind => changed(kind, sourceDirection), failed, message => this.#log(message));
+            const unsubscribe = await side.subscribeChanges?.((kind, relayOnly) => changed(kind, sourceDirection, relayOnly),
+              failed, message => this.#log(message));
             if (!unsubscribe) {
               if (unsubscribers.length === 0) throw new Error("The local bridge side requires filesystem change notifications");
               if (side.protocolVersion !== LEGACY_BRIDGE_PROTOCOL_VERSION) {
@@ -5855,7 +5909,7 @@ export class MeshBridge {
             remote.legacyNoBaselineCycles > 0 && remote.legacyNoBaselineSinceMonotonic !== undefined && this.options.publishLegacyBaselineAlarm
             ? this.#legacyBaselineAlarm.nextAttemptAt(remote.legacyNoBaselineSinceMonotonic) ?? Infinity : Infinity;
           const deadline = Math.min(this.#expiryAt, this.#unaddressedRefreshAt ?? Infinity,
-            this.#leaseVersion !== this.#syncedLeaseVersion ? this.#leaseRenewAt : Infinity, legacyInfoAt);
+            this.#nextLeaseFlush(), legacyInfoAt);
           if (Number.isFinite(deadline)) delay = Math.max(0, deadline - Date.now());
           if (Number.isFinite(noBaselineAlarmAt)) {
             delay = Math.min(delay ?? Infinity, Math.max(0, noBaselineAlarmAt - monotonicClock.now()));

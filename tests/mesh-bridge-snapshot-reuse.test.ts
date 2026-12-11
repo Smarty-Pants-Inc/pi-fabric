@@ -42,7 +42,7 @@ vi.mock("node:crypto", async (importOriginal) => {
   } };
 });
 
-const { StoreBridgeSide } = await import("../src/mesh/bridge.js");
+const { MeshBridge, StoreBridgeSide } = await import("../src/mesh/bridge.js");
 const { MeshStore } = await import("../src/mesh/store.js");
 const { SqliteStateBackend } = await import("../src/mesh/state-backend.js");
 const { SqliteStateStore } = await import("../src/mesh/state-sqlite.js");
@@ -79,10 +79,11 @@ const claimed = (name: string): BridgePresence => {
     reserved: [],
   };
 };
-const fixture = async () => {
+const fixture = async (stateBackend: "sqlite" | "file" = "sqlite") => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-snapshot-reuse-"));
   roots.push(root);
-  const store = new MeshStore(root, 64 * 1024, 100, { stateBackend: "sqlite" });
+  const store = new MeshStore(root, 64 * 1024, 100, { stateBackend });
+  let now = NOW;
   cleanup.push(() => store.closeState());
   const native = claimed("native"), direct = claimed("direct"), relay = claimed("relay");
   const host = { ...native.hosts[0]!.record, expiresAt: NOW + 1_000 };
@@ -102,9 +103,10 @@ const fixture = async () => {
     ...(host.incarnationToken !== undefined ? { incarnationToken: host.incarnationToken } : {}),
     updatedAt: NOW + expiresAt - (NOW + 60_000), expiresAt });
   renew(NOW + 60_000);
-  const side = new StoreBridgeSide(store, "far", () => NOW);
+  const side = new StoreBridgeSide(store, "far", () => now);
+  const upstream = new StoreBridgeSide(store, "other", () => now);
   await side.mirror(direct);
-  await new StoreBridgeSide(store, "other", () => NOW).mirror(relay);
+  await upstream.mirror(relay);
   const changes: BridgeChange[] = [], failures: Error[] = [];
   const subscribe = (log?: (message: string) => void) => {
     const unsubscribe = side.subscribeChanges(kind => changes.push(kind), error => failures.push(error), log);
@@ -117,7 +119,8 @@ const fixture = async () => {
     await turn();
     expect(failures).toEqual([]);
   };
-  return { root, store, side, native, direct, relay, host, participant, identity, renew, changes, failures, subscribe, fire };
+  return { root, store, side, upstream, native, direct, relay, host, participant, identity, renew, changes, failures, subscribe, fire,
+    advance: (ms: number) => (now += ms) };
 };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const frames = () => {
@@ -218,7 +221,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
   });
 
   // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667
-  it("reuses a full snapshot for another link's live-shaped mirror renewal", async () => {
+  it("emits a lease wake for another link's live mirror renewal only after the SQLite fence", async () => {
     const f = await fixture();
     const id = f.relay.hosts[0]!.record.id;
     const lease = readHostLease(f.root, id)!;
@@ -228,16 +231,97 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     clearInputs();
     const m = measure(f);
     const previous = readHostLease(f.root, id)!;
+    f.advance(5_000);
     writeHostLease(f.root, { ...previous, updatedAt: previous.updatedAt + 5_000, expiresAt: previous.expiresAt + 5_000,
       mirror: { ...previous.mirror!, observedAt: previous.mirror!.observedAt + 5_000,
         sourceObservedAt: previous.mirror!.sourceObservedAt + 5_000,
         sourceUpdatedAt: previous.mirror!.sourceUpdatedAt + 5_000,
         sourceExpiresAt: previous.mirror!.sourceExpiresAt + 5_000 } });
+    const fence = m.fences.getMockImplementation()!;
+    m.fences.mockReturnValue(false);
+    vi.useFakeTimers();
+    try {
+      observation.notify.get(f.root)!("presence");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(m.fences).toHaveBeenCalledTimes(3);
+      expect(f.changes).toEqual([]); // A rejected capture neither notifies nor settles the renewal.
+      m.fences.mockImplementation(fence);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(f.changes.splice(0)).toEqual(["lease"]);
+      observation.notify.get(f.root)!("presence"); // Identical receipt, no extra wake or scan.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.changes).toEqual([]);
+      m.expectAttempts([], [false, false, false, false]);
+      expect(m.fences).toHaveBeenCalledTimes(5);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["sqlite", "file"] as const)("wakes for a lapsed relay only once a matching receipt is live (%s)", async backend => {
+    const f = await fixture(backend);
+    const source = f.relay.hosts[0]!;
+    const prior = readHostLease(f.root, source.record.id)!;
+    const now = f.advance(16_000);
+    expect((await f.side.relayPresence()).hosts).toEqual([]);
+    f.subscribe();
+    // Later timestamps are not authority when the lease belongs to a different incarnation.
+    writeHostLease(f.root, { ...prior, incarnationToken: "replaced-owner", expiresAt: now + 15_000,
+      mirror: { remoteHost: "other", observedAt: now, sourceUpdatedAt: now, sourceObservedAt: now, sourceExpiresAt: now + 60_000 } });
     await f.fire();
-    expect(frames()).toEqual([]);
-    expect(f.changes).toEqual([]); // Other-link TTLs are not part of this observer's projections.
-    m.expectAttempts([], [false]);
-    expect(m.fences).toHaveBeenCalledTimes(1);
+    expect(f.changes).toEqual([]);
+    expect((await f.side.relayPresence()).hosts).toEqual([]);
+    writeHostLease(f.root, prior);
+    await f.upstream.renewMirroredLeases([{ record: { ...source.record, updatedAt: now },
+      observedAt: now, expiresAt: source.expiresAt }], now);
+    await f.fire();
+    expect(f.changes).toEqual(["lease"]);
+    expect((await f.side.relayPresence()).hosts).toMatchObject([{ record: { id: source.record.id } }]);
+  });
+
+  it("flushes a burst of fenced relay renewals at one fixed deadline, without idle repeats", async () => {
+    const f = await fixture();
+    const far = new MeshStore(path.join(f.root, "far"), 64 * 1024, 100, { stateBackend: "file" });
+    cleanup.push(() => far.closeState());
+    const remote = new StoreBridgeSide(far, "hub");
+    const mirror = vi.spyOn(remote, "mirror");
+    const sampleTimes: number[] = [];
+    const presence = f.side.presence.bind(f.side);
+    vi.spyOn(f.side, "presence").mockImplementation(() => { sampleTimes.push(Date.now()); return presence(); });
+    const bridge = new MeshBridge({ localName: "hub", remoteName: "far", local: f.side, remote,
+      cursorPath: path.join(f.root, "cursor.json") });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(NOW);
+    const running = bridge.run();
+    void running.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(mirror).toHaveBeenCalledTimes(1));
+      const source = f.relay.hosts[0]!;
+      for (let tick = 1; tick <= 3; tick++) {
+        await vi.advanceTimersByTimeAsync(NOW + tick * 1_000 - Date.now());
+        const now = f.advance(1_000);
+        await f.upstream.renewMirroredLeases([{ record: { ...source.record, updatedAt: now },
+          observedAt: now, expiresAt: source.expiresAt }], now);
+        observation.notify.get(f.root)!("presence");
+      }
+      const untilFlush = sampleTimes[0]! + 5_000 - Date.now();
+      f.advance(untilFlush - 1);
+      await vi.advanceTimersByTimeAsync(untilFlush - 1);
+      expect(sampleTimes).toHaveLength(1);
+      f.advance(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(mirror).toHaveBeenCalledTimes(2));
+      expect(sampleTimes[1]! - sampleTimes[0]!).toBe(5_000);
+      expect(mirror.mock.calls[1]?.[0].hosts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ record: expect.objectContaining({ id: source.record.id, updatedAt: NOW + 3_000 }) }),
+      ]));
+      observation.notify.get(f.root)!("presence"); // No change to export.
+      f.advance(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mirror).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      await bridge.stop();
+      await running;
+    }
   });
 
   // catch: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/21667

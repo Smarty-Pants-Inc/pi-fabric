@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as atomic from "../src/core/atomic-write.js";
 import { processIncarnation } from "../src/core/atomic-write.js";
@@ -315,76 +317,96 @@ describe("participant files", () => {
 
   it.each([false, true])("a slow injected Windows probe cannot lapse a live owner observed from another process (files-only=%s)", async (filesOnly) => {
     const root = meshRoot();
-    if (filesOnly) await setPolicy(root);
-    let commands = 0;
-    const native = atomic.createProcessIncarnationReader({
-      platform: "win32", systemRoot: "C:\\Windows",
-      run: async () => { commands++; await new Promise((resolve) => setTimeout(resolve, 900)); return "639264528000000000\r\n"; },
-    });
-    const sync = vi.spyOn(childProcess, "execFileSync");
-    let status: "idle" | "running" = "idle";
-    const identity: MeshIdentity = { ...identityOf("alpha"), kind: "agent" };
-    const alpha = new ParticipantDirectory(new MeshStore(root, 64 * 1024, 1_000), {
-      enabled: true, hostId: identity.id, rootId: identity.id, identity, heartbeatMs: 100, leaseMs: 300, reapDeadHosts: false,
-    });
-    alpha.registerSource(() => Array.from({ length: 12 }, (_, index) => record(index === 0 ? "alpha" : `key-${index}`, { kind: "agent", rootId: identity.id, status })));
-    directories.push(alpha);
-    // Establish the authoritative host before observing the slow update. The first
-    // files-only publish may briefly precede its first shared host record; that is
-    // not lease expiry (the fresh file lease already prevents ownership takeover).
-    await alpha.start();
-    const ready = path.join(root, "observer.ready");
-    const stop = path.join(root, "observer.stop");
-    fs.mkdirSync(root, { recursive: true });
+    const heartbeatMs = 100, leaseMs = 300;
     const code = `
       import { createJiti } from "jiti";
       import { pathToFileURL } from "node:url";
-      import fs from "node:fs";
       const jiti = createJiti(pathToFileURL(process.cwd() + "/index.js").href);
       const { MeshStore } = await jiti.import("./src/mesh/store.ts");
       const { ParticipantDirectory } = await jiti.import("./src/topology/participant-directory.ts");
       const { readHostLease } = await jiti.import("./src/topology/host-leases.ts");
-      const [root, ready, stop] = process.argv.slice(1);
+      const root = process.argv[1];
       const identity = { id: "observer", kind: "agent", name: "observer" };
       const observer = new ParticipantDirectory(new MeshStore(root, 65536, 1000), {
         enabled: true, hostId: identity.id, rootId: identity.id, identity, reapDeadHosts: false,
       });
-      let samples = 0, lapses = 0, seen = 0;
-      fs.writeFileSync(ready, "");
-      const deadline = Date.now() + 10000;
-      while (!fs.existsSync(stop) && Date.now() < deadline) {
+      process.on("message", request => {
+        if (request === "stop") {
+          observer.mesh.closeState();
+          process.disconnect();
+          return;
+        }
         const lease = readHostLease(root, "session:alpha");
-        if (lease) { samples++; if (lease.expiresAt < Date.now()) lapses++; }
-        const participant = observer.list({ fresh: true, includeStale: true }).find(p => p.id === "session:alpha");
-        if (participant) { seen++; if (participant.stale || participant.ownerHostId !== "session:alpha") lapses++; }
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      console.log(JSON.stringify({ samples, lapses, seen, stopped: fs.existsSync(stop) }));`;
-    const child = spawn(process.execPath, ["--input-type=module", "-e", code, root, ready, stop], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
+        const participant = observer.list({ fresh: true, includeStale: true }, request.now).find(p => p.id === "session:alpha");
+        process.send({ updatedAt: lease?.updatedAt, expiresAt: lease?.expiresAt,
+          ownerHostId: participant?.ownerHostId, stale: participant?.stale });
+      });
+      process.send("ready");`;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code, root], { cwd: process.cwd(), stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    let stderr = "";
+    child.stderr!.on("data", (chunk) => { stderr += chunk; });
     const closed = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-    // Avoid an unhandled rejection on early startup failure; still check it below.
-    closed.catch(() => undefined);
+    closed.catch(() => undefined); // startup errors are joined in finally
+    const receive = () => once(child, "message", { signal: AbortSignal.timeout(10_000) }).then(([message]) => message);
+    const observe = async () => {
+      const response = receive();
+      child.send({ now: Date.now() });
+      const seen = await response as { updatedAt: number; expiresAt: number; ownerHostId: string; stale: boolean };
+      expect(seen).toMatchObject({ ownerHostId: "session:alpha", stale: false });
+      expect(seen.expiresAt).toBeGreaterThan(Date.now());
+      return seen;
+    };
+    let enteredProbe!: () => void;
+    const probeStarted = new Promise<void>(resolve => { enteredProbe = resolve; });
+    let finishProbe!: () => void;
+    const probeResult = new Promise<string>(resolve => { finishProbe = () => resolve("639264528000000000\r\n"); });
+    const run = vi.fn(() => { enteredProbe(); return probeResult; });
+    const native = atomic.createProcessIncarnationReader({ platform: "win32", systemRoot: "C:\\Windows", run });
+    let pending: Promise<void> | undefined;
     try {
-      await vi.waitFor(() => expect(fs.existsSync(ready)).toBe(true), { timeout: 10_000, interval: 20 });
+      expect(await receive()).toBe("ready");
+      // Advance host time only when testing a heartbeat; child startup, filesystem
+      // latency and IPC scheduling must not spend the synthetic 300ms lease.
+      const epoch = Date.now();
+      vi.useFakeTimers({ now: epoch, toFake: ["Date", "setTimeout", "clearTimeout"] });
+      vi.spyOn(performance, "now").mockImplementation(() => Date.now() - epoch);
+      if (filesOnly) await setPolicy(root);
+      let status: "idle" | "running" = "idle";
+      const identity: MeshIdentity = { ...identityOf("alpha"), kind: "agent" };
+      const alpha = new ParticipantDirectory(new MeshStore(root, 64 * 1024, 1_000), {
+        enabled: true, hostId: identity.id, rootId: identity.id, identity, heartbeatMs, leaseMs, reapDeadHosts: false,
+      });
+      alpha.registerSource(() => Array.from({ length: 12 }, (_, index) => record(index === 0 ? "alpha" : `key-${index}`, { kind: "agent", rootId: identity.id, status })));
+      directories.push(alpha);
+      await alpha.start(); // fully publish the authoritative host before observing the update
+      const initial = await observe();
+      const sync = vi.spyOn(childProcess, "execFileSync");
       vi.spyOn(atomic, "ownProcessIncarnation").mockImplementation(native.own);
       status = "running";
-      await alpha.refresh();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(commands).toBe(1); // not one PowerShell per key or heartbeat
+      pending = alpha.refresh();
+      await Promise.race([probeStarted, pending.then(() => { throw new Error("refresh finished before starting the probe"); })]);
+      let previous = await observe();
+      while (Date.now() <= initial.expiresAt) {
+        await vi.advanceTimersByTimeAsync(heartbeatMs);
+        const seen = await observe();
+        expect(seen.updatedAt).toBeLessThanOrEqual(previous.expiresAt);
+        previous = seen;
+      }
+      expect(previous.updatedAt).toBeGreaterThan(initial.updatedAt);
+      finishProbe();
+      await pending;
+      expect(run).toHaveBeenCalledTimes(1); // not one PowerShell per key or heartbeat
       expect(sync).not.toHaveBeenCalled();
-      expect(readHostLease(root, "session:alpha")!.expiresAt).toBeGreaterThan(Date.now());
+      await observe();
       expect(readParticipantFiles(root)).toHaveLength(12);
     } finally {
-      fs.writeFileSync(stop, "");
-      expect(await closed, stderr).toBe(0); // join close before removing the owned root
+      finishProbe();
+      try { await pending; } finally {
+        vi.useRealTimers();
+        if (child.connected) child.send("stop");
+        expect(await closed, stderr).toBe(0); // join close before removing the owned root
+      }
     }
-    const result = JSON.parse(stdout.trim());
-    expect(result).toMatchObject({ lapses: 0, stopped: true });
-    expect(result.samples).toBeGreaterThan(20); // observed while the probe exceeded the lease
-    expect(result.seen).toBeGreaterThan(0);
   });
 
   it("before the fleet owner's switch, write each committed record to the shared state and its file", async () => {

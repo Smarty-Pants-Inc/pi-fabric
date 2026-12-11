@@ -376,6 +376,7 @@ describe("agent manager spawning primitives", () => {
 
   it("passes write policy and lineage to Pi children with a per-parent child index", async () => {
     const cwd = tempRoot("pi-fabric-wp7-lineage-");
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", undefined);
     const { manager, runRoot } = createManager(cwd, {
       fabricSessionId: "root-session",
       sessionId: () => "caller-session",
@@ -386,7 +387,7 @@ describe("agent manager spawning primitives", () => {
     expect(JSON.parse(firstArgs["write-policy"]!)).toEqual({ readOnly: true, writableRoots: [], shell: "deny" });
     expect(readAgentLineage(firstArgs.lineage)).toEqual({
       version: 1, rootSessionId: "root-session", parentSessionId: "caller-session",
-      runId: first.id, depth: 1, childIndex: 0, worker: true,
+      runId: first.id, depth: 1, childIndex: 0, worker: true, workItem: null,
     });
     const secondArgs = launchArgs(runRoot, second.id);
     // smarty-dev#15878: a short private TMPDIR when one fits the host's temp path, else the run's own tmp.

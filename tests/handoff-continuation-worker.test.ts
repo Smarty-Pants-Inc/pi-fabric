@@ -59,10 +59,13 @@ describe.skipIf(!fs.existsSync(workerPath))("real trajectory executor continuati
         : path.join(directory, "forbidden-native-pi"),
       fullCodeMode: true, fabricExtensionPath: path.resolve("dist/index.js"), runRoot: path.join(directory, "runs"),
     });
+    const workItem = "https://github.com/example/project/pull/42";
     const result = await manager.run({
       task: "Finish the implementation and verify it", model: "handoff-probe/executor", kernel: "typescript",
-      recursive: true, extensions: true, transport: "process", sessionSeed: seed,
+      recursive: true, extensions: true, transport: "process", sessionSeed: seed, workItem,
     });
+    const record = JSON.parse(fs.readFileSync(path.join(directory, "runs", result.id, "status.json"), "utf8"));
+    expect(record).toMatchObject({ parentRun: null, workItem });
     const log = fs.readFileSync(path.join(directory, "runs", result.id, "events.jsonl"), "utf8");
     expect(result, `${result.error}\n${result.stderr}\n${log.slice(-12_000)}`).toMatchObject({
       status: "completed", turns: 3, toolCalls: 2,

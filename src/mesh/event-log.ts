@@ -957,7 +957,14 @@ export class EventLog {
         liveCatchUp = this.#prepareLiveCatchUp(preflight);
         // Conservative bootstrap control: an archive without an off-lock head keeps ALL old
         // barriers for this publish. Existence never supplies the borrowed ancestry proof.
-        if (prefixScope && preflight.head()) prefixArchiveDir = preflight.dir;
+        const head = prefixScope ? preflight.head() : undefined;
+        if (prefixScope && head) {
+          prefixArchiveDir = preflight.dir;
+          // Pay the expected shard's ancestry here, before `.lock`; a locked index write in that
+          // provably unchanged shard then owes its fresh leaf only. A rollover (no shard yet), a
+          // different shard under the lock or any change keeps the full locked barriers.
+          prefixScope.prepareArchiveShard(preflight.dir, head.sequence + 1);
+        }
       }
     } catch (error) {
       if (!(error instanceof MeshArchiveRecoveryChanged) && input.dedupeKey &&

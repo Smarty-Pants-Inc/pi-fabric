@@ -168,7 +168,7 @@ export function leaseValue(entry: TransportKvEntry<unknown>): FabricKvHostLease 
 }
 
 type OwnedPresence = { record: FabricParticipantRecord; revision: number; writtenAt: number; refreshAt: number };
-type PendingPresenceCleanup = { record: FabricParticipantRecord; previous?: OwnedPresence; withdrawn?: boolean };
+type PendingPresenceCleanup = { record: FabricParticipantRecord; mayCreate: boolean; previous?: OwnedPresence; withdrawn?: boolean };
 type PresenceWaiter = { id: string; changed(): void; fail(error: unknown): void };
 
 /**
@@ -782,7 +782,8 @@ export class KvParticipantDirectory implements ParticipantView {
       } catch (readError) { this.#report(readError); }
       // Retire the CAS receipt while the outcome is unknown, but retain its exact
       // confirmed predecessor for reconciliation. Never adopt a read revision.
-      this.#queueCleanup(key, record, this.#owned.get(key));
+      // A forced refresh may use create-only even if it has an older receipt.
+      this.#queueCleanup(key, record, this.#owned.get(key), revision === 0);
       throw error;
     }
   }
@@ -868,10 +869,10 @@ export class KvParticipantDirectory implements ParticipantView {
     });
   }
 
-  #queueCleanup(key: string, record: FabricParticipantRecord, previous?: OwnedPresence): void {
+  #queueCleanup(key: string, record: FabricParticipantRecord, previous?: OwnedPresence, mayCreate = true): void {
     // A confirmed write that outlived its lease also invalidates the older receipt.
     this.#owned.delete(key);
-    this.#pendingCleanup.set(key, { record, ...(previous ? { previous } : {}) });
+    this.#pendingCleanup.set(key, { record, mayCreate, ...(previous ? { previous } : {}) });
     this.#requestCleanup();
   }
   #requestCleanup(): void {
@@ -906,7 +907,13 @@ export class KvParticipantDirectory implements ParticipantView {
       let current: TransportKvEntry<unknown> | undefined;
       try { current = await this.#presence.get(key, this.#signal(true)); }
       catch (error) { retryNeeded = true; this.#report(error); return; }
-      if (!current) return; // A delayed uncertain write may still appear on the watch.
+      if (!current) {
+        // After a successful absence read (including a tombstone from a delete
+        // whose ACK was lost), a late positive-revision CAS can't match. Only
+        // a delayed create can still appear; keep that cleanup intent armed.
+        if (!intent.mayCreate) this.#pendingCleanup.delete(key);
+        return;
+      }
       const confirmed = previous && current.revision === previous.revision && this.#same(current, previous.record);
       if (confirmed && !intent.withdrawn && !this.#closed) {
         this.#pendingCleanup.delete(key);

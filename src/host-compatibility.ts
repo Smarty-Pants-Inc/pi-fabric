@@ -70,6 +70,30 @@ export class FabricModelDeniedError extends Error {
   }
 }
 
+export type ModelClassDenial =
+  /** Configured, but the file is missing, unreadable, not JSON or not a known schema. */
+  | "table-unusable"
+  | "class-missing"
+  | "class-unknown"
+  /** No concrete provider/id or thinking level was established, so the row cannot be checked. */
+  | "model-unresolved"
+  | "outside-row";
+
+/**
+ * Class-table refusal before launch (`agents.modelPolicy.classTablePath`). The message is one
+ * line naming the table file, the row and how to add an exception.
+ */
+export class FabricModelClassDeniedError extends Error {
+  readonly code = "FABRIC_MODEL_CLASS_DENIED";
+  readonly denial: ModelClassDenial;
+
+  constructor(denial: ModelClassDenial, message: string) {
+    super(message.replace(/\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]/g, " "));
+    this.name = "FabricModelClassDeniedError";
+    this.denial = denial;
+  }
+}
+
 /** Check both raw intent and the canonical resolved key, case-insensitively. */
 export const assertFabricModelAllowed = (model: string | undefined, policy?: FabricModelPolicy): void => {
   const key = model?.trim().toLowerCase();

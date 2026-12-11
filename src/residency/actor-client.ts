@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { requireActorRunner } from "../agents/runner-registry.js";
 import type { ResidentDrainIntent } from "./drain.js";
 import { ResidentRequestExpiredError } from "./request-expiry.js";
-import { FabricModelDeniedError } from "../core/model-policy.js";
+import { FabricModelClassDeniedError, FabricModelDeniedError } from "../core/model-policy.js";
 import { ActorSessionResetCancelledError } from "../actors/session-reset-error.js";
 import { readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { throwIfAborted } from "../async-settlement.js";
@@ -303,6 +303,9 @@ export class ResidentActorClient {
               throw new FabricModelDeniedError(response.modelDenied.model,
                 typeof response.modelDenied.replacement === "string" ? response.modelDenied.replacement : undefined);
             }
+            if (response.errorCode === "FABRIC_MODEL_CLASS_DENIED" && response.modelClassDenied) {
+              throw new FabricModelClassDeniedError(response.modelClassDenied.denial, response.error ?? "Model policy class refused");
+            }
             throw new Error(response.error ?? "Resident host rejected actor request");
           }
           if (command.operation === "createActor" && !response.actor) throw new Error("Resident host returned no created actor");
@@ -319,7 +322,7 @@ export class ResidentActorClient {
       // These negotiated terminal errors are native pre-effect refusals. The
       // protected host transports any post-accept failure as slot uncertainty.
       if (error instanceof ResidentActorAuthorizationError || error instanceof ResidentCommandUnsupportedError ||
-          error instanceof FabricModelDeniedError || error instanceof FabricActorQueuedWorkError) { dispatched = false; throw error; }
+          error instanceof FabricModelDeniedError || error instanceof FabricModelClassDeniedError || error instanceof FabricActorQueuedWorkError) { dispatched = false; throw error; }
       if (error instanceof ResidentRequestExpiredError) throw residentRequestExpiredOutcome(this.#residencyDir, command, signal);
       let decision;
       try {

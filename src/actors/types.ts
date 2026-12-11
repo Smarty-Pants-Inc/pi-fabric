@@ -451,6 +451,8 @@ export interface FabricActorRequest extends FabricActorBatching {
   thinking?: FabricThinking;
   /** Opt-in per-activation shadow Choice; requires explicit model/effort pins. */
   routeClass?: "status-groom";
+  /** Row of the host's model-policy class table for every activation; fixed at creation. */
+  policyClass?: string;
   /** Trusted review/security/audit/needs-security-pass snapshot, never prompt-inferred. */
   protected?: boolean;
   tools?: string[];
@@ -573,6 +575,7 @@ export interface FabricActorInfo extends FabricActorBatching {
   /** Effective value for this caller after session bindings overlay project defaults. */
   thinking?: FabricThinking;
   routeClass?: "status-groom";
+  policyClass?: string;
   protected?: boolean;
   /** Owner-resolved live/last activation pin, distinct from this reader's overlay and project defaults. */
   resolvedBinding?: FabricActorRunBinding;

@@ -8,6 +8,7 @@ import { meshEventsNotDurable } from "./not-durable.js";
 import { FabricIdempotencyKeyReusedError } from "./control-idempotency.js";
 import { readJsonlPage } from "../log-tail.js";
 import { MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, MESH_ARCHIVE_CONFIG, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
+import { createKeyedGroupHoldTiming, type MarkFencePhase, type StateFenceCallback } from "./sqlite-holds.js";
 import { consumeInitialMeshLockAdmission, initialMeshLockAdmissionActive, withInitialMeshLockAcquisition, delay, errorCode, type MeshLock, type MeshStoreContext } from "./mesh-lock.js";
 import type { LockTimingContext } from "./commit-stats.js";
 import { jsonClone } from "./state-file.js";
@@ -107,7 +108,7 @@ export interface MeshPublishInput {
    * append, inside a caller's synchronous fence (the bridge's state write fence), under `.lock`.
    * A fence that throws before running it leaves nothing appended.
    */
-  fence?: <T>(commit: () => T) => T;
+  fence?: <T>(commit: StateFenceCallback<T>) => T;
 }
 
 export interface MeshTailResult {
@@ -239,7 +240,7 @@ const runSteps = <T>(steps: CommitSteps<T>): T => {
 interface KeyedGroupMember {
   input: MeshPublishInput;
   after: AfterUnlock;
-  start: () => CommitSteps<MeshEvent>;
+  start: StateFenceCallback<CommitSteps<MeshEvent>>;
   steps?: CommitSteps<MeshEvent>;
   at?: KeyedStage["stage"] | undefined;
   /** The live line's bytes (with its newline), known once the member reaches `anchor`. */
@@ -379,6 +380,7 @@ export class EventLog {
   readonly #groupQueue: KeyedGroupMember[] = [];
   #groupLeading = false;
   readonly #group: KeyedGroup = { uncounted: 0, owed: new Map(), replays: new Map() };
+  #groupTiming?: ReturnType<typeof createKeyedGroupHoldTiming>;
 
   /** Host-only. Configure before opening any producers; detaching the transport never discards rows. */
   enableOutbox(scope: string, committed: () => void, validate?: (event: MeshEvent) => void): void {
@@ -1022,7 +1024,7 @@ export class EventLog {
    * boundary and records the directory barriers it owes instead of paying them; the group pays each
    * once. The group, not this member, prepared the archive shard ancestry before `.lock`. */
   #preparePublish(input: MeshPublishInput, batch?: { appendStarted: boolean; bytes: number }, after?: AfterUnlock, prefixScope?: KeyedPublishPrefix,
-    capacityHeadroom?: DedupeCapacityHeadroom, group?: KeyedGroup): () => CommitSteps<MeshEvent> {
+    capacityHeadroom?: DedupeCapacityHeadroom, group?: KeyedGroup): StateFenceCallback<CommitSteps<MeshEvent>> {
     if (group && (input.fence || !input.dedupeKey || batch || prefixScope)) throw new Error("Only an unfenced keyed publish can join a group commit");
     this.#validateTopic(input.topic);
     if (input.to !== undefined && !input.to.trim()) throw new Error("Mesh recipient is empty");
@@ -1116,7 +1118,7 @@ export class EventLog {
       if (owed) owed.members.add(member);
       else group!.owed.set(directory, { pay: () => pay(directory, ...rest), members: new Set([member]) });
     };
-    const commitSteps = function* (this: EventLog): CommitSteps<MeshEvent> {
+    const commitSteps = function* (this: EventLog, groupMark?: MarkFencePhase): CommitSteps<MeshEvent> {
       if (after) { after.finish = undefined; after.receipt = undefined; }
       input.signal?.throwIfAborted();
       const receiptPath = input.dedupeKey ? this.#dedupePath(input.dedupeKey, ".json") : undefined;
@@ -1173,10 +1175,12 @@ export class EventLog {
       // Only a new single archived keyed append gets this publish's proof. Recovery above,
       // batch, prior receipts and changed off-lock archive selection retain their defaults.
       let publishNamespace: ReturnType<KeyedPublishPrefix["forArchive"]>;
-      const appendSteps = function* (this: EventLog): CommitSteps<{ event: MeshEvent; line: string; bytes: number }> {
+      const appendSteps = function* (this: EventLog, mark?: MarkFencePhase): CommitSteps<{ event: MeshEvent; line: string; bytes: number }> {
+        mark?.("append-admit");
         // Unknown admission/data/outbox errors and possible partial appends must never replay.
         consumeInitialMeshLockAdmission(this.root);
         input.admit?.();
+        mark?.("event-prepare");
         const createdAt = Date.now();
         const eventData = stamp ? jsonClone(stamp(createdAt)) : fixedData;
         const counter = this.#readSequenceState();
@@ -1228,10 +1232,13 @@ export class EventLog {
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
         // A group's earlier members hold admitted keys whose intents are not on disk yet: count them.
         // Its earlier replays' receipts are confirmed before any is evicted.
-        if (intentPath && !capacityHeadroom?.allowed && !censusAdmits &&
-            this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0, group?.replays) >= this.#maxDedupeReceipts) {
-          throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+        if (intentPath && !capacityHeadroom?.allowed && !censusAdmits) {
+          mark?.("receipt-capacity");
+          if (this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0, group?.replays) >= this.#maxDedupeReceipts) {
+            throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+          }
         }
+        mark?.("resident-wake");
         // Match and bound the wake set before touching the live/archive event. Overflow
         // remains a durable pending nudge for the next delivery, never a post-append throw.
         // A failed append can leave only a harmless nudge; actor cursors still own delivery.
@@ -1242,6 +1249,7 @@ export class EventLog {
         // ponytail: the archive's fdatasync (~15 ms on Dev1's NVMe) runs under the lock, so a
         // burst of 160 publishes held other writers up to 1.3 s at 5x the fleet rate. If the
         // lock's held share matters (#816), sync after unlocking so concurrent syncs share a commit.
+        mark?.("sequence-reserve");
         this.#writeSequence(sequence);
         if (process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE) pauseAfterReserveForTest(process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE, sequence);
         let liveOffset = 0;
@@ -1250,16 +1258,20 @@ export class EventLog {
         if (intentPath) {
           // A durable negative lookup exists before the intent. Only begin() can replace it
           // with the synced archive line address, before any live append.
-          // Grouped: the same shard barrier (prepared leaf or full chain), paid once for every anchor.
-          const namespace = publishNamespace;
-          archive?.reserveLookup(sequence, group
-            ? owe((directory: string, archiveDir: string, meshRoot: string, reserved: number) => namespace
-              ? namespace.syncIndexDirectory(directory, archiveDir, meshRoot, reserved) : syncDirectoryChain(directory))
-            : publishNamespace?.syncIndexDirectory);
+          if (archive) {
+            mark?.("absent-index");
+            // Grouped: the same shard barrier (prepared leaf or full chain), paid once for every anchor.
+            const namespace = publishNamespace;
+            archive.reserveLookup(sequence, group
+              ? owe((directory: string, archiveDir: string, meshRoot: string, reserved: number) => namespace
+                ? namespace.syncIndexDirectory(directory, archiveDir, meshRoot, reserved) : syncDirectoryChain(directory))
+              : publishNamespace?.syncIndexDirectory);
+          }
           // A group plans this event's live offset: the live end plus the lines of the members whose
           // intents precede it in this hold (each is appended in that order or its successors retry).
           const planned = yield { stage: "anchor", bytes: bytes + 1 };
           if (planned !== undefined) liveOffset = planned;
+          mark?.("receipt-intent");
           // This is the crash fence: the intent is durable before the live append begins.
           const intentBarrier = after?.namespace ? receiptDirectoryBarrier(after.namespace) : undefined;
           writeFileAtomic(intentPath, JSON.stringify({
@@ -1271,38 +1283,46 @@ export class EventLog {
         }
         const outbox = this.#outbox;
         if (outbox) {
+          mark?.("outbox-intent");
           writeFileAtomic(path.join(outboxDirectory(this.root, outbox.scope), outboxName(event)), JSON.stringify({
             format: 1, scope: outbox.scope, event, liveOffset, generation: this.#readGeneration(),
             ...(archive ? { archiveDir: archive.dir } : {}),
           } satisfies MeshEventOutboxRow), { durable: true });
         }
         if (group) {
+          mark?.("group-live-offset");
           // The intent names the planned offset: append nothing anywhere unless the live log ends there.
           let size = 0;
           try { size = fs.statSync(this.#eventsPath).size; }
           catch (error) { if (errorCode(error) !== "ENOENT") throw error; }
           if (size !== liveOffset) throw new KeyedGroupRetry(new Error("Mesh live log moved under a group commit"));
         }
-        const pending = archive?.begin({ event, line }, publishNamespace?.syncIndexDirectory);
+        const pending = archive?.begin({ event, line }, publishNamespace?.syncIndexDirectory, mark);
+        mark?.("live-append");
         // Test-only process-death fence: unlike an append exception, no rollback can run.
         if (receiptPath && pending && process.env.PI_FABRIC_TEST_CRASH_AFTER_ARCHIVE_BEGIN === "1") process.kill(process.pid, "SIGKILL");
         try {
           if (batch) batch.appendStarted = true;
           fs.appendFileSync(this.#eventsPath, `${line}\n`, { encoding: "utf8", mode: 0o600 });
         } catch (error) {
-          if (pending) archive!.rollback(pending);
+          if (pending) { mark?.("archive-cutback"); archive!.rollback(pending); }
           throw error;
         }
         // Notify at the actual append boundary, not publish()'s return: a later archive/receipt
         // failure, a partial batch or a throwing transact callback must not strand committed rows.
         // The host callback only schedules off-lock work and must never change commit's outcome.
-        try { outbox?.committed(); } catch { /* durable row is retried by owner maintenance */ }
+        if (outbox) {
+          mark?.("outbox-schedule");
+          try { outbox.committed(); } catch { /* durable row is retried by owner maintenance */ }
+        }
         // This distinct fence leaves the live event complete but the sidecar unconfirmed.
         if (receiptPath && pending && process.env.PI_FABRIC_TEST_CRASH_BEFORE_ARCHIVE_COMMIT === "1") process.kill(process.pid, "SIGKILL");
-        if (pending) archive!.commit(pending);
+        if (pending) archive!.commit(pending, true, mark);
         return { event, line, bytes };
       };
-      const { event, bytes } = input.fence ? input.fence(() => runSteps(appendSteps.call(this))) : yield* appendSteps.call(this);
+      const { event, bytes } = input.fence
+        ? input.fence(mark => runSteps(appendSteps.call(this, mark)))
+        : yield* appendSteps.call(this, groupMark);
       // Test-only crash fence for the installed-Pi recovery proof; production never sets this.
       if (receiptPath && process.env.PI_FABRIC_TEST_CRASH_AFTER_LIVE_APPEND === "1") process.kill(process.pid, "SIGKILL");
       if (receiptPath && after && !archive) {
@@ -1315,6 +1335,7 @@ export class EventLog {
         // live barrier once, after its last member's live append.
         if (group) yield { stage: "appended", live: publishNamespace?.syncLiveNamespace };
         else this.#confirmEventFile(this.#eventsPath, false, publishNamespace?.syncLiveNamespace);
+        groupMark?.("group-receipt");
         // Single and batch: the checked prepared-namespace leaf barrier (as for the intent);
         // an unprepared/changed namespace keeps the complete default barriers.
         const syncDirectory = after?.namespace && receiptDirectoryBarrier(after.namespace);
@@ -1322,6 +1343,7 @@ export class EventLog {
           : syncDirectory ? { syncDirectory } : {}) });
         yield { stage: "receipt" };
         if (intentPath) {
+          groupMark?.("group-intent-unlink");
           this.#removeDedupeIntent(intentPath, group ? owe(syncDirectory || syncPathNamespace) : syncDirectory);
           yield { stage: "unlinked" };
         }
@@ -1338,7 +1360,7 @@ export class EventLog {
       }
       return event;
     };
-    return () => commitSteps.call(this);
+    return groupMark => commitSteps.call(this, groupMark);
   }
 
   /**
@@ -1400,7 +1422,7 @@ export class EventLog {
     const recoveryDeadline = Date.now() + this.#lock.lockTimeoutMs;
     for (;;) {
       const after: AfterUnlock = {};
-      let start: () => CommitSteps<MeshEvent>;
+      let start: KeyedGroupMember["start"];
       // Off-lock, as for a single publish: validation, encoding and the archive preflight.
       try { start = this.#preparePublish(input, undefined, after, undefined, undefined, this.#group); }
       catch (error) {
@@ -1484,13 +1506,15 @@ export class EventLog {
       prefixArchiveDir = undefined;
     }
     let taken: KeyedGroupMember[] = [];
+    const timeHold = this.#groupTiming ??= createKeyedGroupHoldTiming(this.root);
+    const waitStarted = performance.now();
     try {
-      await this.#lock.withLock(() => {
+      await this.#lock.withLock(() => timeHold(waitStarted, mark => {
         group.prefixScope = preparation.prefixScope;
         group.prefixArchiveDir = prefixArchiveDir;
-        try { taken = this.#commitGroup(queue, preparation.receiptNamespace, replaysOnly); }
+        try { taken = this.#commitGroup(queue, preparation.receiptNamespace, replaysOnly, mark); }
         finally { group.prefixScope = undefined; group.prefixArchiveDir = undefined; }
-      }, undefined, "publish");
+      }), undefined, "publish");
     } catch (error) {
       // No hold (a lock timeout or refusal) took nobody: the head fails as its single publish would,
       // with every member past its own lock budget; the others wait for the next hold. A failure
@@ -1521,7 +1545,7 @@ export class EventLog {
    * `replaysOnly` (the archive preparation failed): admit queued receipt replays up to the first write.
    * Returns the members it took, each with an outcome.
    */
-  #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined, replaysOnly = false): KeyedGroupMember[] {
+  #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined, replaysOnly: boolean, mark?: MarkFencePhase): KeyedGroupMember[] {
     const group = this.#group, members: KeyedGroupMember[] = [], keys = new Set<string>();
     const started = performance.now();
     const fail = (member: KeyedGroupMember, error: unknown): void => {
@@ -1543,7 +1567,8 @@ export class EventLog {
     const expect = (member: KeyedGroupMember, stage: KeyedStage["stage"]): void => {
       if (member.at !== undefined && member.at !== stage) fail(member, new Error(`Keyed group member stopped at ${member.at}, not ${stage}`));
     };
-    const pay = (): void => {
+    const pay = (phase: "group-anchor-dir-sync" | "group-intent-dir-sync" | "group-receipt-dir-sync" | "group-unlink-dir-sync"): void => {
+      if (group.owed.size) mark?.(phase);
       for (const owed of group.owed.values()) {
         try { owed.pay(); } catch (error) { for (const member of owed.members) fail(member, error); }
       }
@@ -1564,13 +1589,15 @@ export class EventLog {
         keys.add(member.input.dedupeKey!);
         members.push(member);
         member.after.namespace = namespace;
-        member.steps = member.start();
+        mark?.("group-admit");
+        member.steps = member.start(mark);
         advance(member);
         expect(member, "anchor");
         if (member.at === "anchor") group.uncounted++;
       }
-      pay();
+      pay("group-anchor-dir-sync");
       // Intents, each at the live end plus the lines of the members whose intents precede it.
+      mark?.("group-live-offset");
       let offset = 0;
       try { offset = fs.statSync(this.#eventsPath).size; }
       catch (error) { if (errorCode(error) !== "ENOENT") for (const member of at("anchor")) fail(member, error); }
@@ -1580,7 +1607,7 @@ export class EventLog {
         if (member.at === "intent") offset += member.bytes;
       }
       group.uncounted = 0;
-      pay();
+      pay("group-intent-dir-sync");
       // Archive and live append, one member at a time.
       const fresh = new Set<KeyedGroupMember>();
       let broken: unknown;
@@ -1593,16 +1620,18 @@ export class EventLog {
       }
       const appended = at("appended");
       if (appended.length) {
+        mark?.("group-live-sync"); // File and namespace barrier for the whole group.
         try { this.#confirmEventFile(this.#eventsPath, false, appended.at(-1)!.live); }
         catch (error) { for (const member of appended) fail(member, error); }
       }
       for (const member of at("appended")) { advance(member); expect(member, "receipt"); }
-      pay();
+      pay("group-receipt-dir-sync");
       for (const member of at("receipt")) { advance(member); expect(member, "unlinked"); }
-      pay();
+      pay("group-unlink-dir-sync");
       for (const member of at("unlinked")) { advance(member); expect(member, "unlinked"); }
       // Once for the group, as a single publish compacts after its own append.
       if (fresh.size) {
+        mark?.("group-compact");
         try { this.#compactEventLog(group.replays); }
         catch (error) { for (const member of fresh) if (member.outcome && "event" in member.outcome) member.outcome = { error }; }
       }

@@ -1,14 +1,17 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+import { build } from "esbuild";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { MeshLockTimeoutError } from "../src/mesh.js";
-import { CompletionJournal, saveCompletion } from "../src/agents/completion-journal.js";
+import { CompletionJournal, completionConsumed, consumeCompletion, saveCompletion } from "../src/agents/completion-journal.js";
 import { ResidencyClient } from "../src/residency/client.js";
-import { RESIDENT_HOST_FORMAT, residentDeliveryPrefix, type ResidentHostConfig } from "../src/residency/protocol.js";
+import { RESIDENT_HOST_FORMAT, residentDeliveryPrefix, residentHostId, residentRoot, type ResidentHostConfig } from "../src/residency/protocol.js";
 import { closeNatsStateBackend, NatsStateBackend, openNatsStateBackend } from "../src/mesh/state-backend-nats.js";
 import { fakeJetStream } from "./helpers/nats-jetstream-fake.js";
 import type { FabricMainAgentTarget } from "../src/main-agent.js";
@@ -31,7 +34,7 @@ const fixture = () => {
     workerPath: "worker.js", fabricExtensionPath: "index.js", piBinary: "pi", claudeBinary: "claude", vedaBinary: "veda",
   };
   fs.mkdirSync(path.join(config.meshRoot, "agent-completions"), { recursive: true });
-  const mesh = new MeshStore(config.meshRoot, config.mesh.maxEventBytes, config.mesh.maxReadEvents);
+  const mesh = new MeshStore(config.meshRoot, config.mesh.maxEventBytes, config.mesh.maxReadEvents, { stateBackend: "file" });
   const client = new ResidencyClient({ config, mesh, participants: {} as FabricParticipantSource,
     mainAgent: { local: true } as FabricMainAgentTarget });
   const read = vi.spyOn(mesh, "stateToken");
@@ -47,6 +50,77 @@ const fixture = () => {
 };
 
 describe("resident client event-driven delivery", () => {
+  it.each(["single", "concurrent", "replacement"] as const)("retires a consumed foreign delivery: %s", async (scenario) => {
+    const { root, mesh, config, cleanup } = fixture();
+    const foreign = "session:producer";
+    const id = "a".repeat(32);
+    const envelopeId = "completed-delivery";
+    const key = residentDeliveryPrefix(foreign) + envelopeId;
+    const identity = { id: residentHostId(foreign), name: "resident", kind: "actor" as const };
+    const envelope = { format: RESIDENT_HOST_FORMAT, id: envelopeId, rootId: foreign,
+      from: { id, name: "producer", kind: "agent" }, agentCompletionId: id,
+      message: "completed", delivery: "followUp", triggerTurn: true };
+    const release = path.join(root, "release");
+    const mainCount = scenario === "concurrent" ? 2 : 1;
+    const run = promisify(execFile);
+    let joined: Promise<PromiseSettledResult<{ stdout: string; stderr: string }>[]> | undefined;
+    try {
+      const original = await mesh.put({ key, identity, ifVersion: 0, value: envelope });
+      consumeCompletion(config.meshRoot, id, "producer");
+      expect(completionConsumed(config.meshRoot, id)).toBe(true);
+
+      // Bundle the real client/controller for Node, so child processes inherit the deletion guard.
+      const entry = path.join(root, "drainer.mjs");
+      fs.symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+      await build({ entryPoints: ["tests/fixtures/main-residency-drainer.ts"], outfile: entry, bundle: true,
+        packages: "external", platform: "node", format: "esm", target: "node24",
+        banner: { js: 'import { createRequire as fixtureCreateRequire } from "node:module"; const require = fixtureCreateRequire(import.meta.url);' } });
+      const markers = Array.from({ length: mainCount }, (_, index) => path.join(root, `ready-${index}`));
+      const children = markers.map((marker, index) => {
+        const sessionId = `drainer-${index}`;
+        const rootId = `session:${sessionId}`;
+        const residencyRoot = residentRoot(config.meshRoot, rootId);
+        fs.mkdirSync(residencyRoot, { recursive: true });
+        const file = path.join(root, `${sessionId}.json`);
+        fs.writeFileSync(file, JSON.stringify({ ...config, rootId, sessionId, residencyRoot }));
+        return run(process.execPath, [entry, file, key, marker, release], { timeout: 10_000 });
+      });
+      joined = Promise.allSettled(children);
+      await Promise.race([
+        until(() => markers.every(marker => fs.existsSync(marker)), 6_000),
+        Promise.race(children).then(({ stderr }) => { throw new Error(`Main exited before snapshot release: ${stderr}`); }),
+      ]);
+      // A different and unconsumed envelope version must survive the stale cleanup.
+      const liveId = "b".repeat(32);
+      const replacement = scenario === "replacement" ? await mesh.put({ key, identity, ifVersion: original.version,
+        value: { ...envelope, from: { ...envelope.from, id: liveId }, agentCompletionId: liveId } }) : undefined;
+      fs.writeFileSync(release, "");
+      const outcomes = (await joined).map(outcome => {
+        if (outcome.status === "rejected") throw outcome.reason;
+        const result = JSON.parse(outcome.value.stdout) as { pid: number; selectedVersion: number;
+          deliveries: number; retriesScheduled: number; retriesRun: number };
+        return { ...result, warnings: [...outcome.value.stderr.matchAll(/Fabric completion remains pending: .+Mesh compare-and-swap failed[^\n]*/g)]
+          .map(match => match[0]) };
+      });
+      expect(new Set(outcomes.map(result => result.pid)).size).toBe(mainCount);
+      for (const outcome of outcomes) {
+        expect(outcome.pid).not.toBe(process.pid);
+        expect(outcome.selectedVersion).toBe(original.version);
+        expect(outcome.deliveries).toBe(0);
+      }
+      expect(mesh.get(key, { fresh: true })).toEqual(replacement);
+      const warnings = outcomes.flatMap(result => result.warnings);
+      const total = { warnings: warnings.length, scheduled: outcomes.reduce((sum, result) => sum + result.retriesScheduled, 0),
+        ran: outcomes.reduce((sum, result) => sum + result.retriesRun, 0) };
+      const expected = replacement ? 1 : 0;
+      expect(total, warnings.join("\n")).toEqual({ warnings: expected, scheduled: expected, ran: expected });
+      if (replacement) expect(warnings[0]).toContain(`${key}: expected version ${original.version}, found ${replacement.version}`);
+    } finally {
+      if (joined) { fs.writeFileSync(release, ""); await joined; }
+      cleanup();
+    }
+  });
+
   it("idle: one startup catch-up drain, then no timers and no recurring drains", async () => {
     const { client, drains, cleanup } = fixture();
     vi.useFakeTimers();

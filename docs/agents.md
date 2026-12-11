@@ -691,6 +691,22 @@ await agents.tell({ id: supervisor.id, message: "Own the remaining migration." }
 return { audit, supervisor };
 ```
 
+##### Stopping a durable resident whose wake is refused
+
+If a dead resident reports `RESIDENT_WAKE_CONFIG_MISMATCH`, do not repair its config or wake it just to stop its actors: startup can run its retained queues first. The owning project's lead can use the local CLI on the owner machine, under the OS account that owns the mesh. This stops **all** durable actors for the selected root, in both actor registries; it does not stop other roots or session-residency actors. It requires Linux `flock`/`setpriv`, a file mesh, and the resident's established kernel fence.
+
+```sh
+fabric-actors stop-offline --mesh-root <mesh-directory> \
+  --resident <residency-directory-or-hex-prefix> --confirm-dead-root <exact-root-id> \
+  --drop-queued --main-stopped --evidence-file <local-attestation.txt>
+```
+
+`--main-stopped` is your attestation that you verified the original Main is down, not a liveness override. Record the session and process checks in the evidence file. The command refuses a live or uncertain holder, a held fence, unreadable records, and unresolved custody it cannot safely archive. For a live resident use the normal `agents.stop({ id, dropQueued: true })`. There is no dry run or per-actor option on the offline command.
+
+The CLI never starts a resident or runs an activation. It writes and verifies the ordinary `stopped-queues/*.jsonl` archives and `moved-to.jsonl` records before emptying the queue checkpoints. Older checkpoints combined queued, parked and overflow work without placement labels; all their items are kept and counted as `queued`. It marks the actors explicitly stopped and withdraws their retained wake routes without rewriting `config.json`, the retained config snapshot or the mesh event log. The final JSON receipt under the residency reports `live: 0` from registry readback, `archived` (the number of records moved in this operation) and each archive's path and hash. Only an explicit later `agents.requeueArchived` feeds these archives to a replacement actor.
+
+If the command reports an incomplete stop, keep the resident down and inspect `offline-stop-pending.json` and the listed archives. The marker blocks startup in releases that support offline stop; do not remove it, repair the wake mismatch, or start an older release to bypass it. This command does not automatically resume a partial stop.
+
 A Main session's actors keep a mesh cursor in the session's actor directory. After `/reload` or a restart of that session, they receive the topic events that were published while no runtime was reading them. A longer downtime replays only its last 10 minutes, and a new session starts at the current end of the log.
 
 A local Main with `mesh.enabled` has a work inbox (smarty-dev#754): `fleet.*` events whose `to` is its session id or name, and that no steer or follow-up delivered. Main receives them as one `<fabric-inbox>` message at turn start and when a completed run settles. An alias-addressed event younger than 60 s waits, so its steer arrives first. Exact-session events bypass that grace on idle wake, new-run start and completed settle; active-turn boundaries still leave time for their native steer. Confirmed steer/follow-up and consumed inbox receipts are indexed from the whole session history and cached per recipient across reloads. Delivery IDs take precedence over message IDs, then work keys, then ref-only fallback: distinct deliveries sharing a ref or key are not collapsed. The persisted cache is age-pruned at the inbox horizon and capped at 1,024 hashes, evicting oldest receipts first; its serialized cursor, receipts, timestamps and pending metadata target at most 75% of `mesh.maxEventBytes`. Canonical session history still suppresses receipts evicted by the capacity cap; the cache is not an unbounded lifetime ledger after history deletion. Cursor/pending recovery is independent of receipt eviction. Queued native messages are not receipts. An inbox message that enters a turn acknowledges its event IDs in the cursor state (smarty-dev#8962): they are never injected again, whether or not the session file confirms the message, and a fully acknowledged batch moves the cursor at once. A high-water sequence that is never lowered (a save merges the stored one) and up to 256 out-of-order acknowledged IDs stop a reload, a re-scan from an older cursor or a stale writer from injecting them again. The model also sees each inbox event once: the request-time `context` hook keeps the first copy of an event ID and cuts every later copy from the request, including copies Pi queued before the acknowledgement. A mixed batch keeps its new events. An acknowledged event whose first copy compaction summarized away is cut from every copy. The session file keeps every message. Addressed shadows older than 2 h are expired on the first drain, including saved pending batches and pending events the live log no longer returns, and counted in one passive `pi-fabric-inbox-summary` line without starting a model turn. `PI_FABRIC_INBOX_HORIZON_MS` configures the horizon in positive milliseconds; blank, invalid, zero or negative values use the 2 h default. Expiry changes only injection: the events remain available through `mesh.read`. On a Pi that queues a triggered message behind a live prompt preflight and reports that preflight with `ctx.isPromptPending()` (it sets `pi.hostCapabilities.triggeredMessageQueuesBehindPreflight`, Smarty-Pants-Inc/pi#74, and `promptPendingVisible`, Smarty-Pants-Inc/pi#76), an idle Main also reads the inbox when the mesh log changes and starts a turn for it (smarty-dev#1595, #4313). It does not poll: a non-persistent watch on the mesh root plus one timer for the exact next known deadline (steer grace, wake cooldown, or the bounded retry after a mesh lock timeout). An event addressed to the Main's exact session id wakes an idle Main at once, without the 60 s grace or the cooldown, and admits the earlier inbox events with it in order. An event addressed by session name keeps the 60 s grace, and events for other recipients never delay inbox work. The trade-off is at-least-once delivery: a steer that lands after the shadow was injected can repeat the work, though a confirmed receipt still suppresses the shadow. Because each wake is a model turn, an idle Main otherwise wakes at most once per 5 minutes (`PI_FABRIC_INBOX_WAKE_COOLDOWN_MS`); an event of kind `p0` or `steer` wakes it at once. If the filesystem watch fails, Fabric reports it in observation health, and idle wakes then wait for turn boundaries and known deadlines. Each idle wake publishes one `fabric.inbox.wake` event (kind `idle-wake`, data `{count, reason, ids}`), so wakes can be counted from the mesh log. After a run that the user cancelled, the idle wake stays off until the next turn starts. A provider error does not disarm future addressed work. While a prompt is in its preflight, the wake sends nothing: that prompt's turn start takes the batch. On an older Pi the idle wake is off: a wake could start a run while a prompt is still in its preflight, and that prompt would fail.
@@ -1559,14 +1575,22 @@ the backlog behind it (queue plus overflow) (smarty-dev#6337).
 Slow SQLite writer custody appends best-effort JSONL to `<mesh>/metrics/sqlite-holds.jsonl`
 (smarty-dev#16549). `PI_FABRIC_SQLITE_HOLD_MS` sets the hold threshold in milliseconds
 (default `2000`, `0` disables recording; invalid values use the default). Each line gives
-`v`, `at` (SQLite transaction end time), caller `tag`, holder `pid`, `release` (build SHA or package version),
+`v`, `at` (end of the measured work), caller `tag`, holder `pid`, `release` (build SHA or package version),
 `bridge` (this process hosts a bridge), `waitMs` (including async retries), `holdMs`,
 `commitMs` (the COMMIT call, including its fsync), `rollbackMs`, `outcome`, and `phases`
 with statement `tag`, `count`, `totalMs`, `changes` (from run results only), and `errors`.
 Statement tags are the SQL verb, known table (when present), eight-digit fingerprint and method,
-never SQL or bound values; a connection caps phase classes at 128 (overflow is `other`).
-Unmeasured JS/scheduling time remains in `holdMs`. Only holds exceeding the threshold emit,
-in a microtask after the SQLite transaction and synchronous cleanup. If this process is acquiring, holding or releasing a
+never SQL or bound values; a connection caps SQL phase classes at 128 (overflow is `other`).
+A `bridge-notification-fence` row also has fixed `app:*` phases for ownership checks and the
+synchronous per-event append, including archive operations and conditional receipt and wake writes.
+A `keyed-group-commit` row uses the same recorder while holding only the mesh `.lock`: it times
+per-event archive work and the shared directory and live-log barriers. `outcome: "close"` ends the
+sample, not the individual publication outcomes; there is no SQL, `commitMs` or `rollbackMs` time.
+For both tags, any nonzero threshold below 2,000 ms is raised to 2,000 ms. The app phases measure
+elapsed wall time, not CPU or device time, and may include SQL phase time; do not add them to the
+SQL phases. They contain no event metadata, identities or paths. Unmeasured time remains in `holdMs`.
+Only holds exceeding the threshold emit, in a microtask after the transaction or grouped `.lock`
+hold and synchronous cleanup. If this process is acquiring, holding or releasing a
 migration/create fence, lines wait until all such scopes finish releasing `.lock` and `custody.lock`,
 even across awaits; the last scope schedules the flush. At most 128 lines wait in memory (excess
 lines are dropped), with no timer or polling. The current file and one rotated `.1` are each capped at

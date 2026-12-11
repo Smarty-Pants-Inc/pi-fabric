@@ -23,7 +23,7 @@ import { NatsLocalProjection } from "../src/topology/nats-local-projection.js";
 import { KvParticipantDirectory } from "../src/topology/participant-view.js";
 import type { FabricKvHostLease, FabricParticipantRecord } from "../src/topology/types.js";
 import { kvWatchRetryCode, kvWatchRetryDelayMs, openNatsKv, openNatsKvForMachine, type NatsKvStore } from "../src/transport/nats/kv.js";
-import { TransportUnavailableError, type FabricTransport, type TransportBucket, type TransportKv, type TransportKvEvent } from "../src/transport/types.js";
+import { TransportUnavailableError, TransportUncertainError, type FabricTransport, type TransportBucket, type TransportKv, type TransportKvEvent } from "../src/transport/types.js";
 import { ensureTransportStream, INBOX_DUPLICATE_WINDOW_MS } from "../src/transport/nats/provision.js";
 import { transportInboxStream, transportInboxStreamSubject } from "../src/transport/nats/subjects.js";
 import { createPathBHarness, resolveNatsBinary, type PathBHarness } from "./helpers/nats-cluster.js";
@@ -785,6 +785,85 @@ describe.skipIf(!binary)("real authenticated NATS KV snapshot/ready/reset", () =
     const projected = readParticipantFiles(survivors[1]!.mesh.root, { maxAgeMs: 0 }).find(entry => entry.key === projectedKey);
     expect(projected?.value).toMatchObject({ id: peerId });
   }, 120_000);
+
+  it.each(["update", "create"] as const)("reconciles presence absence after an uncertain %s without leaving a ghost", async operation => {
+    const id = `session:presence-cleanup-${operation}`, incarnation = "presence-cleanup-1";
+    const owner = `${id}#${incarnation}`;
+    const token = createHash("sha256").update(id).digest("hex").slice(0, 32);
+    const key = `${A}.p.${token}`, leaseKey = `${A}.h.${token}`;
+    const transport = await openNatsTransport({ ...harness.runtimeOptions(harness.users.machineA), hostId: id });
+    const leases = transport.kv("leases"), presence = transport.kv("presence");
+    const controller = new AbortController();
+    const view = new KvParticipantDirectory({ transport, lease: { live: () => true, signal: controller.signal },
+      identityId: id, rootId: id, ownerIncarnation: incarnation });
+    const now = Date.now();
+    const record: FabricParticipantRecord = { format: 1, id, rootId: id, kind: "root", ownerHostId: id, ownerIdentityId: id,
+      ownerIncarnation: incarnation, name: id, status: "idle", runner: "pi", transport: "host",
+      capabilities: ["followUp"], controlProtocol: "v1", startedAt: now, updatedAt: now };
+    const lease: FabricKvHostLease = { id, identityId: id, rootId: id, incarnation, pid: process.pid,
+      pidStartTime: "12345", bootId: "presence-cleanup", updatedAt: now, expiresAt: now + 15_000 };
+    const waitRoute = async (live: boolean) => {
+      const signal = AbortSignal.timeout(5_000);
+      while (!view.ready || (view.resolve(id)?.live === true) !== live) await view.whenChanged(id, signal);
+    };
+    const put = presence.put.bind(presence), get = presence.get.bind(presence), remove = presence.delete.bind(presence);
+    const putSpy = vi.spyOn(presence, "put"), getSpy = vi.spyOn(presence, "get"), deleteSpy = vi.spyOn(presence, "delete");
+    let leaseRevision: number | undefined;
+    try {
+      leaseRevision = await leases.put(leaseKey, owner, lease, 0);
+      view.start();
+      await waitRoute(false);
+      if (operation === "create") {
+        let sendDelayed!: () => Promise<number>;
+        putSpy.mockImplementationOnce(async (k, o, value, expected) => {
+          expect(expected).toBe(0);
+          sendDelayed = () => put(k, o, value, expected);
+          throw new TransportUncertainError(k, value);
+        });
+        await expect(view.publish(record)).rejects.toBeInstanceOf(TransportUncertainError);
+        await view.reconcilePendingCleanup();
+        expect(await get(key)).toBeUndefined();
+        await expect(view.publish(record)).rejects.toThrow("Presence awaits uncertain admission cleanup");
+        const lateRevision = await sendDelayed();
+        await view.reconcilePendingCleanup();
+        expect(deleteSpy).toHaveBeenCalledWith(key, lateRevision, expect.any(AbortSignal));
+        expect(await get(key)).toBeUndefined();
+        return;
+      }
+      const first = await view.publish(record);
+      await waitRoute(true);
+      const updated = { ...record, status: "running", updatedAt: now + 1 } as const;
+      let uncertainRevision = 0;
+      putSpy.mockImplementationOnce(async (k, o, value, expected, signal) => {
+        expect(expected).toBe(first.revision);
+        uncertainRevision = await put(k, o, value, expected, signal);
+        getSpy.mockRejectedValueOnce(new TransportUnavailableError("read after uncertain CAS unavailable"));
+        throw new TransportUncertainError(k, value);
+      });
+      deleteSpy.mockImplementationOnce(async (k, expected, signal) => {
+        expect(expected).toBe(uncertainRevision);
+        expect(await remove(k, expected, signal)).toBe(true);
+        throw new TransportUncertainError(k, undefined);
+      });
+      await expect(view.publish(updated)).rejects.toBeInstanceOf(TransportUncertainError);
+      await view.reconcilePendingCleanup(); // Join the delete with the lost acknowledgement.
+      expect(uncertainRevision).toBeGreaterThan(first.revision);
+      expect(deleteSpy).toHaveBeenCalledOnce();
+      await waitRoute(false);
+      expect(await get(key)).toBeUndefined();
+      // Absence is decisive for a positive-revision write: its old CAS cannot win later.
+      await expect(put(key, owner, updated, first.revision)).rejects.toMatchObject({ code: "FABRIC_KV_CONFLICT" });
+      await view.reconcilePendingCleanup();
+      const restored = await view.publish(updated);
+      expect(restored.revision).toBeGreaterThan(uncertainRevision);
+      await waitRoute(true);
+    } finally {
+      putSpy.mockRestore(); getSpy.mockRestore(); deleteSpy.mockRestore();
+      await view.close();
+      if (leaseRevision !== undefined) await leases.delete(leaseKey, leaseRevision);
+      await transport.close();
+    }
+  }, 20_000);
 
   it("keeps broker revision order for concurrent updates from both authenticated machines", async () => {
     const { store: a } = await presence(A);

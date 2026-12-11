@@ -3122,6 +3122,9 @@ export class AgentManager {
         // the model and effort admitted here are the ones passed to the worker.
         if (!classPolicyExempt && this.config.modelPolicy?.classTablePath !== undefined) {
           classAdmission = await this.admitModelClass(request.policyClass, model, launchThinking(), runner);
+          if (classAdmission && runner !== "pi" && runner !== "pi-durable") {
+            throw new Error("Model class policy requires a native Pi provider dispatch boundary; runner was not started");
+          }
         }
         while (this.#releasePaused && !request.residentStartupProbe) await this.#waitForRelease(signal);
         if (this.#closing) throw new Error("Fabric agent manager is closing");
@@ -3879,8 +3882,18 @@ export class AgentManager {
               diagnostics.warn("src/agents/manager.ts", `[pi-fabric] Pre-worker rollback archive failed for ${id}: ${String(archiveError)}; original launch failure: ${String(error)}`);
             }
           }
-        } else if (shortTmpdir && !this.#runs.has(id) && !runTreeResourceVeto(runDirectory, 0, undefined, true, fs.existsSync(path.join(runDirectory, "status.json"))) &&
-          ownedShortTmpdir(shortTmpdir)) await removeTree(shortTmpdir).catch(() => undefined);
+        } else if (shortTmpdir && !transportLaunchReturned && !this.#runs.has(id) &&
+          !runTreeResourceVeto(runDirectory, 0, undefined, true, fs.existsSync(path.join(runDirectory, "status.json"))) &&
+          ownedShortTmpdir(shortTmpdir)) {
+          // A rejected launch can already have written nested run traces here.
+          // Use the same whole-root custody as #removeRunTree, but leave the
+          // primary run directory available to queued settlement and actor recovery.
+          try {
+            retainCleanupRoot(shortTmpdir, `${this.#runRoot}.trace-archive`, id, "agent cleanup private TMPDIR");
+          } catch (archiveError) {
+            diagnostics.warn("src/agents/manager.ts", `[pi-fabric] Launch-failure TMPDIR archive failed for ${id}: ${String(archiveError)}; original launch failure: ${String(error)}`);
+          }
+        }
         throw error;
       }
     };
@@ -8699,7 +8712,7 @@ export class AgentManager {
       ...(managed.residency === "durable" ? { residency: "durable" as const } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
-      ...policyRecordFields(managed.modelPolicy),
+      ...policyRecordFields(managed.latestRecord?.modelPolicy ?? managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),
@@ -8815,7 +8828,7 @@ export class AgentManager {
       ...(budget ? { budget } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
-      ...policyRecordFields(managed.modelPolicy),
+      ...policyRecordFields(record.modelPolicy ?? managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),

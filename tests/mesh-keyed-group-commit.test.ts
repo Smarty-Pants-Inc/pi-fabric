@@ -8,6 +8,7 @@ import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
 import { MeshLock } from "../src/mesh/mesh-lock.js";
 import { KEYED_GROUP_MAX_ADMIT_MS, KEYED_GROUP_MAX_EVENTS } from "../src/mesh/event-log.js";
 import { FabricIdempotencyKeyReusedError } from "../src/mesh/control-idempotency.js";
+import { sqliteHoldsPath, type SqliteHoldLine } from "../src/mesh/sqlite-holds.js";
 
 // Keyed group commit: keyed archived publishes of one store that queue behind `.lock` commit in one
 // hold, stage by stage, and share each directory barrier and the live barrier. Each event keeps its
@@ -182,6 +183,60 @@ describe.skipIf(!linux)("keyed group commit", () => {
     for (const [index, packet] of packets.entries()) expect(await store.publish({ ...packet, text: "again" })).toEqual(events[index]);
     store.closeState();
   }, 30_000);
+
+  it("attributes a slow group's archive and shared directory barriers, writing metrics after release", async () => {
+    const { root, archiveDir, store, seed } = await setup();
+    const metrics = sqliteHoldsPath(root);
+    const rows = (): SqliteHoldLine[] => fs.existsSync(metrics)
+      ? fs.readFileSync(metrics, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as SqliteHoldLine)
+      : [];
+    vi.stubEnv("PI_FABRIC_SQLITE_HOLD_MS", "0.000001");
+    try {
+      const fast = await store.publish({ topic: "mesh.group", from, dedupeKey: "fast-group-phase" });
+      expect(rows().filter(row => row.tag === "keyed-group-commit")).toHaveLength(0);
+      const shard = path.join(archiveDir, "sequence-index", "0");
+      const sleep = new Int32Array(new SharedArrayBuffer(4));
+      let shardStalls = 0, archiveStalls = 0;
+      const barriers = spyBarriers(root, call => {
+        if (call.directory && call.path === shard && !shardStalls) {
+          shardStalls++;
+          Atomics.wait(sleep, 0, 0, 1100);
+        }
+        if (call.op === "fdatasyncSync" && call.path.startsWith(archiveDir + path.sep) && !archiveStalls) {
+          archiveStalls++;
+          Atomics.wait(sleep, 0, 0, 1100);
+        }
+      });
+      const heldDuringMetrics: boolean[] = [];
+      const write = fs.writeSync.bind(fs);
+      vi.spyOn(fs, "writeSync").mockImplementation((...args: unknown[]) => {
+        if (Buffer.isBuffer(args[1]) && args[1].includes('"tag":"keyed-group-commit"')) {
+          heldDuringMetrics.push(fs.existsSync(path.join(root, ".lock")));
+        }
+        return Reflect.apply(write, fs, args) as number;
+      });
+      const packets = [0, 1].map(i => ({ topic: "mesh.group", from, dedupeKey: `slow-group-phase-${i}` }));
+      const events = (await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)), barriers.arm)).map(eventOf);
+      expect(live(root)).toEqual([seed, fast, ...events]);
+      expect([shardStalls, archiveStalls]).toEqual([1, 1]);
+      expect(heldDuringMetrics).toEqual([false]);
+      const grouped = rows().filter(row => row.tag === "keyed-group-commit");
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0]).toMatchObject({ outcome: "close", commitMs: 0, rollbackMs: 0 });
+      expect(grouped[0]!.holdMs).toBeGreaterThanOrEqual(2200);
+      const phases = new Map(grouped[0]!.phases.map(phase => [phase.tag, phase]));
+      for (const tag of ["group-anchor-dir-sync", "archive-segment-sync"]) {
+        expect(phases.get(`app:${tag}`)?.totalMs).toBeGreaterThanOrEqual(1100);
+      }
+      for (const tag of ["group-intent-dir-sync", "group-live-sync", "group-receipt-dir-sync", "group-unlink-dir-sync"]) {
+        expect(phases.get(`app:${tag}`)?.count).toBe(1);
+      }
+      expect(JSON.stringify(grouped)).not.toMatch(/slow-group-phase|fast-group-phase/);
+    } finally {
+      vi.unstubAllEnvs();
+      store.closeState();
+    }
+  }, 15_000);
 
   it("isolates per-event errors: refused, oversized, aborted and conflicting events fail alone", async () => {
     const { root, archiveDir, store, seed } = await setup();

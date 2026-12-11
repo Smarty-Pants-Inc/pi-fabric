@@ -5,6 +5,12 @@ import { AgentManager } from "../agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../config.js";
 import type { AgentHandleInfo, AgentRunRequest, AgentRunResult } from "../agents/types.js";
 
+function removeEmptyDirectory(directory: string): void {
+  try { fs.rmdirSync(directory); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 /** An owned, empty cwd avoids workspace instructions and source transfer. */
 export async function runJudgmentAgent(request: AgentRunRequest, limits: { timeoutMs: number; maxTokens: number }, signal: AbortSignal,
   options: { piBinary: string; workerPath: string }): Promise<AgentRunResult> {
@@ -36,6 +42,7 @@ export async function runJudgmentAgent(request: AgentRunRequest, limits: { timeo
   try { await manager.close(); } catch (error) { failure ??= error; }
   if (fs.existsSync(runs)) {
     const error = `agent_cleanup_unresolved: retained receipt root ${root}`;
+    console.warn(`[fabric-judge] ${error}`);
     if (!result && handle) {
       const receipt = manager.status(handle.id);
       const now = Date.now();
@@ -49,9 +56,15 @@ export async function runJudgmentAgent(request: AgentRunRequest, limits: { timeo
     if (!result) throw new Error(error);
     result = { ...result, status: "failed", error };
   } else {
-    // Close collects only durably saved, confirmed-exited runs. A remaining
-    // root (including an in-memory veto after marker failure) is never deleted.
-    fs.rmSync(root, { recursive: true, force: true });
+    // Close can move runs into a sibling archive. Touch only the directories
+    // created here, and let rmdir refuse to remove them if any contents remain.
+    try {
+      removeEmptyDirectory(cwd);
+      removeEmptyDirectory(root);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+      console.warn(`[fabric-judge] Cleanup left ${root} in place (${code}); inspect it for retained files`);
+    }
     if (failure) throw failure;
   }
   if (!result) throw failure ?? new Error("Judgment agent exited without a receipt");

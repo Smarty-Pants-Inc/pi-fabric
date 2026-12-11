@@ -5,6 +5,14 @@ import path from "node:path";
  * release this boundary; a dead launcher/host leaves escaped workers unproven. */
 export const watchdogCustodyPath = (root: string): string => path.join(root, "watchdog-custody.json");
 
+export const offlineStopPendingPath = (root: string): string => path.join(root, "offline-stop-pending.json");
+
+/** Checked under host.lock before restoring queues; even unreadable transaction custody blocks startup. */
+export function assertNoOfflineStopPending(root: string): void {
+  const file = offlineStopPendingPath(root);
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) throw new Error(`Offline actor stop is incomplete; startup refused: ${file}`);
+}
+
 export function assertNoWatchdogCustody(root: string): void {
   try { fs.lstatSync(watchdogCustodyPath(root)); }
   catch (error) {

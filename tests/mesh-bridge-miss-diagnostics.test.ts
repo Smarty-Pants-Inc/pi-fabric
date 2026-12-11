@@ -45,32 +45,24 @@ it.each(["filter", "commit"] as const)("reports every suppressed %s sample and r
   publish("duplicate"); // Dedupe while still below the five-sample cap.
   for (let i = 2; i <= 7; i++) publish(`miss-${i}`);
   await bridge.step();
-  const samples = () => logs.filter(line => line.startsWith("bridge miss:"));
   const reports = () => logs.filter(line => line.startsWith("bridge:"));
-  expect(samples()).toHaveLength(5);
-  expect(samples().every(line => line.endsWith(`stage=${stage}`))).toBe(true);
-  // Eight attempts: five emitted, one duplicate suppressed, two over the cap.
+  expect(reports()).toHaveLength(0);
+  // Eight attempts: five samples, one duplicate suppressed, two over the cap.
   clock += 60_000;
   publish("next-period");
   await bridge.step();
-  expect(samples()).toHaveLength(6);
-  if (stage === "filter") expect(reports().at(-1)).toContain("suppressed miss samples 3");
-  else {
-    // With no filter aggregate, the first suppressed commit emits immediately, then two accumulate.
-    expect(reports()).toHaveLength(2);
-    expect(reports()[0]).toContain("suppressed miss samples 1");
-    expect(reports()[1]).toContain("suppressed miss samples 2");
-    expect(reports()[1]).toContain("0 events not addressed across");
-  }
-  clock += 60_000;
-  publish("after-reset");
-  await bridge.step();
-  if (stage === "filter") expect(reports().at(-1)).toContain("suppressed miss samples 0");
-  else {
-    publish("after-reset");
-    await bridge.step();
-    expect(reports()).toHaveLength(3);
-    expect(reports().at(-1)).toContain("suppressed miss samples 1");
-  }
+  expect(reports()).toHaveLength(1);
+  expect(reports()[0]).toContain(`${stage === "filter" ? 8 : 0} events not addressed across`);
+  const reason = stage === "filter" ? "recipient-not-addressed" : "ownership-refused";
+  expect(reports()[0]).toContain(`misses: toRemote/${stage}/${reason}=8`);
+  expect(reports()[0]).toContain("suppressed miss samples 3");
+  expect(reports()[0]!.match(new RegExp(`stage=${stage}`, "g"))).toHaveLength(5);
+  expect(reports()[0]!.match(/event="duplicate"/g)).toHaveLength(1);
+  await bridge.stop(); // The trailing partial window survives a clean stop.
+  expect(reports()).toHaveLength(2);
+  expect(reports()[1]).toContain("suppressed miss samples 0");
+  expect(reports()[1]).toContain(`misses: toRemote/${stage}/${reason}=1`);
+  expect(reports()[1]).toContain('event="next-period"');
+  expect(logs.some(line => line.startsWith("bridge miss:"))).toBe(false);
   expect(logs.join("\n")).not.toContain("PRIVATE-body");
 });

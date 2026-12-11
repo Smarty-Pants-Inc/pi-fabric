@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
+import { ProcessTransport } from "../src/agents/transports/process-transport.js";
 import type { AgentAdmissionAlarm, AgentRunRequest } from "../src/agents/types.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { diagnostics } from "../src/core/diagnostics.js";
@@ -140,7 +141,7 @@ fs.writeFileSync(args.get('--status-file'), JSON.stringify({
     ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, deniedModels: [], timeoutMs: 8_000, retainRuns,
   }, options);
   managers.push(manager);
-  return { root, cwd, parent, storeRoot, runRoot, offset, budget, manager, alarms };
+  return { root, cwd, parent, storeRoot, runRoot, offset, budget, manager, alarms, worker };
 };
 type Fixture = ReturnType<typeof fixture>;
 
@@ -259,6 +260,45 @@ describe.skipIf(process.platform === "win32")("short private child TMPDIR (smart
       expect(f.alarms).toEqual([expect.objectContaining({ kind: "short-tmpdir-unavailable", runId: result.id })]);
       await f.manager.cleanup(result.id);
     });
+  });
+
+  it.each([true, false])("keeps nested traces when launch rejects after a child writes them (retainRuns=%s)", async retainRuns => {
+    const { manager, worker, parent, runRoot } = fixture("native-pi /tmp/p.XXXXXX", { retainRuns });
+    const relativeTrace = path.join("p.Trace1", "pi-fabric-runs-Trace2", "nested-run", "session.jsonl");
+    const bytes = '{"type":"session","text":"nested trace"}\n';
+    fs.writeFileSync(worker, `import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const trace = path.join(os.tmpdir(), ${JSON.stringify(relativeTrace)});
+fs.mkdirSync(path.dirname(trace), { recursive: true });
+fs.writeFileSync(trace, ${JSON.stringify(bytes)});
+process.exitCode = 1;
+`);
+    const nativeLaunch = ProcessTransport.prototype.launch;
+    const failure = new Error("launch rejected after child exit");
+    let written: { root: string; id: string; before: CustodyEntry[] } | undefined;
+    const launch = vi.spyOn(ProcessTransport.prototype, "launch").mockImplementationOnce(async function (this: ProcessTransport, request) {
+      const root = path.join(parent, shortName(request.id));
+      const handle = await nativeLaunch.call(this, request);
+      expect(handle.closed).toBeDefined();
+      await handle.closed;
+      expect(fs.readFileSync(path.join(root, relativeTrace), "utf8")).toBe(bytes);
+      written = { root, id: request.id, before: inventory(root) };
+      // Reject the launch receipt, not the subprocess creation. No status.json
+      // or manager handle was registered, but the child's trace already exists.
+      throw failure;
+    });
+    try {
+      await expect(manager.spawn({ task: "nested trace before launch rejection", transport: "process" })).rejects.toBe(failure);
+    } finally { launch.mockRestore(); }
+    expect(written).toBeDefined();
+    const { root, id, before } = written!;
+    const held = custodyMoves.find(move => move.source === root);
+    const survivingTrace = path.join(held?.destination ?? root, relativeTrace);
+    expect(fs.existsSync(survivingTrace), "the child wrote this trace before launch rejected").toBe(true);
+    expect(fs.readFileSync(survivingTrace, "utf8")).toBe(bytes);
+    expectHeld(root, before, id, "agent cleanup private TMPDIR");
+    expect(fs.existsSync(path.join(runRoot, id, "task.txt"))).toBe(true);
   });
 
   it("retention removes a retained run's short TMPDIR only with its run tree", async () => {

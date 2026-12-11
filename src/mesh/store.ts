@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { delay, MeshLock, type MeshStoreContext } from "./mesh-lock.js";
 import type { LockTimingContext } from "./commit-stats.js";
+import type { StateFenceCallback } from "./sqlite-holds.js";
 import { isNamespaceRace } from "../core/atomic-write.js";
 import { acquireMeshCustodyLock, withMeshCustody } from "./custody-lock.js";
 import type { MeshReadOptions, MeshStateEntry, MeshBatchResult, MeshBatchView } from "./state-file.js";
@@ -1049,7 +1050,7 @@ export class MeshStore {
    * The R20 write fence (StateBackend.withWriteFence): `operation` runs synchronously while no state
    * commit can happen. Only with `.lock` held or no lock at all: never take `.lock` inside it.
    */
-  withStateWriteFence<T>(operation: () => T, timing?: LockTimingContext): T {
+  withStateWriteFence<T>(operation: StateFenceCallback<T>, timing?: LockTimingContext): T {
     return this.#state.withWriteFence(operation, timing);
   }
 

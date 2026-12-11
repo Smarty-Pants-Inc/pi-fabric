@@ -1970,28 +1970,43 @@ describe.skipIf(!hasResidentHost || process.platform === "win32")("durable parti
       const baseline = passive.status(actor.id);
       expect(passive.owns(actor.id)).toBe(false);
       const definition = passive.definition(actor.id);
-      await control.request(client.hostId, actor.id, "followUp", { message: "LIVE_WITH_PROGRESS", ownerIncarnation: await liveControlOwnerIncarnation(state.participants, actor.id), data: { fakeWorkerReleasePath: releasePath } }, client.hostId);
-      await waitFor(() => participant()?.status === "running" && participant()?.actorRun !== undefined);
-      const running = participant()!;
+      const liveTask = "LIVE_WITH_PROGRESS";
+      await control.request(client.hostId, actor.id, "followUp", { message: liveTask, ownerIncarnation: await liveControlOwnerIncarnation(state.participants, actor.id), data: { fakeWorkerReleasePath: releasePath } }, client.hostId);
+      // The baseline can still be running with the held activation queued behind it.
+      let liveRunId: string | undefined;
+      await waitFor(() => {
+        const snapshot = participant();
+        if (snapshot?.status !== "running" || !snapshot.actorRun) return false;
+        const { id } = snapshot.actorRun;
+        try {
+          const task = fs.readFileSync(path.join(state.config.residencyRoot, "runs", id, "task.txt"), "utf8");
+          if (!task.includes(liveTask)) return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; // The baseline run may already be collected.
+          throw error;
+        }
+        liveRunId = id;
+        return true;
+      });
       expect(await provider.invoke("actorStatus", { id: actor.id }, context)).toMatchObject({
-        status: "running", queued: 0, inFlightRun: { id: running.actorRun!.id }, lastRunId: running.actorRun!.id,
+        status: "running", queued: 0, inFlightRun: { id: liveRunId }, lastRunId: liveRunId,
       });
       expect(await provider.invoke("actors", {}, context)).toContainEqual(expect.objectContaining({
-        id: actor.id, status: "running", queued: 0, inFlightRun: expect.objectContaining({ id: running.actorRun!.id }),
+        id: actor.id, status: "running", queued: 0, inFlightRun: expect.objectContaining({ id: liveRunId }),
       }));
       await control.request(client.hostId, actor.id, "followUp", { message: "queued review one", ownerIncarnation: await liveControlOwnerIncarnation(state.participants, actor.id) }, client.hostId);
       await control.request(client.hostId, actor.id, "followUp", { message: "queued review two", ownerIncarnation: await liveControlOwnerIncarnation(state.participants, actor.id) }, client.hostId);
       await waitFor(() => participant()?.actorQueued === 2);
       const live = participant()!;
       expect(live).toMatchObject({ status: "running", ownerHostId: client.hostId, actorQueued: 2,
-        actorRun: { id: running.actorRun!.id } });
+        actorRun: { id: liveRunId } });
       expect(live.actorMessages).toBeGreaterThan(baseline.messages);
-      expect(passive.status(actor.id)).toMatchObject({ status: baseline.status, queued: 0, lastRunId: running.actorRun!.id });
+      expect(passive.status(actor.id)).toMatchObject({ status: baseline.status, queued: 0, lastRunId: liveRunId });
       const single = await provider.invoke("actorStatus", { id: actor.id }, context);
       const listed = (await provider.invoke("actors", {}, context) as Array<{ id: string }>).find(row => row.id === actor.id);
       for (const view of [single, listed]) {
         expect(view).toMatchObject({ id: actor.id, name: actor.name, status: "running", queued: 2,
-          messages: live.actorMessages, lastRunId: running.actorRun!.id, inFlightRun: { id: live.actorRun!.id } });
+          messages: live.actorMessages, lastRunId: liveRunId, inFlightRun: { id: liveRunId } });
       }
       expect(passive.definition(actor.id)).toEqual(definition);
       // The real worker cannot finish FIRST until both provider reads above agree.
@@ -2006,7 +2021,7 @@ describe.skipIf(!hasResidentHost || process.platform === "win32")("durable parti
         expect(view.inFlightRun).toBeUndefined();
       }
       expect(idleSingle.lastRunId).not.toBe(baseline.lastRunId);
-      expect(idleSingle.lastRunId).not.toBe(running.actorRun!.id);
+      expect(idleSingle.lastRunId).not.toBe(liveRunId);
       const persisted = actorRecordWithHistory(state.config.actorRoot, actor.id)!;
       expect((persisted.messages as FabricActorMessage[]).filter(message => message.direction === "out").map(message => message.text)).toEqual([
         "fake worker complete", "live attempt 1 complete", "fake worker complete", "fake worker complete",

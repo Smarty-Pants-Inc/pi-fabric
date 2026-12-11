@@ -105,7 +105,7 @@ list, never a wider fallback. Each entry has a one-line reason.
   the current uid with no group/other permissions. Shared `/tmp`, `/var/tmp`,
   `/` and the home directory are never granted as TMPDIR. Otherwise a private
   `0700` temporary directory is created at first enforced use and exported to
-  the child. Fabric-owned fallback temp is removed only with **confirmed
+  the child. Fabric archives the whole fallback directory only with **confirmed
   quiescence** after session close: every command runs in its own process group
   (the host keeps the kernel-reported group id) and each group must be gone
   (`kill(-pgid, 0)` = ESRCH), **and** a scan must find no holder: no process of
@@ -116,7 +116,11 @@ list, never a wider fallback. Each entry has a one-line reason.
   and re-checked each second; if Pi exits first, a host-only `<temp>.custody`
   ledger lets the next session's bounded sweep apply the same checks. An escape
   command or operations that do not report a process group make custody
-  unconfirmable: that temp is never deleted automatically.
+  unconfirmable, so the directory stays in place. Close and sweep both use the
+  whole-root trace archive (normally `.pi-fabric-trace-archive` beside the
+  fallback directory). If the archive move is refused, the directory stays in
+  place. Neither path deletes the tree: a nested run can write session traces
+  into the inherited TMPDIR even when run retention is off.
 - **Grant identity.** Session-stable grants (`$CWD`, `$TMPDIR`, `$GIT_COMMON_DIR`,
   `$AGENT_RUN_DIR`, caches, devices) are resolved and pinned (`realpath`,
   device, inode) by the host at first enforced use, before any confined command

@@ -867,7 +867,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // Detachment preserves claims; reject modified callback metadata too.
     return issued && exact(fields?.ids, issued.ids) && exact(fields?.receipts, issued.receipts) ? issued : undefined;
   };
-  const inboxEventsToQueue = (inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[]) => {
+  const inboxEventsToQueue = (
+    inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[], turnEnd = false,
+  ) => {
     const pending = new Set(inbox.events.map(event => event.id));
     const steerIds = new Set<string>(), sent = inboxSent();
     let hiddenBySteer = false, queueHeld = false;
@@ -898,14 +900,16 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       // the queue's head: by inbox id, a followUp carrier goes in at a tool boundary by the
       // followUp drain's rule, as a steer, once, wherever it sits in that queue.
       const sentAt = sent.get(event.id);
-      if (!event.deliveredLate && Number.isFinite(sentAt) && state.followUpDue(sentAt!)) {
+      // A queued carrier may have aged into late delivery. Promote it at the turn boundary,
+      // but leave the late path passive at settle, idle wake and prompt start.
+      if ((turnEnd || !event.deliveredLate) && Number.isFinite(sentAt) && state.followUpDue(sentAt!)) {
         steerIds.add(event.id);
         return true;
       }
       if (inboxIssuer.turn - queuedAt < ROOT_INBOX_QUEUE_LEASE_TURNS) return false;
       // Keep an expired timestamp until actually resent; the render budget may defer this id.
       // Pi delivers a steer after the current turn, unlike a follow-up (Pi docs/sdk.md:68).
-      if (hiddenBySteer && !event.deliveredLate) steerIds.add(event.id);
+      if (hiddenBySteer) steerIds.add(event.id);
       return true;
     });
     return { events, steerIds };
@@ -939,7 +943,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (!inbox) return;
     // Commit-only returns no deliverable events, including for an unheld pending batch.
     // Prune before returning: a cancelled native queue must not suppress the next prompt.
-    const { events, steerIds } = inboxEventsToQueue(inbox, pendingMessages);
+    const { events, steerIds } = inboxEventsToQueue(inbox, pendingMessages, options.turnEnd);
     if (options.commitOnly || !events.length) return;
     const sent = inboxSent(), now = Date.now();
     const record = (ids: readonly string[]): void => {

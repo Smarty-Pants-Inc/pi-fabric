@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { BridgeTelemetryGate } from "./bridge-journal.js";
 import type { MeshEvent } from "./store.js";
 
 export type BridgeDeliveryDirection = "toRemote" | "toLocal";
@@ -87,8 +88,10 @@ export class BridgeDeliveryAgeMonitor {
   readonly #samples: Record<BridgeDeliveryDirection, Array<{ deliveryMs: number; ackMs: number; lagSequences: number; lagSeconds: number }>> = {
     toRemote: [], toLocal: [],
   };
+  readonly #deliveryTelemetry = new BridgeTelemetryGate();
   readonly #drain = new Map<BridgeDeliveryDirection, {
     phase: BridgeDrainPhase; since: number; totals: ReturnType<typeof drainTotals>; membershipSince?: number;
+    telemetry: BridgeTelemetryGate;
   }>();
   #nextPendingId = 0;
   #bucketStart: number | undefined;
@@ -110,7 +113,7 @@ export class BridgeDeliveryAgeMonitor {
     const now = this.#monotonic();
     let state = this.#drain.get(direction);
     if (!state) {
-      state = { phase: "idleMs", since: now, totals: drainTotals() };
+      state = { phase: "idleMs", since: now, totals: drainTotals(), telemetry: new BridgeTelemetryGate() };
       this.#drain.set(direction, state);
     }
     const previous = state.phase;
@@ -322,13 +325,24 @@ export class BridgeDeliveryAgeMonitor {
         `ackMaxMs=${samples.length ? maxAck : "none"} cursorLagSequences=${maxLagSequences} cursorLagSeconds=${maxLagSeconds}`;
     };
     if (this.#samples.toRemote.length || this.#samples.toLocal.length) {
-      this.options.log?.(`bridge delivery-age v1 peer=${this.options.peer} minute=${new Date(bucketStart).toISOString()} ` +
-        `${describe("toRemote")} ${describe("toLocal")}`);
-    }
+      const detail = `${describe("toRemote")} ${describe("toLocal")}`;
+      if (this.#deliveryTelemetry.due(detail, bucketStart)) {
+        this.options.log?.(`bridge delivery-age v1 peer=${this.options.peer} minute=${new Date(bucketStart).toISOString()} ${detail}`);
+      }
+    } else this.#deliveryTelemetry.idle();
     for (const [direction, state] of this.#drain) {
       this.#accrueDrain(direction);
-      try { this.options.log?.(`bridge drain-time v1 peer=${this.options.peer} dir=${direction} minute=${new Date(bucketStart).toISOString()} ` +
-        Object.entries(state.totals).map(([key, value]) => `${key}=${Math.round(value)}`).join(" ")); } catch { /* Diagnostics only. */ }
+      const { idleMs, ...active } = state.totals;
+      const fields = Object.entries(active).map(([key, value]) => [key, Math.round(value)] as const);
+      // Empty page reads and time asleep are not evidence of drain work. Still report
+      // measurable read/resolve time and in-flight phases even if no event has arrived yet.
+      if (fields.some(([key, value]) => key !== "pages" && value > 0)) {
+        const detail = fields.map(([key, value]) => `${key}=${value}`).join(" ");
+        if (state.telemetry.due(detail, bucketStart)) {
+          try { this.options.log?.(`bridge drain-time v1 peer=${this.options.peer} dir=${direction} minute=${new Date(bucketStart).toISOString()} ` +
+            `${detail} idleMs=${Math.round(idleMs)}`); } catch { /* Diagnostics only. */ }
+        }
+      } else state.telemetry.idle();
       state.totals = drainTotals();
     }
     this.#samples.toRemote.length = 0;

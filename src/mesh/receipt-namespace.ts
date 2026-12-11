@@ -58,11 +58,6 @@ type FileIdentity = Pick<fs.Stats, "dev" | "ino"> | Pick<fs.BigIntStats, "dev" |
 export type LiveNamespaceBarrier = (file: string, fd: number, receipt: FileIdentity) => void;
 export type IndexDirectoryBarrier = (directory: string, archiveDir: string, meshRoot: string, sequence: number) => void;
 export interface KeyedPublishPrefix {
-  /** Off-lock, once per publish attempt: durably confirm the links from the common directory down to
-   * the EXISTING sequence-index shard that `sequence` selects, so a locked index write into that
-   * same, provably unchanged shard owes only its fresh leaf fsync. A missing shard (rollover), a
-   * race or an ineligible arrangement records nothing: the locked writes keep the full barriers. */
-  prepareArchiveShard: (archiveDir: string, sequence: number) => void;
   forArchive: (archiveDir: string, sequence: number) => {
     syncIndexDirectory: IndexDirectoryBarrier;
     syncLiveNamespace: LiveNamespaceBarrier;
@@ -71,18 +66,6 @@ export interface KeyedPublishPrefix {
 type IdentitySnapshot = ReturnType<typeof namespaceIdentitySnapshot>;
 type Mount = { id: string; dev: number };
 const canonical = (directory: string): boolean => path.isAbsolute(directory) && path.resolve(directory) === directory;
-const shardOf = (archiveDir: string, sequence: number): string => path.join(archiveDir, "sequence-index", String(Math.floor(sequence / 1024)));
-// Inode change times come from the coarse realtime clock (one tick, at most ~10 ms, behind on
-// kernels before multigrain timestamps), truncated to the filesystem's granularity: a second change
-// within the same tick (or stored second) as the first can leave ctime equal. Only a ctime already
-// older than its settle time when read can prove "unchanged" later: any change after the read then
-// stamps a strictly newer time. The eligible filesystems store ctime to the nanosecond or to the
-// whole second (ext2, and ext3/ext4 with 128-byte inodes: s_time_gran = NSEC_PER_SEC; an ext4
-// inode without room for the extra time fields reloads as whole seconds). A ctime with zero
-// nanoseconds may therefore be second-granular, and settles only after one second plus a tick.
-const CTIME_SETTLED_NS = 200_000_000n, WHOLE_SECOND_CTIME_SETTLED_NS = 2_000_000_000n;
-export const ctimeSettled = (ctimeNs: bigint, readAtNs: bigint): boolean =>
-  ctimeNs < readAtNs - (ctimeNs % 1_000_000_000n === 0n ? WHOLE_SECOND_CTIME_SETTLED_NS : CTIME_SETTLED_NS);
 const below = (directory: string, ancestor: string): boolean => directory === ancestor || directory.startsWith(ancestor + path.sep);
 const sameDirectory = (left: IdentitySnapshot["directories"][number], right: IdentitySnapshot["directories"][number]): boolean =>
   left.directory === right.directory && left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
@@ -112,10 +95,7 @@ const inspect = (target: string, receipt?: FileIdentity): IdentitySnapshot | und
 
 /** The factory itself performs the real off-lock preparation. Structural {directory,key} values,
  * snapshots, archive instances and process lifetime cannot mint this per-publish authority.
- * Only links ABOVE C are borrowed; C's contents and the whole divergent suffix are freshly paid,
- * except that prepareArchiveShard may pay the archive suffix's links (C through the shard's
- * parent) off-lock: a locked index write then owes the fresh shard leaf only while every such
- * link provably stands unchanged, else the original suffix barrier runs.
+ * Only links ABOVE C are borrowed; C's contents and the whole divergent suffix are freshly paid.
  * Hidden same-inode shared-prefix ABA retains ReceiptNamespace's existing contract limitation. */
 export const prepareKeyedPublishNamespace = (meshRoot: string): {
   receiptNamespace: ReceiptNamespace | undefined; prefixScope?: KeyedPublishPrefix;
@@ -132,11 +112,8 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
   // Open/fstat/close failures always propagate, including when no fsync has yet been attempted.
   // Qualify only C and the relevant suffix/mesh branch: borrowed ancestors above C may be on
   // another mount (e.g. a mounted scratch tree); their actual preparation already paid them.
-  // `sync: "parents"` pays every visited directory except the endpoint (a shard's own entries are
-  // always paid fresh after each locked rename, never borrowed).
-  const visit = (snapshot: IdentitySnapshot, first: number, mount?: Mount, sync: boolean | "parents" = false): Mount | undefined => {
+  const visit = (snapshot: IdentitySnapshot, first: number, mount?: Mount, sync = false): Mount | undefined => {
     let expectedMount = mount;
-    const endpoint = snapshot.directories.at(-1);
     for (const expected of snapshot.directories.slice(first).reverse()) {
       const fd = fs.openSync(expected.directory, fs.constants.O_RDONLY);
       try {
@@ -145,7 +122,7 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
         const actualMount = openedMount(fd, opened.dev);
         if (!actualMount || (expectedMount && (actualMount.id !== expectedMount.id || actualMount.dev !== expectedMount.dev))) return undefined;
         expectedMount ??= actualMount;
-        if (sync === true || (sync === "parents" && expected !== endpoint)) fs.fsyncSync(fd);
+        if (sync) fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
     }
     return expectedMount;
@@ -154,35 +131,16 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
     const current = inspect(directory);
     return current?.key === prepared.key ? current : undefined;
   };
-  // Change times of C..endpoint, bound to the snapshot's identities. A rename (including a
-  // same-inode rename-away-and-back) and every entry change set ctime on ext4/XFS, so a directory
-  // whose settled ctime stood still has the same links it had when read. A lookup race is no proof.
-  const changeTimes = (snapshot: IdentitySnapshot, first: number): bigint[] | undefined => {
-    const times: bigint[] = [];
-    for (const expected of snapshot.directories.slice(first)) {
-      let stat: fs.BigIntStats;
-      try { stat = fs.lstatSync(expected.directory, { bigint: true }); }
-      catch (error) {
-        if (["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException)?.code))) return undefined;
-        throw error;
-      }
-      if (!stat.isDirectory() || stat.dev !== BigInt(expected.dev) || stat.ino !== BigInt(expected.ino)) return undefined;
-      times.push(stat.ctimeNs);
-    }
-    return times;
-  };
-  type Confirmed = { snapshot: IdentitySnapshot; common: number; mount: Mount; times?: bigint[]; settled?: boolean[] };
-  const confirm = (target: string, options: { live?: { fd: number; receipt: FileIdentity } | undefined; parentsOnly?: boolean } = {}): Confirmed | undefined => {
-    const { live, parentsOnly } = options;
+  const pay = (target: string, live?: { fd: number; receipt: FileIdentity }): boolean => {
     const currentPrepared = checkPrepared();
     const before = inspect(target, live?.receipt);
-    if (!currentPrepared || !before) return undefined;
+    if (!currentPrepared || !before) return false;
     let common = -1;
     for (let i = 0; i <= meshIndex && i < before.directories.length; i++) {
       if (!sameDirectory(prepared.directories[i]!, before.directories[i]!)) break;
       common = i;
     }
-    if (common <= 0 || (live && before.directories[common]?.directory !== meshRoot)) return undefined;
+    if (common <= 0 || (live && before.directories[common]?.directory !== meshRoot)) return false;
     const liveMatches = (mount?: Mount): boolean => {
       if (!live) return true;
       const stat = typeof live.receipt.ino === "bigint" ? fs.fstatSync(live.fd, { bigint: true }) : fs.fstatSync(live.fd);
@@ -191,86 +149,24 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
       const actual = openedMount(live.fd, mount.dev);
       return !!actual && actual.id === mount.id && stat.dev === (typeof stat.dev === "bigint" ? BigInt(mount.dev) : mount.dev);
     };
-    if (!liveMatches()) return undefined;
-    // Read BEFORE the barriers: an unchanged, settled ctime later proves no change since a time
-    // before them. The wall clock is read first, so "settled" is judged against an earlier instant.
-    const readAt = BigInt(Date.now()) * 1_000_000n;
-    const times = parentsOnly ? changeTimes(before, common) : undefined;
-    if (parentsOnly && !times) return undefined;
+    if (!liveMatches()) return false;
     const mount = visit(currentPrepared, common);
-    if (!mount || !liveMatches(mount) || !visit(before, common, mount, parentsOnly ? "parents" : true)) return undefined;
+    if (!mount || !liveMatches(mount) || !visit(before, common, mount, true)) return false;
     const after = inspect(target, live?.receipt), afterPrepared = checkPrepared();
     if (!after || !afterPrepared || after.key !== before.key || !visit(after, common, mount) ||
-        !visit(afterPrepared, common, mount) || !liveMatches(mount)) return undefined;
+        !visit(afterPrepared, common, mount) || !liveMatches(mount)) return false;
     // Topology inspection also opens names: finish with the same resolver's endpoint/key check,
     // so a successful-I/O replacement during that inspection cannot authorize an omission.
-    return inspect(target, live?.receipt)?.key === before.key && !!checkPrepared()
-      ? { snapshot: before, common, mount, ...(times ? { times, settled: times.map(time => ctimeSettled(time, readAt)) } : {}) } : undefined;
+    return inspect(target, live?.receipt)?.key === before.key && !!checkPrepared();
   };
-  const pay = (target: string, live?: { fd: number; receipt: FileIdentity }): boolean => !!confirm(target, { live });
-
-  // This attempt's off-lock shard proof: links C..shard parent paid while these identities held.
-  let shard: { directory: string; snapshot: IdentitySnapshot; common: number; mount: Mount; times: bigint[]; settled: boolean[] } | undefined;
-  // Parents (snapshot indexes) whose link to their child may have changed since the off-lock
-  // barrier, or undefined when any identity changed. Renaming or replacing a child changes both
-  // ctimes, so a link with an end whose settled ctime stood still is the link that barrier paid.
-  // A recently changed end (the archive root, a fresh shard) never proves a link.
-  const owedParents = (proof: NonNullable<typeof shard>): number[] | undefined => {
-    if (!checkPrepared()) return undefined;
-    const current = inspect(proof.directory);
-    if (current?.key !== proof.snapshot.key) return undefined;
-    const times = changeTimes(current, proof.common);
-    if (!times || times.length !== proof.times.length) return undefined;
-    const stood = (i: number): boolean => proof.settled[i] === true && times[i] === proof.times[i];
-    const owed: number[] = [];
-    for (let i = 0; i + 1 < times.length; i++) if (!stood(i) && !stood(i + 1)) owed.push(proof.common + i);
-    return owed;
-  };
-  // A locked rename into the prepared shard: fresh fsyncs of the shard leaf and of each owed
-  // parent, on the prepared mount. False: the caller runs the original suffix barrier. As with that
-  // barrier, a same-inode move after a parent's fresh fsync here is outside what identity shows.
-  const payShardLeaf = (target: string): boolean => {
-    const proof = shard;
-    if (!proof || proof.directory !== target) return false;
-    const owed = owedParents(proof);
-    if (!owed) return false;
-    const directories = proof.snapshot.directories;
-    for (const index of [directories.length - 1, ...[...owed].reverse()]) {
-      const expected = directories[index]!;
-      const fd = fs.openSync(expected.directory, fs.constants.O_RDONLY);
-      try {
-        const opened = fs.fstatSync(fd);
-        if (!opened.isDirectory() || opened.dev !== expected.dev || opened.ino !== expected.ino) return false;
-        const mount = openedMount(fd, opened.dev);
-        if (!mount || mount.id !== proof.mount.id || mount.dev !== proof.mount.dev) return false;
-        fs.fsyncSync(fd);
-      } finally { fs.closeSync(fd); }
-    }
-    const after = owedParents(proof);
-    return !!after && after.every(index => owed.includes(index));
-  };
-  const eligible = (archiveDir: string, sequence: number): boolean =>
-    canonical(archiveDir) && !below(archiveDir, directory) && Number.isSafeInteger(sequence) && sequence >= 1;
   return { receiptNamespace, prefixScope: {
-    prepareArchiveShard: (archiveDir, sequence) => {
-      shard = undefined;
-      if (!eligible(archiveDir, sequence)) return;
-      const target = shardOf(archiveDir, sequence);
-      const confirmed = confirm(target, { parentsOnly: true });
-      // The common directory must be a proper ancestor: the shard leaf itself is never borrowed.
-      if (confirmed?.times && confirmed.settled && confirmed.common < confirmed.snapshot.directories.length - 1) {
-        shard = { directory: target, snapshot: confirmed.snapshot, common: confirmed.common, mount: confirmed.mount,
-          times: confirmed.times, settled: confirmed.settled };
-      }
-    },
     forArchive: (archiveDir, sequence) => {
-      if (!eligible(archiveDir, sequence)) return undefined;
-      const expected = shardOf(archiveDir, sequence);
+      if (!canonical(archiveDir) || below(archiveDir, directory) || !Number.isSafeInteger(sequence) || sequence < 1) return undefined;
+      const expected = path.join(archiveDir, "sequence-index", String(Math.floor(sequence / 1024)));
       const liveFile = path.join(meshRoot, "events.jsonl");
       return {
         syncIndexDirectory: (target, actualArchive, actualRoot, actualSequence) => {
-          if (target !== expected || actualArchive !== archiveDir || actualRoot !== meshRoot || actualSequence !== sequence ||
-              !(payShardLeaf(target) || pay(target))) syncDirectoryChain(target);
+          if (target !== expected || actualArchive !== archiveDir || actualRoot !== meshRoot || actualSequence !== sequence || !pay(target)) syncDirectoryChain(target);
         },
         syncLiveNamespace: (file, fd, receipt) => {
           if (file !== liveFile || !pay(file, { fd, receipt })) syncPathNamespace(file, receipt);

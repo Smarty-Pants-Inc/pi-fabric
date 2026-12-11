@@ -93,8 +93,6 @@ const fixture = async (extraDepth: number) => {
   await side.mirror({ hosts: [{ record: { format: 1, id: sender.id, rootId: sender.id, identity: sender,
     startedAt: now, updatedAt: now, expiresAt: now + 600000 }, expiresAt: now + 600000 }], participants: [] });
   expect(side.holds(sender.id, sender)).toBe(true);
-  // Steady state: directory ctimes prove "unchanged" only once settled (CTIME_SETTLED_NS).
-  await new Promise(resolve => setTimeout(resolve, 250));
   return { root, archive, store, side };
 };
 
@@ -175,24 +173,19 @@ describe.skipIf(process.platform === "win32")("#14179 created-parent durability 
       offLockDirectories: barriers.filter(b => b.directory && !b.held).length,
       barriers: barriers.map(({ stack, ...b }) => ({ ...b, operation: stack.includes("writeIndex") ? "archive-index" : "other" })), order };
     console.log("FSYNC_ACCOUNTING " + JSON.stringify(accounting));
-    // The leaf-through-mesh-root suffix the reduced path owes. Its parents (mesh root..sequence-index)
-    // are now paid off-lock before `.lock` for the expected existing shard; each locked index
-    // transition owes the fresh leaf, plus the mesh root at the address install: .lock/counter and
-    // begin()'s PENDING.json change both ends of that link, so its ctime proof is gone.
-    const suffix = chain(indexLeaf).slice(0, chain(indexLeaf).indexOf(root) + 1);
-    const expectedIndex = reduced ? [indexLeaf, indexLeaf, root] : [...chain(indexLeaf), ...chain(indexLeaf)];
+    const expectedIndex = reduced ? chain(indexLeaf).slice(0, chain(indexLeaf).indexOf(root) + 1) : chain(indexLeaf);
+    // Canonical request 1–3: allow FULL first unknown/unproven guard, never existence-as-receipt;
+    // the exact two mesh-root-bounded walks are the depth-independent oracle, regardless of scratch path.
     if (reduced) {
-      expect(index.length, "#14179: the fresh leaf per transition plus only the owed mesh-root link").toBe(3);
-      const offLockIndexParents = barriers.filter(b => b.directory && !b.held).map(b => b.file).slice(-(suffix.length - 1));
-      expect(offLockIndexParents).toEqual(suffix.slice(1));
-      const firstRename = order.findIndex(e => e === `rename:${path.join(indexLeaf, "2.json")}`);
-      for (const directory of suffix.slice(1)) expect(order.lastIndexOf(`fsync:${directory}`, firstRename)).toBeGreaterThanOrEqual(0);
+      expect(index.length, "#14179: exactly two index barriers per directory from the leaf through the mesh root")
+        .toBe(2 * expectedIndex.length);
+      expect(expectedIndex.length).toBeLessThan(chain(indexLeaf).length);
     }
-    expect(index.map(b => b.file)).toEqual(expectedIndex);
+    expect(index.map(b => b.file)).toEqual([...expectedIndex, ...expectedIndex]);
     expect(barriers.filter(b => b.directory && b.stack.includes("confirmEventFile")).map(b => b.file))
       .toEqual(reduced ? [root] : chain(root));
     // This fixture creates a fresh topic day (four directory barriers), unlike the warm prefix fixture.
-    expect(heldDirs).toHaveLength(expectedIndex.length + (reduced ? 1 : liveDepth) + 4 + 3);
+    expect(heldDirs).toHaveLength(2 * expectedIndex.length + (reduced ? 1 : liveDepth) + 4 + 3);
   });
 
   it("fresh directories: every new link barrier precedes file use and rename; external-parent failure prevents use", () => {

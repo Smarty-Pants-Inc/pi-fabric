@@ -363,11 +363,13 @@ On the hub, run one bridge per remote host as the fleet user, under the service 
     mesh-bridge run --mesh ~/proj/.pi/fabric/mesh --name hub-a --remote peer-b \
       --cursor ~/.local/state/mesh-bridge/peer-b.cursor.json --ssh peer-b --ssh-key ~/.ssh/mesh-bridge
 
-A command between two remote hosts passes from one hub bridge to the other through a local relay,
-which accepts only a bridge running the same node binary and the same `mesh-bridge` script
-(`src/mesh/bridge-relay.ts`). Change the bridge release on all of a hub's links in one step; while
-old and new bridges run side by side, host-to-host commands are refused with
-`Relay destination unavailable`, so tell their senders before such a window.
+A command between two remote hosts passes from one hub bridge to the other through a local relay.
+On Linux, bridges using the same Node executable can relay in both directions from sibling
+40-character lowercase hex release directories under the same releases root when both support
+sibling releases and share a relay protocol version. The first upgrade from the old exact-path
+check requires a coordinated restart of all hub bridges: old and new bridges refuse relay in
+both directions. The relay does not negotiate versions, so a later one-sided protocol version
+bump blocks cross-version relay until all bridges run the new version.
 
 Both modes accept `--max-state-bytes BYTES` for meshes larger than the default 32 MiB
 shared-state read ceiling. Set it explicitly on each side that needs the larger capacity;
@@ -377,6 +379,34 @@ not event/frame limits or the default. For example, `--max-state-bytes 67108864`
 
 `--ssh-port` and `--ssh-known-hosts FILE` (which also sets `StrictHostKeyChecking=yes`) reach a
 host without a global `~/.ssh/config` entry.
+
+### Rolling releases on a Linux hub
+
+For direct spoke-to-spoke relay, start each hub link from its physical
+`<releasesRoot>/<40-character lowercase hex SHA>/bin/mesh-bridge` path, not through a `current`
+symlink. A link outside that layout can still handle hub-local traffic, but does not register a relay.
+Links in sibling releases of the same installation can relay when both releases support sibling
+identity and use the same relay protocol version. The first upgrade from a release with the old
+exact-path check still needs a coordinated restart: an old process will not accept a sibling even
+if its wire version matches.
+
+The sender checks the version in `READY` before serializing a command. The receiver checks the
+`DELIVER` version before dispatch, and the sender checks the receipt version before reporting success.
+The sending link logs `Bridge relay protocol version mismatch` without logging command data. The
+caller keeps the infrastructure refusal; in particular, a mismatched or lost receipt is not proof
+that a command did not run. The registration format and stale-slot cleanup rules are unchanged.
+
+| Threat | How the relay rejects it |
+| --- | --- |
+| An unrelated or lookalike entry point, including a matching token only in transport arguments | The kernel-reported peer process must use the expected Node executable and run the exact `bin/mesh-bridge` entry as its main script, under a full SHA directory of the same pinned releases root. A copy in another installation does not qualify. |
+| Symlink, traversal, or pathname replacement that makes software outside the installation look like a release | The releases root is anchored at the running CLI's own installed path. Directory components and the script are opened without following symlinks; the resolved path and inode must agree with the pinned path. The path must be controlled by the relay UID or root, not writable by other users (root-owned sticky ancestors such as `/tmp` are permitted). |
+| Wrong UID, mesh, link, boot, recycled PID, or stale or fabricated registration | Kernel credentials, process birth and arguments, canonical mesh root, link names, and the boot-bound registration still have to agree. The recorded script path must match that peer's inspected path, not the sender's release. |
+| Replaced socket or a live slot mistaken for stale | The private socket and registration checks still bind the socket inode and peer process. Cleanup still refuses unknown, live, or other-release slots. |
+| Incompatible frame or receipt mistaken for a successful relay | Both sides enforce the explicit relay protocol version, independent of the release SHA. A mismatch never counts as a confirmed delivery. |
+
+The SHA directory name is not a content signature. Installing another release grants it the same
+relay trust as the existing releases. A compromised relay UID, root, or release installer is outside
+this boundary.
 
 When a bridge stops providing fresh observations, its authority expires within 15 s. A retained
 root is not proof that the Main ended. Before publication, routing waits once for renewal and

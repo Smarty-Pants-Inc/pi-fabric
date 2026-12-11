@@ -20,7 +20,7 @@ import { serveBridgeAgentWorker, type BridgeAgentWorkerData } from "./mesh/bridg
 import { readMeshStateMovedMarker } from "./mesh/backend-fence.js";
 import { BRIDGE_STALL_ALARM_TOPIC, bridgeStartDeadlineMs, DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FACTORY_RATE, MeshBridge, RemoteBridgeSide,
   StoreBridgeSide, validBridgeName, type BridgeStallAlarm } from "./mesh/bridge.js";
-import { BridgeRelayUnavailableError, startBridgeRelay } from "./mesh/bridge-relay.js";
+import { BridgeRelayProtocolMismatchError, BridgeRelayUnavailableError, startBridgeRelay } from "./mesh/bridge-relay.js";
 import { BRIDGE_DELIVERY_AGE_ALERT_MS, type BridgeDeliveryAgeAlarm } from "./mesh/bridge-delivery-age.js";
 import { publishBridgeLegacyBaselineAlarm, type BridgeLegacyBaselineAlarm } from "./mesh/bridge-baseline-alarms.js";
 import { BridgeHandoffRefusedError, BridgeHandoffUsageError, handOffNativeIdentity, handoffRootId, listHandoffs, revokeHandoff } from "./mesh/bridge-handoff.js";
@@ -257,7 +257,13 @@ export const runBridge = async (
         { id: `bridge:${localName}`, name: "mesh-bridge", kind: "main" }, alarm),
       relay: async (destinationRemote, event) => {
         if (!relay || signal.aborted) throw new BridgeRelayUnavailableError();
-        await relay.send(destinationRemote, event);
+        try { await relay.send(destinationRemote, event); }
+        catch (error) {
+          // The remote caller keeps the fixed infrastructure refusal. Diagnose the
+          // incompatible local link without logging peer-provided data or the command.
+          if (error instanceof BridgeRelayProtocolMismatchError) log(error.message);
+          throw error;
+        }
       },
       stopMs: Math.min(callTimeoutMs, 5_000),
       log,
@@ -304,8 +310,8 @@ export const runBridge = async (
     abortListener = onAbort;
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
-    // Start/sync the link before binding a delivery server. The registered script is the
-    // exact canonical bin entry in THIS package generation, never argv[1] or a current link.
+    // Start/sync the link before binding a delivery server. Anchor the trusted releases
+    // root at this package generation's bin entry, not at argv[1] or a current link.
     // The link must be up before this, measured from before hello: until run() links, nothing pings the
     // systemd watchdog, so a start still refused at the bound exits 1 with a reason (pi-fabric#1562 review P2).
     const startBy = Date.now() + bridgeStartDeadlineMs(process.env);
@@ -319,7 +325,7 @@ export const runBridge = async (
       if (process.platform === "linux") {
         try {
           const startedRelay = await startBridgeRelay({ localName, remoteName, meshRoot: local.store.root,
-            bridgeScriptPath: fs.realpathSync(fileURLToPath(new URL("../bin/mesh-bridge", import.meta.url))),
+            bridgeScriptPath: fileURLToPath(new URL("../bin/mesh-bridge", import.meta.url)),
             deliver: (sourceRemote, event) => running.deliverRelay(sourceRemote, event) });
           if (signal.aborted) {
             await startedRelay.close().catch(() => undefined);

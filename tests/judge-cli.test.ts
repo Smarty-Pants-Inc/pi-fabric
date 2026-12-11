@@ -4,8 +4,12 @@ import path from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { isHostedOnlyAllowed } from "../scripts/hosted-only.mjs";
 import { VERDICTS } from "../src/judge/contract.js";
 
+// The inherited deletion guard announces itself locally. Reject any extra stderr.
+const guardStderr = isHostedOnlyAllowed(process.env) ? "" :
+  "hosted-only (outside-temp deletion reporting): push and let CI run it\n";
 let root: string;
 let server: http.Server | undefined;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "judge-cli-test-")); });
@@ -24,7 +28,7 @@ const call = (input: string, config?: string) => new Promise<{ code: number | nu
 describe.skipIf(!fs.existsSync("dist/judge-cli.js"))("built fabric-judge stdin/stdout contract", () => {
   it.each(["", "not-json", "{} {}", JSON.stringify({ ...request(), model: "cheap" }), "x".repeat(32769)])("rejects a non-document or untrusted extra fields with one terminal envelope %#", async input => {
     const result = await call(input);
-    expect(result.code).toBe(2); expect(result.stderr).toBe("");
+    expect(result.code).toBe(2); expect(result.stderr).toBe(guardStderr);
     expect(result.stdout.trim().split("\n")).toHaveLength(1);
     expect(JSON.parse(result.stdout)).toMatchObject({ verdict: "unknown", status: "unknown", reasonCode: "invalid_input", confidenceProvenance: "unavailable" });
   });
@@ -46,7 +50,7 @@ describe.skipIf(!fs.existsSync("dist/judge-cli.js"))("built fabric-judge stdin/s
     const config = path.join(root, "config.json");
     fs.writeFileSync(config, JSON.stringify({ policy: { version: "test-v1", role: "Sol", pin: { model: "test/sol", effort: "max" } }, ledger, piBinary: "/never/start/this/binary", fixtureEndpoint: `http://127.0.0.1:${port}/jev` }));
     const result = await call(JSON.stringify(request()), config);
-    expect(result.code).toBe(0); expect(result.stderr).toBe(""); expect(calls).toBe(1);
+    expect(result.code).toBe(0); expect(result.stderr).toBe(guardStderr); expect(calls).toBe(1);
     expect(result.stdout.trim().split("\n")).toHaveLength(1);
     const envelope = JSON.parse(result.stdout);
     expect(envelope).toMatchObject({ verdict: "moving", status: "completed", reasonCode: "jev_accepted", confidenceProvenance: "jev-distribution", cost: { agents: 0, evaluations: 1 } });

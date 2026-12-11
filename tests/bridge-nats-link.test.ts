@@ -139,51 +139,48 @@ describe("startNatsLink composition with L3's allow gate", () => {
     const step = await link.bridge.step();
     expect(step.toRemote).toBe(0);
     expect(port.sent).toEqual([]);
-    const retainedSamples = [
-      `bridge miss: direction=toRemote event="${local.id}" recipient="${fileLead.id}" classification=local stage=filter`,
-      `bridge miss: direction=toRemote event="${remote.id}" recipient="${natsLead.id}" classification=stale stage=membership-retained`,
-    ];
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toEqual(retainedSamples);
+    const reports = () => logs.filter(line => line.startsWith("bridge:"));
+    expect(reports()).toHaveLength(0);
     // Main retains unknown canonical recipients until a post-miss sample. Logging must
     // neither advance that boundary nor let the later foreign event bypass it.
     const retainedCursor = JSON.parse(fs.readFileSync(link.bridge.options.cursorPath, "utf8"));
     expect(retainedCursor.toRemote.after).toBe(local.sequence);
     expect((await link.bridge.step()).toRemote).toBe(0);
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toEqual(retainedSamples);
     await link.bridge.syncPresence();
     expect((await link.bridge.step()).toRemote).toBe(0);
     expect(port.sent).toEqual([]);
-    const samples = logs.filter(line => line.startsWith("bridge miss:"));
-    expect(samples).toEqual([
-      ...retainedSamples,
-      `bridge miss: direction=toRemote event="${remote.id}" recipient="${natsLead.id}" classification=stale stage=filter`,
-      `bridge miss: direction=toRemote event="${foreign.id}" recipient="${foreign.to}" classification=not-admitted stage=filter`,
-    ]);
-    expect(logs.join("\n")).not.toMatch(/PRIVATE-message-body|PRIVATE-data-body/);
     // Observability does not retain an otherwise consumed miss or publish it on the next step.
     const cursor = JSON.parse(fs.readFileSync(link.bridge.options.cursorPath, "utf8"));
     expect(cursor.toRemote.after).toBeGreaterThanOrEqual(foreign.sequence);
     expect((await link.bridge.step()).toRemote).toBe(0);
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toEqual(samples);
+    await link.bridge.stop();
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toContain(`event="${local.id}" recipient="${fileLead.id}" classification=local stage=filter`);
+    expect(reports()[0]).toContain(`event="${remote.id}" recipient="${natsLead.id}" classification=stale stage=membership-retained`);
+    expect(reports()[0]).toContain(`event="${remote.id}" recipient="${natsLead.id}" classification=stale stage=filter`);
+    expect(reports()[0]).toContain(`event="${foreign.id}" recipient="${foreign.to}" classification=not-admitted stage=filter`);
+    expect(reports()[0]!.match(/stage=/g)).toHaveLength(4);
+    expect(logs.join("\n")).not.toMatch(/PRIVATE-message-body|PRIVATE-data-body/);
   });
 
-  it("bounds INFO miss samples to five in any rolling minute and reports suppressed samples per period", async () => {
+  it("bounds INFO miss samples to five per report and counts the suppressed samples", async () => {
     let now = 10_000;
     const { store, link, logs } = await gatedFixture(() => now);
     const publish = () => store.publish({ topic: "fleet.work.tasks", kind: "answer", from: fileLead, to: offList.id, text: "PRIVATE-body" });
     for (let i = 0; i < 8; i++) await publish();
     await link.bridge.step();
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toHaveLength(5);
+    const reports = () => logs.filter(line => line.startsWith("bridge:"));
+    expect(reports()).toHaveLength(0);
     now += 59_999;
     await publish();
     await link.bridge.step();
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toHaveLength(5);
+    expect(reports()).toHaveLength(0);
     now += 1;
     await publish();
     await link.bridge.step();
-    expect(logs.filter(line => line.startsWith("bridge miss:"))).toHaveLength(6);
-    const reports = () => logs.filter(line => line.startsWith("bridge:"));
-    expect(reports().at(-1)).toContain("suppressed miss samples 4");
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]!.match(/stage=filter/g)).toHaveLength(5);
+    expect(reports()[0]).toContain("suppressed miss samples 4");
     now += 60_000;
     await publish();
     await link.bridge.step();
@@ -347,13 +344,16 @@ describe("startNatsLink composition with L3's allow gate", () => {
     const remoteMiss = await handedStore!.publish({ topic: "fleet.work.tasks", kind: "answer", from: fileLead, to: absentRoot,
       data: { message: "PRIVATE-start-data" } });
     await vi.waitFor(() => {
-      expect(logs).toContain(`bridge miss: direction=toRemote event="${localMiss.id}" recipient="${fileLead.id}" classification=local stage=filter`);
-      expect(logs).toContain(`bridge miss: direction=toRemote event="${remoteMiss.id}" recipient="${absentRoot}" classification=stale stage=membership-retained`);
+      const cursor = JSON.parse(fs.readFileSync(path.join(config.stateDir, "cursor.json"), "utf8"));
+      expect(cursor.toRemote.after).toBe(localMiss.sequence);
     }, { timeout: 10_000 });
-    expect(logs.join("\n")).not.toContain("PRIVATE");
     expect(port.sent).toEqual([]);
     controller.abort();
     await handle.closed;
+    const report = logs.find(line => line.startsWith("bridge:"));
+    expect(report).toContain(`event="${localMiss.id}" recipient="${fileLead.id}" classification=local stage=filter`);
+    expect(report).toContain(`event="${remoteMiss.id}" recipient="${absentRoot}" classification=stale stage=membership-retained`);
+    expect(logs.join("\n")).not.toContain("PRIVATE");
     expect(port.closed).toBe(true);
     // The default ledger is L3's, in the state dir, and its writer lock was released on stop.
     expect(fs.existsSync(path.join(root, "state", "ledger", BRIDGE_NATS_LEDGER_LOCK))).toBe(false);

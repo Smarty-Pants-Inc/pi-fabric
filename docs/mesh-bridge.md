@@ -273,10 +273,17 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   Persisted mirrors expire by lease TTL. The hub reaps a transport
   child after clean EOF grace (SIGTERM after 2 s, then SIGKILL 500 ms later if needed).
 - An allow-listed event that is not addressed across (its recipient is not on the other side) is
-  not forwarded. Each one is a debug line (`--log-level debug`), and the bridge logs at most one
-  count line a minute, `bridge: N events not addressed across (topics: ...; toRemote N, toLocal N (to
-  factory N))`, where `to factory` counts remote events addressed to `factory` that did not cross.
-  The line is event-driven: the next such drop or forward after the minute emits it; no timer runs.
+  not forwarded. Each filter miss is still a debug line (`--log-level debug`). At INFO, the bridge
+  combines a minute of misses into a single `bridge: N events not addressed across` line with
+  counts by direction, stage and reason, up to five body-free samples, and the number of additional samples
+  suppressed. `to factory` still counts remote events addressed to `factory` that did not cross.
+  Only a nonempty window arms a flush; a clean stop reports any pending counts.
+- Drain and delivery-age telemetry skip idle windows and report changes or a ten-minute reminder
+  for unchanged active values. Presence INFO also reports changes or an unchanged reminder, using
+  renewal health rather than the advancing age alone. Partial-sync, capture-deferred, and
+  repeated work-topic `not allowed` warnings report the first occurrence, repeat counts every ten
+  minutes on continued activity, and the end of the episode (ten quiet minutes for work drops).
+  This does not throttle alarm or link lifecycle lines.
 - A read page stays under 8 MiB of events, so it always fits one 16 MiB frame. An event that alone
   is over the budget is skipped and logged with its id and sequence, and the cursor moves on.
   Presence snapshots (both the replies and the mirror requests) hold whole hosts with their roots

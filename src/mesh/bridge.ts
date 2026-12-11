@@ -22,6 +22,7 @@ import { CommitOutbox, type CommitOutboxEffect } from "./commit-outbox.js";
 import { assertBridgeStateBackend, isMeshRetryableBusy, isMeshStateBusy, isMeshStateWalCap } from "./state-backend.js";
 import { MeshLockQueueExpiredError, withInitialMeshLockAdmission, type InitialMeshLockDiagnostics } from "./mesh-lock.js";
 import { BridgeDeliveryAgeMonitor, type BridgeDeliveryAgeAlarm, type BridgeDrainPhase } from "./bridge-delivery-age.js";
+import { BRIDGE_JOURNAL_REPEAT_MS, BridgeRepeatWarning, BridgeTelemetryGate } from "./bridge-journal.js";
 import { watchBridgeStore, type BridgeChange } from "./change-notifier.js";
 import { BRIDGE_BATCH_MAX_EVENTS } from "./event-log.js";
 import { RecoveryReadError, type RecoveryReader, type RecoveryReadCost } from "./recovery-reader.js";
@@ -1103,8 +1104,7 @@ export class StoreBridgeSide implements BridgeSide {
     let eventBurst: ReturnType<typeof setImmediate> | undefined;
     let scanNext = false;
     let retryMs = LOCK_RETRY_MIN_MS;
-    let deferredCaptures = 0;
-    let deferredLoggedAt = Date.now();
+    const deferredCapture = new BridgeRepeatWarning(line => log?.(line), () => Date.now());
     let baseline: ReturnType<typeof snapshot> | undefined;
     let baselineRevision: string | undefined;
     let baselineFiles: ReturnType<typeof files> | undefined;
@@ -1240,13 +1240,8 @@ export class StoreBridgeSide implements BridgeSide {
           return value;
         }
       }
-      deferredCaptures += 1;
-      const now = Date.now();
-      if (now - deferredLoggedAt >= 60_000) {
-        log?.(`bridge ${this.peer}: capture deferred: ${deferredCaptures} in last 60s (retry ${retryMs}ms)`);
-        deferredCaptures = 0;
-        deferredLoggedAt = now;
-      }
+      const warning = `bridge ${this.peer}: capture deferred`;
+      deferredCapture.note(warning, `${warning}: retry ${retryMs}ms`);
       return undefined;
     };
     const flush = (): void => {
@@ -1260,6 +1255,7 @@ export class StoreBridgeSide implements BridgeSide {
           retryMs = Math.min(retryMs * 2, LOCK_RETRY_MAX_MS);
           return;
         }
+        deferredCapture.end();
         retryMs = LOCK_RETRY_MIN_MS;
         // A reused snapshot's digest predates its cheap native renewal receipts. Topology
         // covers everything except host liveness (the updatedAt/expiresAt that settled() strips); compare that separately, both to emit
@@ -3739,6 +3735,12 @@ const senders = (presence: Pick<BridgePresence, "hosts" | "participants">): Set<
   return ids;
 };
 
+type MissStage = "filter" | "membership-retained" | "commit";
+type MissReason = "recipient-not-addressed" | "sender-not-live" | "ack-target-not-bound" | "ownership-refused";
+const newUnaddressedWindow = () => ({ count: 0, toRemote: 0, toLocal: 0, factory: 0, safety: 0, suppressedMissSamples: 0,
+  topics: new Set<string>(), more: false, misses: new Map<string, number>(),
+  samples: [] as Array<{ eventId: string; direction: Direction; stage: MissStage; detail: string }> });
+
 export class MeshBridge {
   #cursor: CursorFile | undefined;
   #seen = { toRemote: new Set<string>(), toLocal: new Set<string>() };
@@ -3793,13 +3795,13 @@ export class MeshBridge {
   readonly #tailRetryAt: Partial<Record<Direction, number>> = {};
   readonly #tailSafetyDelay: Partial<Record<Direction, number>> = {};
   readonly #membershipSequence: Partial<Record<Direction, number>> = {};
-  /** Events not addressed across since the last count line (smarty-dev#9352). */
-  #unaddressed = { count: 0, toRemote: 0, toLocal: 0, factory: 0, safety: 0, suppressedMissSamples: 0,
-    topics: new Set<string>(), more: false };
-  #unaddressedLoggedAt = Number.NEGATIVE_INFINITY;
-  /** Shared rolling-minute sample across directions/stages, with no timer or unbounded id cache. */
-  #missSamples: Array<{ at: number; eventId: string; direction: Direction; stage: string }> = [];
+  #unaddressed = newUnaddressedWindow();
+  #unaddressedDueAt = Infinity;
+  #unaddressedTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #presenceInfo = new BridgeTelemetryGate();
   #presenceInfoLoggedAt = Number.NEGATIVE_INFINITY;
+  readonly #partialPresence = new BridgeRepeatWarning(line => this.#log(line), () => this.#now());
+  readonly #refusedWork = new Map<string, { warning: BridgeRepeatWarning; lastSeen: number; timer: ReturnType<typeof setTimeout> }>();
   #legacyNoBaselineWarned = false;
   #legacyNoBaselineOverdueReported = false;
   // Owner-page episode and retry state is separate from the informational hold deadline.
@@ -4005,11 +4007,16 @@ export class MeshBridge {
       now - noBaselineSince > LEGACY_PARTIAL_HOLD_MS;
     const overdueInfoDue = noBaselineOverdue && !this.#legacyNoBaselineOverdueReported;
     if (now - this.#presenceInfoLoggedAt < UNADDRESSED_LOG_MS && !overdueInfoDue) return;
-    this.#presenceInfoLoggedAt = now;
     const renewedAt = remote?.lastPresenceRenewalAt ?? this.#presenceAt;
     const renewalAge = Number.isFinite(renewedAt) ? Math.max(0, now - renewedAt) : "never";
+    const completedPartials = remote?.legacyCompletedPartials ?? 0;
+    // Age advances even without activity. Compare renewal health, not the wall-clock age.
+    const renewalHealth = renewalAge === "never" ? "never" : renewalAge > BRIDGE_LEASE_MS ? "late" : "current";
+    const changed = this.#presenceInfo.due(`${renewalHealth}/${completedPartials}/${noBaselineCycles > 0}/${noBaselineOverdue}`, now);
+    if (!changed && !overdueInfoDue) return;
+    this.#presenceInfoLoggedAt = now;
     this.#log(`presence INFO: peer=${this.options.remoteName} renewalAgeMs=${renewalAge} ` +
-      `legacyCompletedPartials=${remote?.legacyCompletedPartials ?? 0} legacyNoBaselineCycles=${noBaselineCycles}` +
+      `legacyCompletedPartials=${completedPartials} legacyNoBaselineCycles=${noBaselineCycles}` +
       (noBaselineOverdue ? " legacy presence not renewed (no complete baseline)" : ""));
     if (noBaselineOverdue) this.#legacyNoBaselineOverdueReported = true;
   }
@@ -4021,34 +4028,33 @@ export class MeshBridge {
     this.#log(`${direction}: dropped idempotency conflict sequence ${event.sequence} event ${event.id} key ${key}`);
   }
 
-  /** Bounded INFO samples never inspect/log a message body and cannot change delivery policy. */
+  /** Count every miss by direction, stage and reason; enrich only the bounded samples. */
   #reportMiss(direction: Direction, event: MeshEvent, rules: BridgeRules,
-    stage: "filter" | "membership-retained" | "commit", stale = false): void {
+    stage: MissStage, reason: MissReason, stale = false): void {
     try {
-      const now = this.#now();
-      this.#missSamples = this.#missSamples.filter(sample => now - sample.at < UNADDRESSED_LOG_MS);
-      if (this.#missSamples.length >= 5 || this.#missSamples.some(sample =>
+      const { misses, samples } = this.#openUnaddressedWindow();
+      const key = `${direction}/${stage}/${reason}`;
+      misses.set(key, (misses.get(key) ?? 0) + 1);
+      if (samples.length >= 5 || samples.some(sample =>
         sample.eventId === event.id && sample.direction === direction && sample.stage === stage)) {
-        this.#unaddressed.suppressedMissSamples = Math.min(Number.MAX_SAFE_INTEGER, this.#unaddressed.suppressedMissSamples + 1);
-      } else {
-        const to = typeof event.to === "string" ? event.to : "(none)";
-        const local = direction === "toRemote" && (rules.reservedRecipients?.has(to) ||
-          this.options.local.excludesRecipient?.(to)) && !rules.relayOrigins?.has(to);
-        const held = direction === "toRemote" ? this.options.local.holds?.(to) : rules.recipients.has(to);
-        const classification = local ? "local" : stale ? "stale" : held ? "held"
-          : this.options.local.mirrored?.(to) || this.options.diagnosticTargetAdmitted?.(to, direction) ? "stale" : "not-admitted";
-        this.#missSamples.push({ at: now, eventId: event.id, direction, stage });
-        this.#log(`bridge miss: direction=${direction} event=${JSON.stringify(event.id.slice(0, 160))} ` +
-          `recipient=${JSON.stringify(to.slice(0, 160))} classification=${classification} stage=${stage}`);
+        this.#unaddressed.suppressedMissSamples++;
+        return;
       }
-      // Filter misses report after adding their aggregate; retained/commit misses have no such caller.
-      if (stage !== "filter") this.#reportUnaddressed();
+      const to = typeof event.to === "string" ? event.to : "(none)";
+      const local = direction === "toRemote" && (rules.reservedRecipients?.has(to) ||
+        this.options.local.excludesRecipient?.(to)) && !rules.relayOrigins?.has(to);
+      const held = direction === "toRemote" ? this.options.local.holds?.(to) : rules.recipients.has(to);
+      const classification = local ? "local" : stale ? "stale" : held ? "held"
+        : this.options.local.mirrored?.(to) || this.options.diagnosticTargetAdmitted?.(to, direction) ? "stale" : "not-admitted";
+      samples.push({ eventId: event.id, direction, stage,
+        detail: `direction=${direction} event=${JSON.stringify(event.id.slice(0, 160))} ` +
+          `recipient=${JSON.stringify(to.slice(0, 160))} classification=${classification} stage=${stage}` });
     } catch { /* Diagnostics must not affect cursor, admission or retry decisions. */ }
   }
 
   /** An unaddressed event: sampled INFO detail, existing debug detail and aggregate INFO count. */
   #notAddressed(direction: "toRemote" | "toLocal", event: MeshEvent, rules: BridgeRules): void {
-    this.#reportMiss(direction, event, rules, "filter");
+    this.#reportMiss(direction, event, rules, "filter", "recipient-not-addressed");
     const unaddressed = this.#unaddressed;
     unaddressed.count += 1;
     unaddressed[direction] += 1;
@@ -4060,24 +4066,75 @@ export class MeshBridge {
     }
     this.options.debug?.(`${direction}: not addressed across: ${event.topic} ${event.id} from ${
       isObject(event.from) ? String(event.from.id) : "?"} to ${String(event.to ?? "(none)")}`);
-    this.#reportUnaddressed();
   }
 
-  /**
-   * The INFO count line, at most once a minute. Event-driven: a drop or a forward after the
-   * minute emits it; an idle bridge arms no timer for it.
-   */
-  #reportUnaddressed(): void {
-    const unaddressed = this.#unaddressed;
-    if (unaddressed.count === 0 && unaddressed.safety === 0 && unaddressed.suppressedMissSamples === 0) return;
+  /** One trailing flush for a nonempty window gives the last burst a receipt without idle polling. */
+  #openUnaddressedWindow(): ReturnType<typeof newUnaddressedWindow> {
     const now = this.#now();
-    if (now - this.#unaddressedLoggedAt < UNADDRESSED_LOG_MS) return;
-    this.#unaddressedLoggedAt = now;
-    this.#unaddressed = { count: 0, toRemote: 0, toLocal: 0, factory: 0, safety: 0, suppressedMissSamples: 0,
-      topics: new Set<string>(), more: false };
-    this.#log(`bridge: ${unaddressed.count} events not addressed across (topics: ${[...unaddressed.topics].join(", ")}${
-      unaddressed.more ? ", ..." : ""}; toRemote ${unaddressed.toRemote}, toLocal ${unaddressed.toLocal} (to factory ${unaddressed.factory}); suppressed miss samples ${unaddressed.suppressedMissSamples}${
-        unaddressed.safety > 0 ? `; safety wakes advancing retained boundaries ${unaddressed.safety}` : ""})`);
+    if (now >= this.#unaddressedDueAt) this.#reportUnaddressed();
+    if (!this.#stopped && this.#unaddressedTimer === undefined) {
+      this.#unaddressedDueAt = now + UNADDRESSED_LOG_MS;
+      this.#unaddressedTimer = setTimeout(() => this.#reportUnaddressed(), UNADDRESSED_LOG_MS);
+      this.#unaddressedTimer.unref?.();
+    }
+    return this.#unaddressed;
+  }
+
+  #reportUnaddressed(): void {
+    if (this.#unaddressedTimer !== undefined) clearTimeout(this.#unaddressedTimer);
+    this.#unaddressedTimer = undefined;
+    this.#unaddressedDueAt = Infinity;
+    const unaddressed = this.#unaddressed;
+    if (unaddressed.count === 0 && unaddressed.safety === 0 && unaddressed.misses.size === 0) return;
+    this.#unaddressed = newUnaddressedWindow();
+    try {
+      this.#log(`bridge: ${unaddressed.count} events not addressed across (topics: ${[...unaddressed.topics].join(", ")}${
+        unaddressed.more ? ", ..." : ""}; toRemote ${unaddressed.toRemote}, toLocal ${unaddressed.toLocal} (to factory ${unaddressed.factory}); suppressed miss samples ${unaddressed.suppressedMissSamples}${
+          unaddressed.safety > 0 ? `; safety wakes advancing retained boundaries ${unaddressed.safety}` : ""}${
+          unaddressed.misses.size ? `; misses: ${[...unaddressed.misses].map(([key, count]) => `${key}=${count}`).join(", ")}` : ""}${
+          unaddressed.samples.length ? `; samples: ${unaddressed.samples.map(sample => `[${sample.detail}]`).join(" ")}` : ""})`);
+    } catch { /* A diagnostic sink must not affect delivery or throw from the timer. */ }
+  }
+
+  #reportNotAllowedWork(direction: Direction, event: MeshEvent, firstLine: string): void {
+    const key = `${direction}: dropped ${event.topic}: not allowed`;
+    const now = this.#now();
+    const held = this.#refusedWork.get(key);
+    if (held && now - held.lastSeen < BRIDGE_JOURNAL_REPEAT_MS) {
+      held.lastSeen = now;
+      held.warning.note(key, firstLine);
+      return;
+    }
+    if (held) {
+      clearTimeout(held.timer);
+      this.#refusedWork.delete(key);
+      held.warning.end();
+    }
+    // Keep the topic-keyed diagnostics bounded even if every event has a different topic.
+    if (this.#stopped || this.#refusedWork.size >= 32) { this.#log(firstLine); return; }
+    const warning = new BridgeRepeatWarning(line => this.#log(line), () => this.#now());
+    const expire = (): void => {
+      const entry = this.#refusedWork.get(key);
+      if (!entry) return;
+      const remaining = entry.lastSeen + BRIDGE_JOURNAL_REPEAT_MS - this.#now();
+      if (remaining > 0) {
+        entry.timer = setTimeout(expire, remaining);
+        entry.timer.unref?.();
+      } else {
+        this.#refusedWork.delete(key);
+        warning.end();
+      }
+    };
+    const timer = setTimeout(expire, BRIDGE_JOURNAL_REPEAT_MS);
+    timer.unref?.();
+    this.#refusedWork.set(key, { warning, lastSeen: now, timer });
+    warning.note(key, firstLine);
+  }
+
+  #closeJournalDiagnostics(): void {
+    this.#reportUnaddressed();
+    for (const { timer } of this.#refusedWork.values()) clearTimeout(timer);
+    this.#refusedWork.clear();
   }
 
   async #reconcileSeen(budgetMs = this.options.startDeadlineMs ?? BRIDGE_START_DEADLINE_MS): Promise<void> {
@@ -4540,7 +4597,7 @@ export class MeshBridge {
     const reasons = new PresenceDropReasons([
       ...(remote.droppedReasons ?? []), ...(outbound.presence.droppedReasons ?? []),
     ], droppedCount);
-    if (partial) this.#log(`presence: ${droppedCount} dropped records; this sync is partial, omissions held${outbound.dropped
+    if (partial) this.#partialPresence.note(`presence: ${droppedCount} dropped records; this sync is partial, omissions held${outbound.dropped
       ? ` (${outbound.dropped} hosts pass the frame budget)` : ""}; reasons: ${reasons.summary() || "none"}`);
     this.options.debug?.(`presence sync: inbound ${remote.hosts.length} hosts/${remote.participants.length} participants; outbound ${outbound.presence.hosts.length} hosts/${outbound.presence.participants.length} participants; partial=${partial} dropped=${droppedCount}`);
     // Both settle before a failure is reported, so no local write outlives this pass.
@@ -4556,6 +4613,7 @@ export class MeshBridge {
     // Propagate once to the CLI's existing permanent-error log; never continue routing from
     // refused presence. stop() must fence this link without withdrawing newer authority.
     if (failure) throw failure.reason;
+    if (!partial) this.#partialPresence.end();
     // Retain only scalar deadlines from the latest admitted, sampled natives. A mirror commit
     // can outlast these while the origin keeps renewing (#10068). Missing held membership then
     // means bridge-stale, not proof of a foreign sender. This map can only defer, NEVER admit.
@@ -4825,8 +4883,7 @@ export class MeshBridge {
         if (busy) busy.retainedOffLockMs += ingress.retainedOffLockMs;
         if (wakeReason === "safety" && retainedBefore !== undefined && retainedBefore > cursorBefore &&
             (this.#cursor?.[direction].after ?? cursorBefore) >= retainedBefore) {
-          this.#unaddressed.safety += 1;
-          this.#reportUnaddressed();
+          this.#openUnaddressedWindow().safety += 1;
         }
         retryMs = LOCK_RETRY_MIN_MS;
         walCapDelay = undefined;
@@ -5177,7 +5234,6 @@ export class MeshBridge {
               checkpoint(); // Advance only after the destination confirms the prefix durably.
               this.#clearStallOnProgress(direction);
               for (const id of ids) seen.delete(id);
-              this.#reportUnaddressed();
               index += committed.length - 1;
               // Locks are released and the durable prefix is checkpointed. Yield a real event-loop
               // turn (not a microtask) before reacquiring, so local writers and transport I/O run.
@@ -5221,7 +5277,7 @@ export class MeshBridge {
             (event.data === undefined || isObject(event.data)) && !this.#destinationRefusal(event, direction)) {
             // The coalesced hold returns before the ordinary refusal path below.
             // Report the miss here without consuming it or treating a sample as authority.
-            this.#reportMiss(direction, event, rules, "membership-retained");
+            this.#reportMiss(direction, event, rules, "membership-retained", "recipient-not-addressed");
             this.#unaddressedSequence = event.sequence;
             this.#deferMembership(direction, event);
             this.#membershipRetryAt[direction] = this.#unaddressedRefreshAt ?? Date.now() + this.#unaddressedRefreshMs;
@@ -5239,7 +5295,9 @@ export class MeshBridge {
           reason = this.#refusal(event, rules, direction);
         }
         if (!earlyReason && reason && this.#staleMembership(event, rules, direction, reason)) {
-          this.#reportMiss(direction, event, rules, "membership-retained", true);
+          this.#reportMiss(direction, event, rules, "membership-retained",
+            reason === "sender is not a live participant of the remote" ? "sender-not-live" :
+              reason === "ack target is not bound to this link" ? "ack-target-not-bound" : "recipient-not-addressed", true);
           this.#deferMembership(direction, event);
           if (cursor.after > start) checkpoint();
           return { forwarded, dropped };
@@ -5284,7 +5342,9 @@ export class MeshBridge {
         if (reason) {
           if (reason !== "not addressed across") {
             dropped += 1;
-            this.#log(`${direction}: dropped ${event.topic} ${event.id} from ${event.from.id}: ${reason}`);
+            const line = `${direction}: dropped ${event.topic} ${event.id} from ${event.from.id}: ${reason}`;
+            if (reason === "not allowed" && isWorkTopic(event.topic)) this.#reportNotAllowedWork(direction, event, line);
+            else this.#log(line);
           } else {
             if (earlyReason && direction === "toRemote" && typeof event.to === "string" && CANONICAL_ID.test(event.to)) {
               this.#deferUnaddressedRefresh();
@@ -5363,7 +5423,6 @@ export class MeshBridge {
             this.#clearStallOnProgress(direction);
             // Only this newly inserted ID is covered by the checkpoint; recovery IDs stay.
             seen.delete(event.id);
-            this.#reportUnaddressed();
             // Legacy/singleton drains must also give waiting writers a turn after checkpoint.
             const end = phase("idleMs");
             try { await new Promise<void>(resolve => setImmediate(resolve)); } finally { end(); }
@@ -5374,7 +5433,7 @@ export class MeshBridge {
               // a proven takeover still refuses, and otherwise retry from the durable cursor.
               rules = await authority(false);
               const currentReason = this.#refusal(event, rules, direction);
-              this.#reportMiss(direction, event, rules, "commit");
+              this.#reportMiss(direction, event, rules, "commit", "ownership-refused");
               if (this.#staleMembership(event, rules, direction, currentReason)) {
                 this.#deferMembership(direction, event);
                 if (cursor.after > start) checkpoint();
@@ -5831,6 +5890,7 @@ export class MeshBridge {
       for (const direction of ["toRemote", "toLocal"] as const) this.#directionWake[direction]?.();
       for (const unsubscribe of unsubscribers) unsubscribe();
       this.#notificationMode = false;
+      this.#closeJournalDiagnostics();
       this.#deliveryAge.close();
       await this.#watchdogTask?.catch(() => undefined);
     }
@@ -5881,6 +5941,7 @@ export class MeshBridge {
     await within(this.#directions);
     await within(Promise.allSettled([...this.#relayDeliveries]));
     await within(localFence);
+    this.#closeJournalDiagnostics();
     this.#deliveryAge.close();
   }
 }

@@ -1,0 +1,51 @@
+export const BRIDGE_JOURNAL_REPEAT_MS = 10 * 60_000;
+
+/** A warning episode: preserve the first line, periodic repeat counts, and observed recovery. */
+export class BridgeRepeatWarning {
+  #episode: { summary: string; reportedAt: number; repeats: number; total: number } | undefined;
+
+  constructor(readonly log: (line: string) => void, readonly clock: () => number) {}
+
+  note(summary: string, firstLine = summary): void {
+    const now = this.clock();
+    const episode = this.#episode;
+    if (!episode || episode.summary !== summary) {
+      this.end();
+      this.#episode = { summary, reportedAt: now, repeats: 0, total: 1 };
+      this.#emit(firstLine);
+    } else {
+      episode.total++;
+      episode.repeats++;
+      if (now - episode.reportedAt >= BRIDGE_JOURNAL_REPEAT_MS) {
+        const repeats = episode.repeats;
+        episode.reportedAt = now;
+        episode.repeats = 0;
+        this.#emit(`${summary}; repeated ${repeats} times since last report`);
+      }
+    }
+  }
+
+  end(): void {
+    const episode = this.#episode;
+    if (!episode) return;
+    this.#episode = undefined;
+    this.#emit(`${episode.summary}; ended after ${episode.total} occurrences (${episode.repeats} since last report)`);
+  }
+
+  #emit(line: string): void {
+    try { this.log(line); } catch { /* Observational only. */ }
+  }
+}
+
+/** Call only for telemetry. Alarm and lifecycle lines never pass through this gate. */
+export class BridgeTelemetryGate {
+  #previous: { signature: string; at: number } | undefined;
+
+  due(signature: string, now: number): boolean {
+    if (this.#previous?.signature === signature && now - this.#previous.at < BRIDGE_JOURNAL_REPEAT_MS) return false;
+    this.#previous = { signature, at: now };
+    return true;
+  }
+
+  idle(): void { this.#previous = undefined; }
+}

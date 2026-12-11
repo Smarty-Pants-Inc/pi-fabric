@@ -50,6 +50,40 @@ describe("bridge per-direction delivery age", () => {
     } finally { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("skips empty drain windows and emits unchanged active telemetry only on a reminder", async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const lines: string[] = [];
+    const monitor = new BridgeDeliveryAgeMonitor({ host: "hub", peer: "far", monotonic: Date.now,
+      log: line => lines.push(line) });
+    const drain = () => lines.filter(line => line.startsWith("bridge drain-time v1"));
+    const delivery = () => lines.filter(line => line.startsWith("bridge delivery-age v1"));
+    try {
+      const finish = monitor.drainPhase("toLocal", "readMs");
+      monitor.drainPage("toLocal", 0);
+      finish();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(lines).toEqual([]);
+
+      const cross = async (deliveryMs: number) => {
+        const done = monitor.drainPhase("toRemote", "readMs");
+        monitor.drainPage("toRemote", 1);
+        done();
+        monitor.begin("toRemote", baseEvent(Date.now()))!.complete(Date.now() + deliveryMs);
+        await vi.advanceTimersByTimeAsync(60_000);
+      };
+      for (let slot = 0; slot < 10; slot++) await cross(5);
+      expect(drain()).toHaveLength(1);
+      expect(delivery()).toHaveLength(1);
+      await cross(5);
+      expect(drain()).toHaveLength(2);
+      expect(delivery()).toHaveLength(2);
+      await cross(7);
+      expect(drain()).toHaveLength(2);
+      expect(delivery()).toHaveLength(3);
+      expect(delivery().at(-1)).toContain("deliveryMaxMs=7");
+    } finally { monitor.close(); }
+  });
+
   it("alarms once for a backlogged command, records both ages and cursor lag, then recovers", async () => {
     vi.useFakeTimers({ now: 1_800_000_000_000 });
     const start = Date.now();

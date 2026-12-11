@@ -302,6 +302,9 @@ describe("durable mesh dedupe receipt retention", () => {
       sequence: first.sequence + 1 + index, createdAt: first.createdAt - (count - index),
     });
     for (const event of seeds.slice(0, -1)) fs.writeFileSync(receipt(store, event.dedupeKey!), JSON.stringify(event));
+    // Those receipts reserved no sequence, so the first publish's census does not count them: a store
+    // filled outside the protocol starts without one, and the next new key lists.
+    fs.rmSync(path.join(store.root, "dedupe-census.json"), { force: true });
     expect(settled(store)).toHaveLength(count);
     return seeds;
   };

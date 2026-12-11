@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as atomicWrite from "../src/core/atomic-write.js";
 import { MeshStore, type MeshStoreOptions } from "../src/mesh/store.js";
 
@@ -66,7 +66,12 @@ const expectSerializedReceiptWork = (observed: ReturnType<typeof observe>) => {
   expect(observed.mutations.every(mutation => mutation.locked)).toBe(true);
 };
 
+// These cases pin the off-lock grant and its locked-listing fallback. The sealed census, which admits
+// without either listing once one locked listing has run, has its own cases in mesh-dedupe-census.test.ts.
+beforeEach(() => { vi.stubEnv("PI_FABRIC_DEDUPE_CENSUS", "0"); });
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   for (const { scratch, store } of stores.splice(0)) {
     store.closeState();

@@ -11,8 +11,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel GitHub or Mergify queue candidates, including queue-draft PRs.
-  cancel-in-progress: ${{ github.event_name != 'merge_group' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/') && !startsWith(github.ref, 'refs/heads/mergify/') && !startsWith(github.head_ref, 'mergify/') }}
+  # Let main push runs finish for the release installer.
+  # Never cancel in-progress GitHub or Mergify queue candidates, including queue-draft PRs.
+  cancel-in-progress: >-
+    ${{ (github.event_name != 'push' || github.ref != 'refs/heads/main')
+    && github.event_name != 'merge_group'
+    && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/')
+    && !startsWith(github.ref, 'refs/heads/mergify/')
+    && !startsWith(github.head_ref, 'mergify/') }}
 
 jobs:
   linux-tests:

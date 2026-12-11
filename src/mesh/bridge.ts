@@ -3738,8 +3738,8 @@ const senders = (presence: Pick<BridgePresence, "hosts" | "participants">): Set<
 
 type MissStage = "filter" | "membership-retained" | "commit";
 type MissReason = "recipient-not-addressed" | "sender-not-live" | "ack-target-not-bound" | "ownership-refused";
-const newUnaddressedWindow = () => ({ count: 0, toRemote: 0, toLocal: 0, factory: 0, safety: 0, suppressedMissSamples: 0,
-  topics: new Set<string>(), more: false, misses: new Map<string, number>(),
+const newJournalWindow = () => ({ count: 0, toRemote: 0, toLocal: 0, factory: 0, safety: 0, suppressedMissSamples: 0,
+  topics: new Set<string>(), more: false, misses: new Map<string, number>(), otherWorkRefusals: { toRemote: 0, toLocal: 0 },
   samples: [] as Array<{ eventId: string; direction: Direction; stage: MissStage; detail: string }> });
 
 export class MeshBridge {
@@ -3796,9 +3796,9 @@ export class MeshBridge {
   readonly #tailRetryAt: Partial<Record<Direction, number>> = {};
   readonly #tailSafetyDelay: Partial<Record<Direction, number>> = {};
   readonly #membershipSequence: Partial<Record<Direction, number>> = {};
-  #unaddressed = newUnaddressedWindow();
-  #unaddressedDueAt = Infinity;
-  #unaddressedTimer: ReturnType<typeof setTimeout> | undefined;
+  #journalWindow = newJournalWindow();
+  #journalDueAt = Infinity;
+  #journalTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #presenceInfo = new BridgeTelemetryGate();
   #presenceInfoLoggedAt = Number.NEGATIVE_INFINITY;
   readonly #partialPresence = new BridgeRepeatWarning(line => this.#log(line), () => this.#now());
@@ -4033,12 +4033,12 @@ export class MeshBridge {
   #reportMiss(direction: Direction, event: MeshEvent, rules: BridgeRules,
     stage: MissStage, reason: MissReason, stale = false): void {
     try {
-      const { misses, samples } = this.#openUnaddressedWindow();
+      const { misses, samples } = this.#openJournalWindow();
       const key = `${direction}/${stage}/${reason}`;
       misses.set(key, (misses.get(key) ?? 0) + 1);
       if (samples.length >= 5 || samples.some(sample =>
         sample.eventId === event.id && sample.direction === direction && sample.stage === stage)) {
-        this.#unaddressed.suppressedMissSamples++;
+        this.#journalWindow.suppressedMissSamples++;
         return;
       }
       const to = typeof event.to === "string" ? event.to : "(none)";
@@ -4056,7 +4056,7 @@ export class MeshBridge {
   /** An unaddressed event: sampled INFO detail, existing debug detail and aggregate INFO count. */
   #notAddressed(direction: "toRemote" | "toLocal", event: MeshEvent, rules: BridgeRules): void {
     this.#reportMiss(direction, event, rules, "filter", "recipient-not-addressed");
-    const unaddressed = this.#unaddressed;
+    const unaddressed = this.#journalWindow;
     unaddressed.count += 1;
     unaddressed[direction] += 1;
     // A remote event to the factory's role that did not cross (pi-fabric#876 post-install gate).
@@ -4070,34 +4070,39 @@ export class MeshBridge {
   }
 
   /** One trailing flush for a nonempty window gives the last burst a receipt without idle polling. */
-  #openUnaddressedWindow(): ReturnType<typeof newUnaddressedWindow> {
+  #openJournalWindow(): ReturnType<typeof newJournalWindow> {
     const now = this.#now();
-    if (now >= this.#unaddressedDueAt) this.#reportUnaddressed();
-    if (!this.#stopped && this.#unaddressedTimer === undefined) {
-      this.#unaddressedDueAt = now + UNADDRESSED_LOG_MS;
-      this.#unaddressedTimer = setTimeout(() => this.#reportUnaddressed(), UNADDRESSED_LOG_MS);
-      this.#unaddressedTimer.unref?.();
+    if (now >= this.#journalDueAt) this.#reportJournalWindow();
+    if (!this.#stopped && this.#journalTimer === undefined) {
+      this.#journalDueAt = now + UNADDRESSED_LOG_MS;
+      this.#journalTimer = setTimeout(() => this.#reportJournalWindow(), UNADDRESSED_LOG_MS);
+      this.#journalTimer.unref?.();
     }
-    return this.#unaddressed;
+    return this.#journalWindow;
   }
 
-  #reportUnaddressed(): void {
-    if (this.#unaddressedTimer !== undefined) clearTimeout(this.#unaddressedTimer);
-    this.#unaddressedTimer = undefined;
-    this.#unaddressedDueAt = Infinity;
-    const unaddressed = this.#unaddressed;
-    if (unaddressed.count === 0 && unaddressed.safety === 0 && unaddressed.misses.size === 0) return;
-    this.#unaddressed = newUnaddressedWindow();
+  #reportJournalWindow(): void {
+    if (this.#journalTimer !== undefined) clearTimeout(this.#journalTimer);
+    this.#journalTimer = undefined;
+    this.#journalDueAt = Infinity;
+    const window = this.#journalWindow;
+    const hasMisses = window.count > 0 || window.safety > 0 || window.misses.size > 0;
+    const otherCounts = Object.entries(window.otherWorkRefusals).filter(([, count]) => count > 0);
+    if (!hasMisses && otherCounts.length === 0) return;
+    this.#journalWindow = newJournalWindow();
+    const other = otherCounts.length ? `work refusals for other topics (${otherCounts.map(([dir, count]) => `${dir}=${count}`).join(", ")})` : "";
     try {
-      this.#log(`bridge: ${unaddressed.count} events not addressed across (topics: ${[...unaddressed.topics].join(", ")}${
-        unaddressed.more ? ", ..." : ""}; toRemote ${unaddressed.toRemote}, toLocal ${unaddressed.toLocal} (to factory ${unaddressed.factory}); suppressed miss samples ${unaddressed.suppressedMissSamples}${
-          unaddressed.safety > 0 ? `; safety wakes advancing retained boundaries ${unaddressed.safety}` : ""}${
-          unaddressed.misses.size ? `; misses: ${[...unaddressed.misses].map(([key, count]) => `${key}=${count}`).join(", ")}` : ""}${
-          unaddressed.samples.length ? `; samples: ${unaddressed.samples.map(sample => `[${sample.detail}]`).join(" ")}` : ""})`);
+      if (!hasMisses) { this.#log(`bridge: ${other}`); return; }
+      this.#log(`bridge: ${window.count} events not addressed across (topics: ${[...window.topics].join(", ")}${
+        window.more ? ", ..." : ""}; toRemote ${window.toRemote}, toLocal ${window.toLocal} (to factory ${window.factory}); suppressed miss samples ${window.suppressedMissSamples}${
+          window.safety > 0 ? `; safety wakes advancing retained boundaries ${window.safety}` : ""}${
+          window.misses.size ? `; misses: ${[...window.misses].map(([key, count]) => `${key}=${count}`).join(", ")}` : ""}${
+          window.samples.length ? `; samples: ${window.samples.map(sample => `[${sample.detail}]`).join(" ")}` : ""})${other ? `; ${other}` : ""}`);
     } catch { /* A diagnostic sink must not affect delivery or throw from the timer. */ }
   }
 
   #reportNotAllowedWork(direction: Direction, event: MeshEvent, firstLine: string): void {
+    if (this.#stopped) return;
     const key = `${direction}: dropped ${event.topic}: not allowed`;
     const now = this.#now();
     const held = this.#refusedWork.get(key);
@@ -4112,7 +4117,10 @@ export class MeshBridge {
       held.warning.end();
     }
     // Keep the topic-keyed diagnostics bounded even if every event has a different topic.
-    if (this.#stopped || this.#refusedWork.size >= 32) { this.#log(firstLine); return; }
+    if (this.#refusedWork.size >= 32) {
+      this.#openJournalWindow().otherWorkRefusals[direction]++;
+      return;
+    }
     const warning = new BridgeRepeatWarning(line => this.#log(line), () => this.#now());
     const expire = (): void => {
       const entry = this.#refusedWork.get(key);
@@ -4133,7 +4141,7 @@ export class MeshBridge {
   }
 
   #closeJournalDiagnostics(): void {
-    this.#reportUnaddressed();
+    this.#reportJournalWindow();
     for (const { warning, timer } of this.#refusedWork.values()) {
       clearTimeout(timer);
       warning.end("shutdown");
@@ -4890,7 +4898,7 @@ export class MeshBridge {
         if (busy) busy.retainedOffLockMs += ingress.retainedOffLockMs;
         if (wakeReason === "safety" && retainedBefore !== undefined && retainedBefore > cursorBefore &&
             (this.#cursor?.[direction].after ?? cursorBefore) >= retainedBefore) {
-          this.#openUnaddressedWindow().safety += 1;
+          this.#openJournalWindow().safety += 1;
         }
         retryMs = LOCK_RETRY_MIN_MS;
         walCapDelay = undefined;

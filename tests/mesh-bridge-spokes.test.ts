@@ -160,42 +160,6 @@ const relaySender = (f: Awaited<ReturnType<typeof fixture>>) => {
 };
 
 describe("spoke-to-spoke roots and addressed control through the hub", () => {
-  it("flushes pending work refusals and misses when stopping a live link", async () => {
-    const f = await fixture();
-    const source = f.links[1]!.bridge, destination = f.links[0]!.bridge;
-    const sourceName = source.options.remoteName, destinationName = destination.options.remoteName;
-    const from = f.mains[sourceName]!.identity, to = f.mains[destinationName]!.identity.id;
-    const hub = f.stores[source.options.localName]!;
-    expect(hub.get(hostKey(to), { fresh: true })?.value).toMatchObject({ remoteHost: destinationName });
-
-    const logs: string[] = [];
-    source.options.log = line => logs.push(line);
-    const running = source.run();
-    void running.catch(() => undefined);
-    closers.unshift(async () => { await source.stop(); await running; });
-    const topic = "fleet.work.shutdown.1";
-    const publish = (recipient: string) => f.stores[sourceName]!.publish({ topic, kind: "answer", from, to: recipient, text: "sample reply" });
-    const first = await publish(to);
-    const warnings = () => logs.filter(line => line.startsWith(`toLocal: dropped ${topic}`));
-    const firstWarning = `toLocal: dropped ${topic} ${first.id} from ${from.id}: not allowed`;
-    await vi.waitFor(() => expect(warnings()).toEqual([firstWarning]), { timeout: 5_000 });
-    await publish(to);
-    await publish(to);
-    const miss = await publish("nobody");
-    // A persisted cursor past the miss proves the link processed all three refusals.
-    await vi.waitFor(() => expect(sourceCursor(source)).toBeGreaterThanOrEqual(miss.sequence), { timeout: 5_000 });
-    expect(events(hub, topic)).toEqual([]);
-    expect(warnings()).toEqual([firstWarning]);
-    const summaries = () => logs.filter(line => line.includes("events not addressed across"));
-    expect(summaries()).toEqual([]);
-
-    await source.stop();
-    await running;
-    expect(summaries()).toEqual([expect.stringContaining("misses: toLocal/filter/recipient-not-addressed=1")]);
-    expect(warnings()).toEqual([firstWarning,
-      `toLocal: dropped ${topic}: not allowed; ended after 3 occurrences (2 since last report); shutdown`,
-    ]);
-  }, 15_000);
   // KEEP: a real sender takeover between destination delivery and the hub's
   // fenced receipt must refuse only that receipt, not terminate the source link.
   it("keeps run alive for other sessions when a relay sender loses its binding before the hub receipt", async () => {

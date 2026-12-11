@@ -1,6 +1,6 @@
 export const BRIDGE_JOURNAL_REPEAT_MS = 10 * 60_000;
 
-/** A warning episode: preserve the first line, periodic repeat counts, and the final tally. */
+/** A warning episode: preserve the first line and tally repeats during and after the episode. */
 export class BridgeRepeatWarning {
   #episode: { key: string; summary: string; reportedAt: number; repeats: number; total: number } | undefined;
 
@@ -31,6 +31,7 @@ export class BridgeRepeatWarning {
     const episode = this.#episode;
     if (!episode) return;
     this.#episode = undefined;
+    if (episode.total <= 1) return;
     this.#emit(`${episode.summary}; ended after ${episode.total} occurrences (${episode.repeats} since last report)` +
       (reason ? `; ${reason}` : ""));
   }

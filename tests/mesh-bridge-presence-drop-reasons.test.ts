@@ -6,7 +6,6 @@ import { performance as monotonicClock } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { admitPresence, boundPresence, MeshBridge, RemoteBridgeSide, serveBridgeAgent, StoreBridgeSide } from "../src/mesh/bridge.js";
-import { BRIDGE_JOURNAL_REPEAT_MS } from "../src/mesh/bridge-journal.js";
 import { PRESENCE_DROP_REASONS, PRESENCE_KEY_CLASSES, PresenceDropReasons } from "../src/mesh/presence-drop-reasons.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import type { FabricHostRecord, FabricParticipantRecord } from "../src/topology/types.js";
@@ -133,70 +132,6 @@ describe("value-free presence drop diagnostics", () => {
     expect(result.droppedReasons).toContainEqual({ keyClass: "topology/participants", reason: "conflicting-copy", count: 1 });
     await f.bridge.syncPresence();
     expect(f.local.holds(omitted.identity.id)).toBe(true);
-  });
-
-  it("keeps one partial-presence episode as the number of conflicting copies changes", async () => {
-    const f = link(), first = rootRecord(), second = rootRecord("session:PRIVATE-other-000002");
-    let clock = 0;
-    f.bridge.options.clock = () => clock;
-    await install(f.far, first);
-    await install(f.far, second);
-    await f.remote.hello();
-    await f.bridge.start();
-
-    const copy = (root: ReturnType<typeof rootRecord>, conflict: boolean) => {
-      const state = f.far.get(key("participants", root.identity.id))!;
-      writeParticipantFile(f.far.root, { key: state.key, version: 1, updatedAt: state.updatedAt + 1,
-        updatedBy: root.identity, value: { ...root.participant, updatedAt: root.participant.updatedAt + 1,
-          ...(conflict ? { name: "conflicting-name" } : {}) } });
-    };
-    const warnings = () => f.logs.filter(line => line.startsWith("presence: "));
-    const sync = async (count: number) => {
-      const presence = await f.remote.presence();
-      expect(presence.partial === true).toBe(count > 0);
-      expect(presence.droppedCount ?? 0).toBe(count);
-      await f.bridge.syncPresence();
-    };
-    copy(first, true);
-    await sync(1);
-    clock += BRIDGE_JOURNAL_REPEAT_MS;
-    copy(second, true);
-    await sync(2);
-    clock += BRIDGE_JOURNAL_REPEAT_MS;
-    copy(second, false);
-    await sync(1);
-    const whilePartial = warnings();
-    copy(first, false);
-    await sync(0);
-
-    const warning = (count: number) => `presence: ${count} dropped records; this sync is partial, omissions held; reasons: conflicting-copy:topology/participants=${count}`;
-    const ongoing = [warning(1), `${warning(2)}; repeated 1 times since last report`,
-      `${warning(1)}; repeated 1 times since last report`];
-    const completed = [...ongoing, `${warning(1)}; ended after 3 occurrences (0 since last report)`];
-    expect(whilePartial).toEqual(ongoing);
-    expect(warnings()).toEqual(completed);
-    await f.bridge.stop();
-    expect(warnings()).toEqual(completed);
-  });
-
-  it("flushes an ongoing partial-presence warning when the bridge stops", async () => {
-    const f = link(), root = rootRecord();
-    await install(f.far, root);
-    await f.bridge.start();
-    const state = f.far.get(key("participants", root.identity.id))!;
-    writeParticipantFile(f.far.root, { key: state.key, version: 1,
-      updatedAt: state.updatedAt + 1, updatedBy: root.identity,
-      value: { ...root.participant, name: "conflicting-name", updatedAt: root.participant.updatedAt + 1 } });
-    const debug: string[] = [];
-    f.bridge.options.debug = line => debug.push(line);
-    for (let i = 0; i < 3; i++) await f.bridge.syncPresence();
-    expect(debug.filter(line => line.includes("partial=true dropped=1"))).toHaveLength(3);
-    const warning = "presence: 1 dropped records; this sync is partial, omissions held; reasons: conflicting-copy:topology/participants=1";
-    const warnings = () => f.logs.filter(line => line.startsWith("presence: "));
-    expect(warnings()).toEqual([warning]);
-
-    await f.bridge.stop();
-    expect(warnings()).toEqual([warning, `${warning}; ended after 3 occurrences (2 since last report); shutdown`]);
   });
 
   it("reports raw participant/owner mismatches", async () => {

@@ -3879,8 +3879,18 @@ export class AgentManager {
               diagnostics.warn("src/agents/manager.ts", `[pi-fabric] Pre-worker rollback archive failed for ${id}: ${String(archiveError)}; original launch failure: ${String(error)}`);
             }
           }
-        } else if (shortTmpdir && !this.#runs.has(id) && !runTreeResourceVeto(runDirectory, 0, undefined, true, fs.existsSync(path.join(runDirectory, "status.json"))) &&
-          ownedShortTmpdir(shortTmpdir)) await removeTree(shortTmpdir).catch(() => undefined);
+        } else if (shortTmpdir && !transportLaunchReturned && !this.#runs.has(id) &&
+          !runTreeResourceVeto(runDirectory, 0, undefined, true, fs.existsSync(path.join(runDirectory, "status.json"))) &&
+          ownedShortTmpdir(shortTmpdir)) {
+          // A rejected launch can already have written nested run traces here.
+          // Use the same whole-root custody as #removeRunTree, but leave the
+          // primary run directory available to queued settlement and actor recovery.
+          try {
+            retainCleanupRoot(shortTmpdir, `${this.#runRoot}.trace-archive`, id, "agent cleanup private TMPDIR");
+          } catch (archiveError) {
+            diagnostics.warn("src/agents/manager.ts", `[pi-fabric] Launch-failure TMPDIR archive failed for ${id}: ${String(archiveError)}; original launch failure: ${String(error)}`);
+          }
+        }
         throw error;
       }
     };

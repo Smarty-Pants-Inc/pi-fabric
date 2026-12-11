@@ -48,20 +48,27 @@ const receiptPath = (root: string, key: string, suffix = ".json") =>
 const live = (root: string): MeshEvent[] =>
   fs.readFileSync(path.join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as MeshEvent);
 type Settled = { event: MeshEvent } | { error: unknown };
-/** Start every publish while another holder keeps `.lock`, so all of them queue behind it, then release. */
+const settle = (promise: Promise<MeshEvent>): Promise<Settled> => promise.then(event => ({ event }), (error: unknown) => ({ error }));
+/** Start every publish while another holder keeps `.lock`, so all of them queue behind it, then release.
+ * Outcomes are taken at once: a publish may fail before the release (its off-lock preparation). */
 const queuedBehindLock = async (root: string, start: () => Array<Promise<MeshEvent>>, onRelease?: () => void): Promise<Settled[]> => {
-  let started: Array<Promise<MeshEvent>> = [];
+  let started: Array<Promise<Settled>> = [];
   await new MeshLock(root, { lockTimeoutMs: 20_000 }, () => undefined).withLockAcrossAwait(async () => {
-    started = start();
+    started = start().map(settle);
     await new Promise(resolve => setTimeout(resolve, 100));
     onRelease?.();
   });
-  return Promise.all(started.map(promise => promise.then(event => ({ event }), (error: unknown) => ({ error }))));
+  return Promise.all(started);
 };
 const eventOf = (settled: Settled): MeshEvent => {
   if ("error" in settled) throw settled.error;
   return settled.event;
 };
+/** A publish's outcome, comparable in one assertion: the event's identity, or the error's code and message. */
+const outcome = (settled: Settled) => "error" in settled
+  ? { code: (settled.error as { code?: string })?.code, message: String((settled.error as Error)?.message ?? settled.error) }
+  : { id: settled.event.id, sequence: settled.event.sequence };
+const identity = (event: MeshEvent) => ({ id: event.id, sequence: event.sequence });
 
 type BarrierCall = { path: string; op: string; hold: string; directory: boolean; at: number };
 /** Every fsync/fdatasync under `.lock`, by path and by hold (the lock owner's token), with the wall
@@ -314,6 +321,58 @@ describe.skipIf(!linux)("keyed group commit", () => {
       expect(hold.calls.filter(call => !call.directory && call.path === path.join(root, "events.jsonl")).length).toBe(1);
       expect(hold.calls.filter(call => call.op === "fdatasyncSync").length).toBe(hold.sequences.length);
     }
+    store.closeState();
+  }, 30_000);
+
+  it("at receipt capacity, an exact retry queued ahead of a new key keeps its original event, never a duplicate", async () => {
+    // The store holds its cap of 32 distinct keys. An exact retry of the oldest key and a new key share a
+    // hold: the retry answers from the oldest receipt, then the new key's admission evicts that receipt.
+    // As a single publish, the retry returns its original event and the new key commits next.
+    const cap = 32;
+    const { root, archiveDir, store, seed } = await setup({ maxDedupeReceipts: cap });
+    const packet = (key: string) => ({ topic: "mesh.group", from, dedupeKey: key, text: key });
+    const original = await store.publish(packet("oldest"));
+    for (let index = 2; index <= cap; index++) await store.publish(packet(`fill-${index}`));
+    const barriers = spyBarriers(root);
+    const [replay, fresh] = await queuedBehindLock(root, () => [store.publish(packet("oldest")), store.publish(packet("new"))], barriers.arm);
+    barriers.disarm();
+    // A caller retries an error. Before the fix the retry failed with ENOENT, and its caller's retry
+    // appended the key again under a new sequence.
+    const callerRetry = "error" in replay! ? outcome(await settle(store.publish(packet("oldest")))) : undefined;
+    expect({ replay: outcome(replay!), callerRetry }).toEqual({ replay: identity(original), callerRetry: undefined });
+    const event = eventOf(fresh!);
+    expect(event.sequence).toBe(seed.sequence + cap + 1);
+    // Every key exactly once, in order; the oldest receipt was evicted, as a single publish evicts it.
+    expect(live(root).map(row => row.dedupeKey)).toEqual([undefined, "oldest", ...Array.from({ length: cap - 1 }, (_, index) => `fill-${index + 2}`), "new"]);
+    expect(fs.existsSync(receiptPath(root, "oldest"))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(receiptPath(root, "new"), "utf8"))).toEqual(event);
+    // One hold took both: the new key's, in which the replayed receipt was fsynced before its eviction.
+    const holds = holdsOf(barriers, path.join(archiveDir, "sequence-index", "0"));
+    expect(holds.map(hold => hold.sequences)).toEqual([[event.sequence]]);
+    expect(holds[0]!.calls.filter(call => call.path === receiptPath(root, "oldest")).map(call => call.op)).toEqual(["fsyncSync"]);
+    expect(await store.publish(packet("new"))).toEqual(event);
+    store.closeState();
+  }, 60_000);
+
+  it("an exact retry whose receipt the same hold's compaction expires keeps its original event", async () => {
+    // The hold's later member grows the live log past its cap; the compaction after it expires the
+    // receipt the retry answered from. As a single publish, the retry returns its original event.
+    const { root, archiveDir, store } = await setup({ maxEventLogBytes: 64 * 1024 + 2, dedupeReceiptTtlMs: 200 });
+    const packet = (key: string, text = key) => ({ topic: "mesh.group", from, dedupeKey: key, text });
+    const original = await store.publish(packet("expiring"));
+    await store.publish({ topic: "mesh.group", from, text: "f".repeat(40_000) });
+    await new Promise(resolve => setTimeout(resolve, 300)); // Past the receipt TTL.
+    const [replay, grown] = await queuedBehindLock(root, () => [store.publish(packet("expiring")), store.publish(packet("grown", "g".repeat(30_000)))]);
+    const callerRetry = "error" in replay! ? outcome(await settle(store.publish(packet("expiring")))) : undefined;
+    expect({ replay: outcome(replay!), callerRetry }).toEqual({ replay: identity(original), callerRetry: undefined });
+    const event = eventOf(grown!);
+    // Compacted, and the expired receipt is gone, as a single publish's compaction removes it.
+    expect(fs.statSync(path.join(root, "events.jsonl")).size).toBeLessThan(64 * 1024);
+    expect(fs.existsSync(receiptPath(root, "expiring"))).toBe(false);
+    const archive = new MeshArchive(archiveDir, root);
+    expect(archive.lookup(original.sequence)).toEqual(original);
+    expect(archive.lookup(event.sequence)).toEqual(event);
+    expect(archive.head()?.sequence).toBe(event.sequence);
     store.closeState();
   }, 30_000);
 

@@ -259,6 +259,9 @@ interface KeyedGroup {
   prefixArchiveDir?: string | undefined;
   /** Members admitted in this hold whose intents are not written yet (capacity counting). */
   uncounted: number;
+  /** Receipts this hold's replays answered from, by path, still to be confirmed after release. A later
+   * eviction in the hold confirms one first (true), or keeps it when that fails its replay (false). */
+  replays: Map<string, () => boolean>;
   current?: KeyedGroupMember | undefined;
   owed: Map<string, { pay: () => void; members: Set<KeyedGroupMember> }>;
 }
@@ -375,7 +378,7 @@ export class EventLog {
   /** Keyed publishes of this store waiting for a group hold, oldest first; the head leads the next one. */
   readonly #groupQueue: KeyedGroupMember[] = [];
   #groupLeading = false;
-  readonly #group: KeyedGroup = { uncounted: 0, owed: new Map() };
+  readonly #group: KeyedGroup = { uncounted: 0, owed: new Map(), replays: new Map() };
 
   /** Host-only. Configure before opening any producers; detaching the transport never discards rows. */
   enableOutbox(scope: string, committed: () => void, validate?: (event: MeshEvent) => void): void {
@@ -698,6 +701,31 @@ export class EventLog {
     return event;
   }
 
+  /** A replay answered from a visible receipt confirms it after release, then cleans up its intent.
+   * In a group hold, a later member's admission or the hold's compaction may evict that receipt
+   * before then: the eviction confirms it first, under `.lock` (#pruneDedupeReceipts), and the
+   * replay does not confirm it again. A failed confirmation there fails the replay instead. */
+  #confirmReplayAfterRelease(after: AfterUnlock, prior: MeshEvent, receiptPath: string, intentPath: string, group?: KeyedGroup): void {
+    let confirmed = false;
+    const confirm = (): void => {
+      if (confirmed) return;
+      this.#confirmEventFile(receiptPath);
+      confirmed = true;
+    };
+    const member = group?.current;
+    if (member) {
+      group!.replays.set(receiptPath, () => {
+        try { confirm(); return true; }
+        catch (error) { member.outcome = { error }; return false; }
+      });
+    }
+    after.receipt = undefined;
+    after.finish = async () => {
+      confirm();
+      await this.#cleanupReceiptIntent(prior, intentPath);
+    };
+  }
+
   /** Called under the mesh lock before any fingerprinted retry can reuse a receipt. */
   #assertDedupeFingerprint(event: MeshEvent, fingerprint?: string): void {
     // Generic keyed publishers retain their historical key-only behavior. A fingerprinted
@@ -735,7 +763,7 @@ export class EventLog {
   }
 
   #settleDedupeIntent(file: string, dedupeKey?: string, archive?: MeshArchive, after?: AfterUnlock,
-    fingerprint?: string, capacityHeadroom?: DedupeCapacityHeadroom): MeshEvent | undefined {
+    fingerprint?: string, capacityHeadroom?: DedupeCapacityHeadroom, group?: KeyedGroup): MeshEvent | undefined {
     let text: string;
     try { text = fs.readFileSync(file, "utf8"); }
     catch (error) { if (errorCode(error) === "ENOENT") return undefined; throw error; }
@@ -758,12 +786,7 @@ export class EventLog {
     if (prior && after) {
       // The receipt became visible after the first lookup (including a legacy off-lock
       // writer). This confirmation-only path does not install a new receipt.
-      const receiptPath = this.#dedupePath(intent.dedupeKey, ".json");
-      after.receipt = undefined;
-      after.finish = async () => {
-        this.#confirmEventFile(receiptPath);
-        await this.#cleanupReceiptIntent(prior, file);
-      };
+      this.#confirmReplayAfterRelease(after, prior, this.#dedupePath(intent.dedupeKey, ".json"), file, group);
       return prior;
     }
     const live = prior ? undefined : this.#readEventAtIntent(intent);
@@ -1105,13 +1128,8 @@ export class EventLog {
           this.#assertDedupeFingerprint(prior, input.dedupeFingerprint);
           // Receipt-before-unlink crash: the receipt is authoritative; finish cleanup.
           // A single publish confirms the visible receipt and unlinks after release.
-          if (after) {
-            after.receipt = undefined;
-            after.finish = async () => {
-              this.#confirmEventFile(receiptPath!);
-              await this.#cleanupReceiptIntent(prior, intentPath!);
-            };
-          } else if (fs.existsSync(intentPath!)) this.#removeDedupeIntent(intentPath!);
+          if (after) this.#confirmReplayAfterRelease(after, prior, receiptPath!, intentPath!, group);
+          else if (fs.existsSync(intentPath!)) this.#removeDedupeIntent(intentPath!);
           return prior;
         }
       }
@@ -1139,7 +1157,7 @@ export class EventLog {
             throw new MeshDedupeRecoveryError("Event archive reboot recovery is unavailable during dedupe recovery", { cause: error });
           }
         }
-        const prior = this.#settleDedupeIntent(intentPath!, input.dedupeKey, archive, after, input.dedupeFingerprint, capacityHeadroom);
+        const prior = this.#settleDedupeIntent(intentPath!, input.dedupeKey, archive, after, input.dedupeFingerprint, capacityHeadroom, group);
         if (prior) {
           this.#assertDedupeFingerprint(prior, input.dedupeFingerprint);
           return prior;
@@ -1209,8 +1227,9 @@ export class EventLog {
         // reserving a sequence or appending (failed compaction cannot grow pending files).
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
         // A group's earlier members hold admitted keys whose intents are not on disk yet: count them.
+        // Its earlier replays' receipts are confirmed before any is evicted.
         if (intentPath && !capacityHeadroom?.allowed && !censusAdmits &&
-            this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0) >= this.#maxDedupeReceipts) {
+            this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0, group?.replays) >= this.#maxDedupeReceipts) {
           throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
         }
         // Match and bound the wake set before touching the live/archive event. Overflow
@@ -1480,6 +1499,7 @@ export class EventLog {
    * Per-event errors stay with their event: one that fails leaves exactly a single publish's residue
    * at that point. A failed shared barrier fails the members that owed it. A failure in stage 3 makes
    * the later members retry: their planned offsets no longer hold and nothing of theirs was appended.
+   * A replay's receipt is confirmed after release, unless an eviction in this hold confirms it first.
    * Returns the members it took, each with an outcome.
    */
   #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined): KeyedGroupMember[] {
@@ -1514,6 +1534,7 @@ export class EventLog {
     try {
       // Admission, FIFO: a member's preparation, recovery, receipt check, admission, sequence and anchor.
       group.uncounted = 0;
+      group.replays.clear();
       while (queue.length && members.length < KEYED_GROUP_MAX_EVENTS &&
           (!members.length || performance.now() - started < KEYED_GROUP_MAX_ADMIT_MS)) {
         const member = queue[0]!;
@@ -1562,7 +1583,7 @@ export class EventLog {
       for (const member of at("unlinked")) { advance(member); expect(member, "unlinked"); }
       // Once for the group, as a single publish compacts after its own append.
       if (fresh.size) {
-        try { this.#compactEventLog(); }
+        try { this.#compactEventLog(group.replays); }
         catch (error) { for (const member of fresh) if (member.outcome && "event" in member.outcome) member.outcome = { error }; }
       }
     } catch (error) {
@@ -1571,6 +1592,7 @@ export class EventLog {
     } finally {
       group.owed.clear();
       group.uncounted = 0;
+      group.replays.clear();
     }
     for (const member of members) if (!member.outcome) fail(member, new Error("Keyed group member did not finish"));
     return members;
@@ -2281,8 +2303,11 @@ export class EventLog {
    * Admission pressure evicts down to a low-water mark so the scan is amortized over many new keys;
    * compaction (no reserve) still stops at the cap itself. */
   /** `uncounted`: keys already admitted in this hold whose intents are not on disk yet (a group's
-   * earlier members). They count as present and are never eviction candidates. */
-  #pruneDedupeReceipts(reserve = 0, census = true, uncounted = 0): number {
+   * earlier members). They count as present and are never eviction candidates.
+   * `replays`: receipts a group's replays in this hold answered from, not yet confirmed. Each is
+   * confirmed just before it is evicted, as its replay would have after release; one that cannot be
+   * confirmed fails its replay and is kept (it still counts). */
+  #pruneDedupeReceipts(reserve = 0, census = true, uncounted = 0, replays?: ReadonlyMap<string, () => boolean>): number {
     const directory = path.join(this.root, "event-receipts");
     let names: string[];
     try { names = fs.readdirSync(directory); }
@@ -2317,6 +2342,7 @@ export class EventLog {
     try {
       for (const receipt of candidates) {
         if (now - receipt.createdAt < this.#dedupeReceiptTtlMs && count <= target) break;
+        if (replays?.get(receipt.file)?.() === false) continue;
         // A replaced or refreshed receipt is refused and still counts: admission fails closed.
         // File-only (main's non-recursive rmSync); the names above are exact hex patterns, so verifiedRemove's
         // `.retention-graveyard-<pid>` directory (and a refused entry left inside it) is never enumerated or counted.
@@ -2331,7 +2357,8 @@ export class EventLog {
     return count;
   }
 
-  #compactEventLog(): void {
+  /** `replays`: a group hold's unconfirmed replay receipts (#pruneDedupeReceipts). */
+  #compactEventLog(replays?: ReadonlyMap<string, () => boolean>): void {
     // Never rewrite away an event named by a durable intent. Resolve every intent while
     // the publish lock is held, before taking the retained tail snapshot.
     let descriptor: number | undefined;
@@ -2342,7 +2369,7 @@ export class EventLog {
       const archive = MeshArchive.fromRoot(this.root);
       this.#settleDedupeIntents(archive);
       this.#settleOutboxes(archive);
-      this.#pruneDedupeReceipts();
+      this.#pruneDedupeReceipts(0, true, 0, replays);
       const readBytes = Math.min(
         size,
         this.#retainedEventLogBytes + this.maxEventBytes + 1,

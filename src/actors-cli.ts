@@ -8,8 +8,14 @@ import { residentRoot, residentHostId, type ResidentHostConfig, type ResidentHos
 import { residentProcessAlive } from "./residency/process-identity.js";
 import { windowsSecurityPowerShell } from "./storage/windows-powershell.js";
 
-const usage = "Usage: fabric-actors stop|remove|retire-residency --resident <directory-or-prefix> [--actor <id-or-name> (stop/remove only)] [--mesh-root <dir>] [--dry-run] [--drop-queued (stop/remove only)] [--confirm-dead-root <rootId>] [--main-stopped --evidence <text> | --evidence-file <path>]";
+const usage = "Usage: fabric-actors stop|remove|retire-residency --resident <directory-or-prefix> [--actor <id-or-name> (stop/remove only)] [--mesh-root <dir>] [--dry-run] [--drop-queued (stop/remove only)] [--confirm-dead-root <rootId>] [--main-stopped --evidence <text> | --evidence-file <path>]\n" +
+  "       fabric-actors stop-offline --resident <directory-or-prefix> [--mesh-root <dir>] --confirm-dead-root <rootId> --drop-queued --main-stopped (--evidence <text> | --evidence-file <path>)";
 const help = `${usage}
+
+stop-offline is for the owning project's local operator, on Linux with a file mesh, when a dead
+resident cannot wake because its retained config differs. Stops ALL of its durable actors in place.
+Requires explicit approval to archive queued work (--drop-queued), the exact root id, and a Main-stopped
+attestation. Never starts the resident. A live or uncertain owner refuses. No --actor or --dry-run.
 
 retire-residency is Linux-only, offline and rename-only: it needs --confirm-dead-root <rootId>,
 --main-stopped and --evidence-file <path> (or --evidence <text>). It refuses live/unknown custody,
@@ -144,7 +150,7 @@ export async function main(argv: string[], io: { out: (text: string) => void; er
   try {
     if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) { io.out(help + "\n"); return 0; }
     const [action, ...rest] = argv;
-    if (action !== "stop" && action !== "remove" && action !== "retire-residency") throw new Error(usage);
+    if (action !== "stop" && action !== "remove" && action !== "retire-residency" && action !== "stop-offline") throw new Error(usage);
     const values: Record<string, string> = {};
     let dryRun = false;
     let dropQueued = false;
@@ -159,8 +165,11 @@ export async function main(argv: string[], io: { out: (text: string) => void; er
           !rest[index + 1] || rest[index + 1]!.startsWith("--")) throw new Error(usage);
       values[option] = rest[++index]!;
     }
-    if (!values["--resident"] || (action !== "retire-residency" && !values["--actor"]) ||
-        (action === "retire-residency" && (values["--actor"] !== undefined || dropQueued))) throw new Error(usage);
+    if (!values["--resident"] || ((action === "stop" || action === "remove") && !values["--actor"]) ||
+        (action === "retire-residency" && (values["--actor"] !== undefined || dropQueued)) ||
+        (action === "stop-offline" && (values["--actor"] !== undefined || dryRun || !dropQueued || !mainStopped || !values["--confirm-dead-root"]))) {
+      throw new Error(usage);
+    }
     const evidenceGiven = values["--evidence"] !== undefined || values["--evidence-file"] !== undefined;
     if ((values["--evidence"] !== undefined && values["--evidence-file"] !== undefined) || (evidenceGiven && !mainStopped) ||
         (mainStopped && action === "stop")) throw new Error(usage);
@@ -176,6 +185,13 @@ export async function main(argv: string[], io: { out: (text: string) => void; er
     const meshRoot = path.resolve(values["--mesh-root"] ?? process.env.PI_FABRIC_MESH_ROOT ??
       path.join(process.env.PI_FABRIC_PROJECT_ROOT ?? process.cwd(), ".pi", "fabric", "mesh"));
     const directory = resolveResidentDirectory(values["--resident"], meshRoot);
+    if (action === "stop-offline") {
+      const root = values["--confirm-dead-root"]!;
+      const { stopResidencyOffline } = await import("./residency/stop-offline.js");
+      const receipt = await stopResidencyOffline(directory, meshRoot, root, mainStoppedAudit(root, evidence ?? ""));
+      io.out(JSON.stringify({ resident: directory, action, ...receipt }) + "\n");
+      return 0;
+    }
     // Local OS user boundary, independent of the invoking Fabric session's root.
     // A cleanly exited resident withdraws owner.json; offline retirement must not require it.
     const optionalChannels = ["owner.json", "requests", "responses"].map(name => path.join(directory, name));

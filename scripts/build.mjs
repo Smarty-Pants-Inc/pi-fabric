@@ -75,6 +75,7 @@ const lazyEntryPoints = [
   "src/residency/wake.ts",
   // The terminal ROOT-liveness check loads only on restart-config mismatch.
   "src/residency/wake-terminal.ts",
+  "src/residency/stop-offline.ts",
   "src/residency/process-work.ts",
   "src/agents/transports/process-utils.ts",
   "src/core/pid-namespace.ts",

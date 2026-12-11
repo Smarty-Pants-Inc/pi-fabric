@@ -66,6 +66,9 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   const requires = normalizeAgentRequires(request.requires);
   const args = new Map<string, string>();
   for (let i = 0; i < request.workerArguments.length; i += 2) args.set(request.workerArguments[i]!, request.workerArguments[i + 1]!);
+  if (args.has("--model-policy-receipt")) {
+    throw new AgentInputError("placement", 'Model class policy requires provider dispatch attestation; remote placement cannot supply it. Use needs: ["local"]; no worker started.');
+  }
   const required = (flag: string): string => {
     const value = args.get(flag);
     if (!value) throw new Error(`Placement requires ${flag}`);
@@ -94,16 +97,6 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   // The launcher binds its inbox notification to the Pi caller, not this child.
   environment.PI_SESSION_ID = args.get("--fabric-session-id") ?? environment.PI_SESSION_ID;
   const launchTemplate = request.source === "none" ? withoutSource(config.command) : config.command;
-  const policyReceipt = args.get("--model-policy-receipt");
-  if (policyReceipt) {
-    const separator = launchTemplate.indexOf("--");
-    const launcherArguments = separator < 0 ? launchTemplate : launchTemplate.slice(0, separator);
-    for (const key of ["model", "thinking"] as const) {
-      if (!args.get(`--${key}`) || !launcherArguments.some(arg => arg.includes(`{${key}}`))) {
-        throw new AgentInputError("placement", `Remote placement requires {${key}} in launcher arguments to carry the model class policy pin; no worker started.`);
-      }
-    }
-  }
   const prepared = await preflightFleetPlacement(request, config, launchTemplate.map(entry => render(entry, values)), task, environment, preflightDeadline, selectedHost);
   ensurePlacementLive();
   if (request.placementAdmission?.placementKind === "remote"
@@ -130,8 +123,6 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
     status: "running", startedAt, updatedAt: startedAt, turns: 0, toolCalls: 0, text: "",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
     ...(values.model ? { model: values.model } : {}),
-    ...(policyReceipt ? { thinking: values.thinking as NonNullable<AgentRunRecord["thinking"]>,
-      modelPolicy: JSON.parse(fs.readFileSync(policyReceipt, "utf8")) as NonNullable<AgentRunRecord["modelPolicy"]> } : {}),
   };
   let exited = false, terminal = false;
   let debt: string | undefined;

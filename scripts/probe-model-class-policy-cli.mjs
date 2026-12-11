@@ -43,8 +43,12 @@ const validationCases = {
   'non-url-link': { table: makeTable({ ...body, exceptions: [{ ...body.exceptions[0], link: 'approval reference' }, body.exceptions[1]] }),
     denial: /does not allow policy-probe\/denied at thinking max/ },
 };
-const assertReceipt = (record) => assert.deepEqual(record.modelPolicy, { policyVersion: 1, policySha256: tableSha256,
-  class: 'task-normal', row: body.rows[0], ...(record.model === 'policy-probe/denied' ? { exceptionLink: link } : {}) });
+const assertReceipt = (record, dispatched = true) => {
+  const { dispatched: pair, ...admission } = record.modelPolicy;
+  assert.deepEqual(admission, { policyVersion: 1, policySha256: tableSha256,
+    class: 'task-normal', row: body.rows[0], ...(record.model === 'policy-probe/denied' ? { exceptionLink: link } : {}) });
+  if (dispatched || pair) assert.deepEqual(pair, { model: record.model, thinking: 'max' });
+};
 
 const collectStatuses = (directory, statuses = []) => {
   if (!fs.existsSync(directory)) return statuses;
@@ -178,7 +182,8 @@ const verifyConfigured = ({ value, statuses, native, tablePath }) => {
   // Admitted: in-row task, exception, Fabric's own fallback model, durable task, actor activation.
   assert.equal(value.taskResult.status, 'completed', JSON.stringify(value.taskResult));
   assert.equal(value.durable.status, 'completed', JSON.stringify(value.durable));
-  for (const result of [value.parent, value.taskResult, value.exception, value.fallback, value.durable]) assertReceipt(result);
+  assertReceipt(value.parent, false); // spawn can return before inference
+  for (const result of [value.taskResult, value.exception, value.fallback, value.durable]) assertReceipt(result);
   assert.equal(value.exception.status, 'completed'); assert.equal(value.exception.model, 'policy-probe/denied');
   assert.equal(value.fallback.status, 'completed'); assert.equal(value.fallback.model, 'policy-probe/allowed');
   assert.equal(value.fallback.thinking, 'max');
@@ -194,7 +199,7 @@ const verifyConfigured = ({ value, statuses, native, tablePath }) => {
   assert.equal(nested.kind, 'ACTOR');
   checkRefusal(nested.refused, /names no policyClass/);
   assert.equal(nested.status, 'completed');
-  assertReceipt(nested.child);
+  assertReceipt(nested.child, false);
 
   // Run records on disk: exactly the six admitted workers, each carrying the class and file hash.
   assert.equal(statuses.length, 6, `expected 6 admitted workers, found ${statuses.length}`);

@@ -9,6 +9,7 @@ import { applyTaskRetryDefaults } from "./retry-profile.js";
 import { installFabricResourcePin } from "./resource-pin.js";
 import { installTerminalAnswerBoundary, installTerminalControlFrameFence } from "./terminal-boundary.js";
 import { registerHostExtensionRunner } from "./host-runner-registration.js";
+import { installModelClassDispatch } from "./model-class-dispatch.js";
 
 const [sdkDirectory, scale, ...args] = process.argv.slice(2);
 if (!sdkDirectory) throw new Error("Native Pi SDK directory is required");
@@ -66,6 +67,7 @@ const factory: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessio
       },
     } } : {}),
   });
+  installModelClassDispatch(services.modelRuntime, process.env.PI_FABRIC_MODEL_CLASS_DISPATCH);
   // Resource reload resolves trust. Keep task defaults at the retry read boundary:
   // native queue-mode setters save/rebuild settings and discard applyOverrides.
   // Explicit settings still win; the fallback never enters the shared profile.

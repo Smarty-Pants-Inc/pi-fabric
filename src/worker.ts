@@ -55,6 +55,7 @@ import type { ActorContextReseed } from "./worker/context-admission.js";
 import { readPiSessionHeader } from "./core/pi-session-header.js";
 import { savePiSettlementReceipt } from "./worker/settlement-receipt.js";
 import { syncPathNamespace } from "./core/atomic-write.js";
+import { readModelClassDispatch } from "./worker/model-class-dispatch.js";
 import { finalAssistantText, readFinalAnswerReceipt, withTaskFinalAnswerLock, type FinalAnswerReceipt } from "./worker/terminal-answer.js";
 import { followUpAdmissionFailed, readFollowUpAdmissionFailure, shouldSkipFollowUpAnswer } from "./worker/follow-up-answer.js";
 import { terminalControls, markTerminalControlForwarded, readTerminalControl, settleTerminalControl, trackTerminalControl, type TerminalControl } from "./worker/terminal-controls.js";
@@ -492,11 +493,17 @@ const main = async (): Promise<void> => {
   let piReleaseSdk: string | undefined;
   const pinnedFabricExtension = options.fabricRelease
     ? path.join(options.fabricRelease, "dist/index.js") : options.fabricExtensionPath;
-  if (options.runner === "pi" && options.fabricExtensionPath && pinnedFabricExtension) {
+  if (options.runner === "pi" && (options.modelPolicy || (options.fabricExtensionPath && pinnedFabricExtension))) {
     const profileModule = import.meta.url.endsWith(".ts") ? "./worker/retry-profile.ts" : "./worker/retry-profile.js";
     const { resolveRetrySdk } = await import(profileModule) as typeof import("./worker/retry-profile.js");
     piReleaseSdk = piRetrySdk ?? resolveRetrySdk(options.piBinary);
   }
+  if (options.modelPolicy && (!isPi || (options.runner === "pi" && !piReleaseSdk))) {
+    throw new Error("Model class policy requires a native Pi SDK with a provider dispatch boundary; no worker prompt was sent");
+  }
+  const dispatchFile = options.modelPolicy && path.join(path.dirname(options.statusFile), `model-dispatch-${randomUUID()}.json`);
+  const classDispatch = options.modelPolicy && JSON.stringify({ file: dispatchFile, class: options.modelPolicy.class,
+    model: options.model, thinking });
   const piArguments = ["--mode", "rpc"];
   if (piSessionFile) piArguments.push("--session", activationSession?.file ?? piSessionFile);
   else piArguments.push("--no-session");
@@ -743,12 +750,13 @@ const main = async (): Promise<void> => {
   const runDirectory = path.dirname(options.statusFile);
   const spawnChild = (): ChildProcess => spawnCli(piRetrySdk ? taskEntryPath : piReleaseSdk ? releaseEntryPath : childBinary,
     piRetrySdk ? [piRetrySdk, String(recoveryScale), ...childArguments]
-      : piReleaseSdk ? [piReleaseSdk, pinnedFabricExtension!, ...childArguments] : childArguments, {
+      : piReleaseSdk ? [piReleaseSdk, pinnedFabricExtension ?? "", ...childArguments] : childArguments, {
     cwd: options.cwd,
     detached: process.platform !== "win32",
     env: {
       ...childEnvironment,
       ...actorSessionEnvironment(),
+      PI_FABRIC_MODEL_CLASS_DISPATCH: classDispatch,
       ...(options.inheritedSessionPins && options.inheritedSessionPins.length > 0
         ? {
             PI_MULTIPROVIDER_SESSION_PINS: JSON.stringify(options.inheritedSessionPins),
@@ -1209,7 +1217,8 @@ const main = async (): Promise<void> => {
       child.stdin?.write(`${JSON.stringify(frame)}\n`);
     },
     observed(model) {
-      if (record.model === model) return;
+      // An error frame can describe a rejected request, not a provider dispatch.
+      if (options.modelPolicy || record.model === model) return;
       record.model = model;
       update();
     },
@@ -1667,8 +1676,20 @@ const main = async (): Promise<void> => {
     }
   };
 
+  const readClassDispatch = (): string | undefined => {
+    if (!dispatchFile || !options.modelPolicy) return;
+    const { dispatched, refusal } = readModelClassDispatch(dispatchFile);
+    if (dispatched) record.modelPolicy = { ...options.modelPolicy, dispatched };
+    return refusal;
+  };
   const validateCompletedResult = (): void => {
     if (record.status !== "completed") return;
+    const dispatchRefusal = readClassDispatch();
+    if (dispatchRefusal || (options.modelPolicy && !record.modelPolicy?.dispatched)) {
+      record.status = "failed";
+      record.error = dispatchRefusal ?? "Model class policy: no provider dispatch was attested";
+      return;
+    }
     if (replyFile) {
       try {
         record.value = JSON.parse(fs.readFileSync(replyFile, "utf8")) as unknown;
@@ -2695,6 +2716,12 @@ const main = async (): Promise<void> => {
       }
       if (closeTimer) clearTimeout(closeTimer);
       closeTimer = undefined;
+    }
+    const dispatchRefusal = readClassDispatch();
+    if (dispatchRefusal && terminalStatus !== "stopped" && terminalStatus !== "timed_out") {
+      terminalStatus = "failed";
+      terminalError = dispatchRefusal;
+      record.error = dispatchRefusal;
     }
     if (contextReseedRequest && !terminalStatus) {
       const recovery = contextReseedRequest;

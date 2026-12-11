@@ -94,11 +94,12 @@ const observeChild = (child: ChildProcess): ChildState => {
   };
 };
 
-const startWorker = (bundle: string, base: string, role: string, identity: string, count = 0): ChildState => {
+const startWorker = (bundle: string, base: string, censusOn: boolean, role: string, identity: string, count = 0): ChildState => {
   const child = spawn(process.execPath, [bundle, role, path.join(base, "mesh"), identity,
     String(count), String(MAX_RECEIPTS)], {
     cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PI_CODING_AGENT_DIR: base, PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off" },
+    env: { ...process.env, PI_CODING_AGENT_DIR: base, PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off",
+      PI_FABRIC_DEDUPE_CENSUS: censusOn ? undefined : "0" },
   });
   const state = observeChild(child);
   children.push(state);
@@ -157,9 +158,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-// Loaded Windows cannot finish this 24k-receipt stress within the 120s publisher budget;
-// Windows keyed correctness remains covered in mesh-store.test.ts. Measurement: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/19935
-it.skipIf(process.platform === "win32")("publishes keyed events exactly once across native FIFO waiters while a participant registers and renews", async () => {
+const runKeyedFifo = async (censusOn: boolean): Promise<void> => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-keyed-publication-fifo-"));
   roots.push(base);
   const root = path.join(base, "mesh");
@@ -174,7 +173,7 @@ it.skipIf(process.platform === "win32")("publishes keyed events exactly once acr
   stores.push(observer);
 
   // A real ParticipantDirectory activation establishes the native registration before contention.
-  const participant = startWorker(bundle, base, "participant", PARTICIPANT_ID);
+  const participant = startWorker(bundle, base, censusOn, "participant", PARTICIPANT_ID);
   const participantReady = await withTimeout(participant.next("ready"), 10_000, "participant process readiness");
   expect(participantReady.pid).toBe(participant.child.pid);
   participant.send("start");
@@ -189,7 +188,7 @@ it.skipIf(process.platform === "win32")("publishes keyed events exactly once acr
 
   // The separate native holder owns the canonical .lock while every keyed publisher starts its
   // real MeshStore.publish path. Admission evidence comes from the live ticket files, not a timer.
-  const holder = startWorker(bundle, base, "holder", "holder");
+  const holder = startWorker(bundle, base, censusOn, "holder", "holder");
   await withTimeout(holder.next("ready"), 10_000, "lock-holder process readiness");
   holder.send("hold");
   const entered = await withTimeout(holder.next("entered"), 10_000, "native canonical lock acquisition");
@@ -198,7 +197,7 @@ it.skipIf(process.platform === "win32")("publishes keyed events exactly once acr
   expect(processIsLive(holder.child.pid!)).toBe(true);
 
   const publishers = Array.from({ length: PUBLISHERS }, (_, index) =>
-    startWorker(bundle, base, "publisher", `writer-${index}`, PUBLISHES_PER_PROCESS));
+    startWorker(bundle, base, censusOn, "publisher", `writer-${index}`, PUBLISHES_PER_PROCESS));
   const ready = await Promise.all(publishers.map(child => withTimeout(child.next("ready"), 10_000, "publisher process readiness")));
   ready.forEach((message, index) => expect(message.pid).toBe(publishers[index]!.child.pid));
   publishers.forEach(child => child.send("go"));
@@ -257,10 +256,18 @@ it.skipIf(process.platform === "win32")("publishes keyed events exactly once acr
     expect(replayDeltas.every(delta => delta.totalLists === 0 && delta.ownLockLists === 0)).toBe(true);
     expect(result.receiptReads).toEqual(expect.any(Array));
     const counts = result.receiptReads as number[];
-    expect(counts.length).toBeGreaterThanOrEqual(PUBLISHES_PER_PROCESS);
-    expect(Math.min(...counts)).toBeGreaterThanOrEqual(SEED_RECEIPTS);
+    if (censusOn) {
+      expect(freshDeltas.every(delta => delta.totalLists === delta.ownLockLists)).toBe(true);
+    } else {
+      expect(counts.length).toBeGreaterThanOrEqual(PUBLISHES_PER_PROCESS);
+    }
+    expect(counts.every(count => count >= SEED_RECEIPTS)).toBe(true);
     return result;
   }));
+  if (censusOn) {
+    // All 160 new keys fit in one census window. The writers share one locked listing.
+    expect(publisherResults.flatMap(result => result.receiptReads as number[])).toEqual([SEED_RECEIPTS]);
+  }
 
   participant.send("stop");
   const stopped = await withTimeout(participant.next("stopped"), 30_000, "participant directory shutdown");
@@ -294,4 +301,11 @@ it.skipIf(process.platform === "win32")("publishes keyed events exactly once acr
     participant: { pid: participant.child.pid, exit: participantExit, sourceCalls: stopped.sourceCalls,
       registeredLeaseUpdatedAt: registeredLease!.updatedAt, renewedLeaseUpdatedAt: renewedWhileContended!.updatedAt },
     seedReceipts: SEED_RECEIPTS, publishedEvents: actualEvents.length, stableReplay: true, pendingIntents: 0 }));
-}, 300_000); // Allow native workers and the 24k-receipt seed to finish on Windows.
+};
+
+const scenario = "publishes keyed events exactly once across native FIFO waiters while a participant registers and renews";
+// Loaded Windows cannot finish this 24k-receipt stress within the 120s publisher budget;
+// Windows keyed correctness remains covered in mesh-store.test.ts. Measurement: https://github.com/Smarty-Pants-Inc/smarty-dev/issues/19935
+it.skipIf(process.platform === "win32")(`${scenario} (census off)`, () => runKeyedFifo(false), 300_000);
+it.skipIf(process.platform !== "linux" || !fs.existsSync("/proc/sys/kernel/random/boot_id"))(
+  `${scenario} (census on)`, () => runKeyedFifo(true), 300_000);

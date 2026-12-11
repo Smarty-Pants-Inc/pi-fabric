@@ -1,8 +1,8 @@
 // Real Pi CLI proof of the model-policy class table (agents.modelPolicy.classTablePath).
 // Same shape as probe-model-policy-cli.mjs: actual Pi RPC host, compiled Fabric extension, real
 // worker processes and actor activation. Only inference is the offline keyless fixture provider.
-// Phase "configured" proves every refusal and admission; phase "unconfigured" is the control:
-// the same host without the setting behaves as before and records no class fields.
+// Configured and malformed-table sessions exercise refusals and admissions. The unconfigured
+// control verifies that the same host without the setting behaves as before.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -25,10 +25,20 @@ const body = {
   rows: [row('task-normal', 'allowed', 'max'), row('task-simple', 'allowed', 'low'), row('task-guarded', 'guarded', 'max')],
   exceptions: [exception('task-normal', '2999-01-01'), exception('task-simple', '2001-01-01')],
 };
-const canonical = JSON.stringify(body, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
-  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-const tableSha256 = createHash('sha256').update(canonical, 'utf8').digest('hex');
-const tableText = JSON.stringify({ version: 1, ...body, floors: {}, sha256: tableSha256 }, null, 2);
+const makeTable = (content, floors) => {
+  const canonical = JSON.stringify(content, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  return { version: 1, ...content, floors, sha256: createHash('sha256').update(canonical, 'utf8').digest('hex') };
+};
+const floors = { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh', 'cliproxyapi/gpt-6-luna': 'xhigh' };
+const validTable = makeTable(body, floors);
+const tableSha256 = validTable.sha256;
+const validationCases = {
+  'missing-floor': { table: { ...validTable, floors: { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh' } },
+    denial: /must retain xhigh or max floors/ },
+  'non-url-link': { table: makeTable({ ...body, exceptions: [{ ...body.exceptions[0], link: 'approval reference' }, body.exceptions[1]] }, floors),
+    denial: /does not allow policy-probe\/denied at thinking max/ },
+};
 const assertReceipt = (record) => assert.deepEqual(record.modelPolicy, { policyVersion: 1, policySha256: tableSha256,
   class: 'task-normal', row: body.rows[0], ...(record.model === 'policy-probe/denied' ? { exceptionLink: link } : {}) });
 
@@ -56,7 +66,7 @@ const residentHostsExited = async (residencyRoot) => {
 };
 
 /** One real Pi CLI session. `verify` receives the public fabric_exec value and the run records. */
-const session = async (name, configured, verify) => {
+const session = async (name, configured, verify, table = validTable) => {
   const retained = path.join(out, name);
   fs.mkdirSync(retained, { recursive: true });
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'class-cli-'));
@@ -67,7 +77,7 @@ const session = async (name, configured, verify) => {
   fs.writeFileSync(receipts, '');
   fs.writeFileSync(path.join(retained, 'events.jsonl'), '');
   const tablePath = path.join(profile, 'model-policy.json');
-  fs.writeFileSync(tablePath, tableText);
+  fs.writeFileSync(tablePath, JSON.stringify(table, null, 2));
   fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ extensions: [fixture], compaction: { enabled: false }, retry: { enabled: false } }));
   // The configured default is a reason-protected model, so a launch that names no model makes
   // Fabric substitute agents.modelPolicy.fallbackModel: the fallback case of this probe.
@@ -85,14 +95,15 @@ const session = async (name, configured, verify) => {
     POLICY_PROBE_MODE: configured ? 'class' : 'class-off', PI_OFFLINE: '1' };
   const args = ['--no-session', '--no-skills', '--no-prompt-templates', '--no-context-files', '--offline', '-e', candidate, '--thinking', 'max'];
   fs.writeFileSync(path.join(retained, 'command.json'), JSON.stringify({ executable: 'node', argv: [cli, '--mode', 'rpc', '--provider', 'policy-probe', '--model', 'allowed', ...args], env,
-    table: configured ? { path: tablePath, sha256: tableSha256 } : null,
+    table: configured ? { path: tablePath, sha256: table.sha256 } : null,
     note: 'Clean environment; isolated empty HOME/profile; keyless in-process synthetic model; actual Pi CLI, Fabric tool, worker processes and actor activation. No external inference/network/credentials.' }, null, 2));
   const client = new RpcClient({ cliPath: cli, cwd, env, provider: 'policy-probe', model: 'allowed', args });
   const events = [];
   client.onEvent(event => { events.push(event); fs.appendFileSync(path.join(retained, 'events.jsonl'), JSON.stringify(event) + '\n'); });
   try {
     await client.start();
-    await client.promptAndWait('POLICY_MAIN', undefined, 150000);
+    const prompt = Object.hasOwn(validationCases, name) ? `POLICY_MAIN validate:${name}` : 'POLICY_MAIN';
+    await client.promptAndWait(prompt, undefined, 150000);
     const toolEnd = events.find(event => event.type === 'tool_execution_end' && event.toolName === 'fabric_exec');
     fs.writeFileSync(path.join(retained, 'public-tool-result.json'), JSON.stringify(toolEnd, null, 2));
     assert.ok(toolEnd, 'public tool result missing');
@@ -215,11 +226,30 @@ const verifyUnconfigured = ({ value, statuses }) => {
   return { workers: statuses.length, classFieldsRecorded: false };
 };
 
+const verifyValidation = (name, denial, { value, statuses, native, tablePath }) => {
+  assert.equal(value.admitted, undefined, `${name}: request was admitted`);
+  assert.equal(value.code, 'FABRIC_MODEL_CLASS_DENIED');
+  assert.equal(value.name, 'FabricModelClassDeniedError');
+  assert.ok(value.message.includes(tablePath));
+  assert.match(value.message, denial);
+  assert.deepEqual(statuses, [], `${name}: found a worker record`);
+  assert.ok(native.every(receipt => receipt.runId === 'main'), `${name}: a worker reached inference`);
+  return { code: value.code, workers: statuses.length };
+};
+
 let failure;
 try {
   const configured = await session('configured', true, verifyConfigured);
   const unconfigured = await session('unconfigured', false, verifyUnconfigured);
-  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ passed: true, configured, unconfigured }, null, 2));
-  console.log('PASS: actual Pi CLI; class table refused no-class, unknown-class, outside-row, expired-exception and fallback-outside-row for session and durable spawn, run, create and a nested actor-owned spawn; in-row, exception, fallback, durable, actor-activation and actor-child workers were admitted with a versioned modelPolicy receipt on every run record; with no table configured the same requests ran unchanged and recorded no class fields.');
+  const validation = {};
+  const validationFailures = [];
+  for (const [name, { table, denial }] of Object.entries(validationCases)) {
+    try {
+      validation[name] = await session(name, true, result => verifyValidation(name, denial, result), table);
+    } catch (error) { validationFailures.push(error); }
+  }
+  if (validationFailures.length) throw new AggregateError(validationFailures, 'Class-table validation probe failed');
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ passed: true, configured, unconfigured, validation }, null, 2));
+  console.log('PASS: actual Pi CLI; class table refused no-class, unknown-class, outside-row, expired-exception and fallback-outside-row for session and durable spawn, run, create and a nested actor-owned spawn; in-row, exception, fallback, durable, actor-activation and actor-child workers were admitted with a versioned modelPolicy receipt on every run record; with no table configured the same requests ran unchanged and recorded no class fields. Missing required floor and non-URL exception link were refused without starting a worker.');
 } catch (error) { failure = error; console.error(error); }
 if (failure) process.exitCode = 1;

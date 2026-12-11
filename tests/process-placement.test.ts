@@ -150,7 +150,8 @@ describe("host process task placement", () => {
     const body = { exceptions: [], rows: [row] };
     const sha256 = createHash("sha256").update(JSON.stringify(body)).digest("hex");
     const tablePath = path.join(f.profile, "model-policy.json");
-    fs.writeFileSync(tablePath, JSON.stringify({ ...body, floors: {}, version: 1, sha256 }));
+    const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
+    fs.writeFileSync(tablePath, JSON.stringify({ ...body, floors, version: 1, sha256 }));
     f.config.modelPolicy = { ...f.config.modelPolicy, classTablePath: tablePath };
     const request = { task: "placed class", model: "test/model", thinking: "high", policyClass: "task-normal" } as const;
     const result = await f.manager.run(request);

@@ -72,6 +72,10 @@ const actorResult = await agents.ask({ id: actor.id, message: "POLICY_ACTOR_PARE
 await agents.remove({ id: actor.id });
 return { before, afterRefused, beforeActors, afterRefusedActors, refusals, parent, taskResult, exception, fallback, durableHandle, durable, actor, actorResult };
 `;
+const classValidationCode = (nonUrlLink: boolean) => `${attemptSource}
+return await attempt("invalid-policy", () => agents.run({ ...allowed, task: "POLICY_LEAF_CLASS_REFUSED invalid policy",
+  policyClass: "task-normal", ${nonUrlLink ? 'model: "policy-probe/denied"' : ""} }));
+`;
 const classOffMainCode = `${attemptSource}
 const plain = await agents.run({ task: "POLICY_LEAF_PLAIN", ...allowed });
 const named = await agents.run({ task: "POLICY_LEAF_NAMED", ...allowed, policyClass: "no-such-row" });
@@ -102,13 +106,15 @@ export default function (pi: ExtensionAPI) {
     const main = prompt.includes("POLICY_MAIN");
     const actor = prompt.includes("POLICY_ACTOR_PARENT");
     const tool = last?.role !== "toolResult" && !leaf;
+    const classMain = classOff ? classOffMainCode : prompt.includes("POLICY_MAIN validate:")
+      ? classValidationCode(prompt.includes("validate:non-url-link")) : classMainCode;
     // Class mode: a parent's final answer carries its own tool result, so the probe can read the nested refusal.
     const nested = classMode && !main && !leaf && last?.role === "toolResult"
       ? ` ${(last.content as { type: string; text?: string }[]).filter(part => part.type === "text").map(part => part.text).join("")}` : "";
     const message: AssistantMessage = {
       role: "assistant", provider: selected.provider, model: selected.id, api: selected.api, timestamp: Date.now(),
       content: tool ? [{ type: "toolCall", id: `probe-${Date.now()}`, name: "fabric_exec", arguments: { code: classMode
-          ? main ? classOff ? classOffMainCode : classMainCode : classParentCode(actor ? "ACTOR" : "TASK")
+          ? main ? classMain : classParentCode(actor ? "ACTOR" : "TASK")
           : main ? mainCode : parentCode(actor ? "ACTOR" : "TASK"), resultFormat: "json" } }]
         : [{ type: "text", text: leaf ? "POLICY_LEAF_COMPLETED" : `POLICY_PARENT_COMPLETED${nested}` }],
       stopReason: tool ? "toolUse" : "stop",

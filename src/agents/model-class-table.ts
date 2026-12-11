@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
+import { isIPv6 } from "node:net";
 
 /** Version 1 of the shared model-policy document. No launch or config logic here. */
 export const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export const TASK_TIERS = ["normal", "complex", "simple", "delicate"] as const;
 type Level = typeof LEVELS[number];
+// Floors are outside the v1 digest. The table can raise, but not remove or lower, these two.
+const REQUIRED_FLOORS = ["cliproxyapi-anthropic/claude-haiku-*", "cliproxyapi/gpt-6-luna"] as const;
+const requiredFloorsPresent = (floors: Record<string, unknown>): boolean =>
+  REQUIRED_FLOORS.every(pattern => floors[pattern] === "xhigh" || floors[pattern] === "max");
 export interface ModelClassRow {
   class: string;
   workload: { id: string; text: string };
@@ -35,6 +40,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
 export const policyText = (value: unknown): value is string =>
   typeof value === "string" && /[^\p{White_Space}\u001c-\u001f]/u.test(value);
 const level = (value: unknown): value is Level => LEVELS.includes(value as Level);
+const PYTHON_MAX_INT_DIGITS = 4300; // CPython's default decimal string conversion limit.
 
 // Python sorts strings by code point, not UTF-16 code unit. Emit keys directly
 // rather than re-stringifying a sorted JS object (integer keys would reorder).
@@ -52,7 +58,10 @@ const compareKeys = (a: string, b: string): number => {
 // Preserve JSON integer precision and Python's int/float distinction, including
 // when unchecked metadata in rows or exceptions contains numbers.
 const canonicalNumber = (raw: string): string => {
-  if (!/[.eE]/.test(raw)) return raw === "-0" ? "0" : raw;
+  if (!/[.eE]/.test(raw)) {
+    if (raw.length - Number(raw.startsWith("-")) > PYTHON_MAX_INT_DIGITS) throw new Error("policy integer exceeds digit limit");
+    return raw === "-0" ? "0" : raw;
+  }
   const number = Number(raw);
   if (!Number.isFinite(number)) return number < 0 ? "-Infinity" : "Infinity";
   if (Object.is(number, -0)) return "-0.0";
@@ -64,15 +73,25 @@ const canonicalNumber = (raw: string): string => {
   return Number.isInteger(number) ? `${number}.0` : String(number);
 };
 
+const canonicalString = (text: string, hashed: boolean): string => {
+  // Python's UTF-8 digest cannot encode a lone surrogate, even if JSON escapes it.
+  if (hashed && /[\ud800-\udfff]/u.test(text)) throw new Error("policy digest contains an unpaired surrogate");
+  return JSON.stringify(text);
+};
+
 // First let the platform validate JSON syntax, then walk its tokens for duplicate
 // keys and lossless digest input (JSON.parse alone drops both pieces of evidence).
 const decode = (source: string): { document: unknown; canonicalFields: Map<string, string> } => {
+  // Python recognizes these bare constants. Substitute only separate, unquoted
+  // tokens for the shape checks; the digest walker preserves the originals.
+  const syntax = source.replace(/"(?:[^"\\]|\\[\s\S])*"|(?<=[\[:, \t\r\n])(?:NaN|-?Infinity)(?=[\]}, \t\r\n])/g,
+    token => token.startsWith('"') ? token : "null");
   let document: unknown;
-  try { document = JSON.parse(source); } catch { throw new Error("not valid JSON"); }
-  const tokens = source.match(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\],:]|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g) ?? [];
+  try { document = JSON.parse(syntax); } catch { throw new Error("not valid JSON"); }
+  const tokens = source.match(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\],:]|true|false|null|NaN|-?Infinity|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g) ?? [];
   let i = 0;
   const canonicalFields = new Map<string, string>();
-  const value = (root = false): string => {
+  const value = (root = false, hashed = false): string => {
     const token = tokens[i++]!;
     if (token === "{") {
       const fields = root ? canonicalFields : new Map<string, string>();
@@ -80,23 +99,23 @@ const decode = (source: string): { document: unknown; canonicalFields: Map<strin
         const key = JSON.parse(tokens[i]!) as string;
         if (fields.has(key)) throw new Error(`duplicate policy key ${JSON.stringify(key)}`);
         i += 2; // string key and colon
-        fields.set(key, value());
+        fields.set(key, value(false, hashed || (root && (key === "rows" || key === "exceptions"))));
         if (tokens[i] === ",") i++;
       }
       i++;
-      return root ? "" : `{${[...fields.keys()].sort(compareKeys).map(key => `${JSON.stringify(key)}:${fields.get(key)}`).join(",")}}`;
+      return root ? "" : `{${[...fields.keys()].sort(compareKeys).map(key => `${canonicalString(key, hashed)}:${fields.get(key)}`).join(",")}}`;
     }
     if (token === "[") {
       const values: string[] = [];
       while (tokens[i] !== "]") {
-        values.push(value());
+        values.push(value(false, hashed));
         if (tokens[i] === ",") i++;
       }
       i++;
       return `[${values.join(",")}]`;
     }
-    if (token.startsWith('"')) return JSON.stringify(JSON.parse(token));
-    if (/^[-0-9]/.test(token)) return canonicalNumber(token);
+    if (token.startsWith('"')) return canonicalString(JSON.parse(token), hashed);
+    if (/^-?[0-9]/.test(token)) return canonicalNumber(token);
     return token;
   };
   value(true);
@@ -114,6 +133,7 @@ export const parseModelClassTable = (source: string): ModelClassTable => {
       Object.entries(doc.floors).some(([pattern, floor]) => !policyText(pattern) || !level(floor))) {
     throw new Error("invalid model policy schema (expected version 1)");
   }
+  if (!requiredFloorsPresent(doc.floors)) throw new Error("policy must retain xhigh or max floors for Luna and Haiku");
   if (doc.sha256 !== digest(canonicalFields)) throw new Error("model policy sha256 mismatch");
   const seen = new Set<string>();
   for (const row of doc.rows) {
@@ -207,14 +227,43 @@ const resolve = (table: ModelClassTable, seat: string): ModelClassRow => {
 };
 const contains = (row: ModelClassRow, model: unknown, thinking: unknown): boolean =>
   row.allowed.some(pair => pair.model === model && pair.thinking === thinking);
-const aboveFloor = (table: ModelClassTable, model: unknown, thinking: unknown): boolean =>
-  policyText(model) && level(thinking) && Object.entries(table.floors).every(([pattern, floor]) =>
-    !matchGlob(model, pattern) || LEVELS.indexOf(thinking) >= LEVELS.indexOf(floor));
+const aboveFloor = (table: ModelClassTable, model: unknown, thinking: unknown): boolean => {
+  if (!policyText(model) || !level(thinking) || !requiredFloorsPresent(table.floors)) return false;
+  // The successor is an alias for floor matching only, never for an allowed pair or exception.
+  const routes = model === "cliproxyapi/claude-haiku-5-5" ? [model, "cliproxyapi-anthropic/claude-haiku-5-5"] : [model];
+  return Object.entries(table.floors).every(([pattern, floor]) =>
+    !routes.some(route => matchGlob(route, pattern)) || LEVELS.indexOf(thinking) >= LEVELS.indexOf(floor));
+};
 
 export const taskTier = (table: ModelClassTable, model: unknown, thinking: unknown): typeof TASK_TIERS[number] => {
   try {
     return TASK_TIERS.find(tier => contains(resolve(table, seatFor("task-agent", tier)), model, thinking)) ?? "normal";
   } catch { return "normal"; }
+};
+
+// Match urllib.parse.urlsplit's authority rules, not WHATWG URL normalization
+// (which, for example, accepts a missing authority after https: and rewrites hosts).
+const approvalUrl = (value: unknown): boolean => {
+  if (typeof value !== "string" || /[\p{White_Space}\x00-\x1f\x7f\\]/u.test(value)) return false;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@") || /[/?#@:]/.test(authority.replaceAll(":", "").normalize("NFKC"))) return false;
+  let port: string | undefined;
+  if (/[\[\]]/.test(authority)) {
+    const parts = /^\[([^\]]+)\](?::(.*))?$/.exec(authority);
+    if (!parts) return false;
+    const host = parts[1]!;
+    const [address, scope, extraScope] = host.split("%");
+    if (!/^v[\da-fA-F]+\..+$/.test(host) && (!isIPv6(address!) || scope === "" || extraScope !== undefined)) return false;
+    port = parts[2];
+  } else {
+    const separator = authority.indexOf(":");
+    if (separator === 0) return false;
+    if (separator > 0) port = authority.slice(separator + 1);
+  }
+  if (!port) return true;
+  if (port.length > PYTHON_MAX_INT_DIGITS || !/^[0-9]+$/.test(port)) return false;
+  const number = Number(port);
+  return number > 0 && number <= 65535;
 };
 
 /** An exception is scoped to the exact named role or seat, never every alias of the row. */
@@ -232,8 +281,9 @@ const matchingExceptionForSeat = (
   if (!aboveFloor(table, model, thinking)) return undefined;
   const today = now.toISOString().slice(0, 10);
   for (const entry of table.exceptions) {
-    if (!object(entry) || !["seat_or_role", "model", "thinking", "reason", "recorded_by", "until", "link"].every(key => policyText(entry[key])) ||
-        (entry.seat_or_role !== role && entry.seat_or_role !== seat) || entry.model !== model || entry.thinking !== thinking) continue;
+    if (!object(entry) || !["seat_or_role", "model", "thinking", "reason", "recorded_by", "until"].every(key => policyText(entry[key])) ||
+        (entry.seat_or_role !== role && entry.seat_or_role !== seat) || entry.model !== model || entry.thinking !== thinking ||
+        !approvalUrl(entry.link)) continue;
     const until = entry.until as string;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(until) || until.startsWith("0000") || until < today) continue;
     const date = new Date(`${until}T00:00:00Z`);

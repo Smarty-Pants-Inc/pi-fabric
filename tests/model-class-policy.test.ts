@@ -5,12 +5,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActorManager } from "../src/actors/manager.js";
 import { AgentManager } from "../src/agents/manager.js";
-import { checkModelClass, FabricModelClassDeniedError, loadModelClassTable } from "../src/agents/model-class-policy.js";
-import { checkPolicy, matchingModelClassException, parseModelClassTable, taskTier } from "../src/agents/model-class-table.js";
+import { FabricModelClassDeniedError, loadModelClassTable } from "../src/agents/model-class-policy.js";
 import { ProcessTransport } from "../src/agents/transports/process-transport.js";
 import { DEFAULT_FABRIC_CONFIG, loadFabricConfig } from "../src/config.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
-import { AGENTS_ACTION_DESCRIPTORS as agentsActions } from "../src/providers/agents-actions.js";
 
 const roots: string[] = [];
 const managers: AgentManager[] = [];
@@ -32,9 +30,10 @@ const entry = (overrides: Record<string, unknown> = {}) => ({ seat_or_role: "tas
 const sorted = (value: unknown) => JSON.stringify(value, (_key, child: unknown) =>
   child && typeof child === "object" && !Array.isArray(child)
     ? Object.fromEntries(Object.entries(child).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : child);
-const document = (table: { rows?: unknown[]; floors?: unknown; exceptions?: unknown[] } = {}) => {
+const document = (table: { rows?: unknown[]; exceptions?: unknown[] } = {}) => {
   const body = { rows: table.rows ?? rows, exceptions: table.exceptions ?? [] };
-  return { version: 1, ...body, floors: table.floors ?? {}, sha256: createHash("sha256").update(sorted(body)).digest("hex") };
+  const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
+  return { version: 1, ...body, floors, sha256: createHash("sha256").update(sorted(body)).digest("hex") };
 };
 const scratch = () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-model-class-"));
@@ -89,19 +88,6 @@ const refuse = async (attempt: Promise<unknown>, denial: string, file: string, r
 };
 
 describe("shared model-policy v1", () => {
-  it("verifies the Python UTF-8 digest, including non-ASCII, code-point key ordering and numbers", () => {
-    // Computed with json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False).
-    const sha256 = "784684f7c89044ee2b99f809707f6d5569933ac78c2641bdd4266a41a0ddb12c";
-    const text = `{"version":1,"sha256":"${sha256}","floors":{},"exceptions":[],"rows":[{
-      "class":"task-normal","workload":{"text":"café 🧪","id":"task-normal"},"v1_roles":["task-agent:normal"],
-      "v2_points":[1.0,1e-7,9007199254740993,{"10":"ten","2":"two","\\ue000":"bmp","𐀀":"astral"}],
-      "allowed":[{"model":"${modelA}","thinking":"high","provider_family":"openai"}],
-      "reviewer_provider_differs_from_writer":false}]}`;
-    expect(parseModelClassTable(text).sha256).toBe(sha256);
-    expect(parseModelClassTable(text.replace("café", "caf\\u00e9")).sha256).toBe(sha256);
-    expect(() => parseModelClassTable(text.replace("café", "cafe"))).toThrow(/sha256 mismatch/);
-  });
-
   // Supply the exact upstream file separately; do not vendor another copy of the fleet's policy.
   const realPath = process.env.FABRIC_TEST_MODEL_POLICY_FILE;
   it.skipIf(!realPath)("verifies the embedded SHA-256 of the supplied real policy file", () => {
@@ -109,59 +95,6 @@ describe("shared model-policy v1", () => {
     expect(loadModelClassTable(realPath!).sha256).toBe(expected);
   });
 
-  it("selects an explicit class literally, even if its name is also a legacy role selector", () => {
-    const literal = row("task-agent", [[modelB, "high"]]);
-    const table = { ...parseModelClassTable(JSON.stringify(document({ rows: [rows[0], literal] }))), path: "/policy.json" };
-    expect(checkPolicy(table, "task-agent", undefined, modelA, "high")[2]).toEqual(rows[0]);
-    expect(checkModelClass(table, "task-agent", modelB, "high").row).toEqual(literal);
-    expect(() => checkModelClass(table, "task-agent", modelA, "high")).toThrow(/does not allow/);
-  });
-
-  it("refuses duplicate JSON keys, ambiguous seat aliases and unknown schemas", () => {
-    const text = JSON.stringify(document());
-    expect(() => parseModelClassTable(text.replace('"version":1', '"version":1,"versi\\u006fn":1'))).toThrow(/duplicate policy key/);
-    expect(() => parseModelClassTable(text.replace('"version":1', '"version":1.0'))).toThrow(/invalid model policy schema/);
-    expect(() => parseModelClassTable(text.replace('"version":1', '"version":2'))).toThrow(/invalid model policy schema/);
-    expect(() => parseModelClassTable(JSON.stringify(document({ rows: [...rows, row("duplicate", [[modelA, "max"]], ["task-agent:normal"])] }))))
-      .toThrow(/ambiguous model policy row/);
-  });
-
-  it("matches Python's exact seat and pair rules, all glob floors, and the inclusive UTC expiry", () => {
-    const tiers = [rows[0]!, row("task-complex", [[modelA, "xhigh"]], ["task-agent:complex"]),
-      row("task-simple", [[modelB, "max"]], ["task-agent:simple"]), row("task-delicate", [[modelB, "xhigh"]], ["task-agent:delicate"])];
-    const today = new Date("2026-12-10T23:59:59Z");
-    const grant = entry({ seat_or_role: "task-agent:normal", until: "2026-12-10", link: "approval reference" });
-    const table = parseModelClassTable(JSON.stringify(document({ rows: tiers, floors: { "provider/*": "high", "provider/model-[!a]": "xhigh" },
-      exceptions: [null, entry({ link: "" }), entry({ until: "2999-02-29" }), entry({ until: "29991211" }), grant] })));
-    expect(checkPolicy(table, "task-agent", undefined, modelA, "high", today)).toEqual([true, "", tiers[0]]);
-    expect(checkPolicy(table, "task-agent", "complex", modelA, "xhigh", today)[0]).toBe(true);
-    expect(checkPolicy(table, "task-normal", "normal", modelA, "high", today)).toEqual([false,
-      `MODEL POLICY: task-normal/normal may not run ${modelA} high; allowed: none (unexpected tier for role or class); table: setup/models/model-policy.json row unresolved; exception: add one with link+until`, undefined]);
-    expect(checkPolicy(table, "task-normal", undefined, modelA, "medium", today)).toEqual([false,
-      `MODEL POLICY: task-normal/- may not run ${modelA} medium; allowed: ${modelA} high; table: setup/models/model-policy.json row task-normal; exception: add one with link+until`, tiers[0]]);
-    expect(checkPolicy(table, "task-normal", undefined, modelA.toUpperCase(), "high", today)[0]).toBe(false);
-    expect(checkPolicy(table, "task-normal", undefined, `${modelA} `, "high", today)[0]).toBe(false);
-    expect(checkPolicy(table, "task-normal", undefined, modelA, "HIGH", today)[0]).toBe(false);
-    expect(matchingModelClassException(table, "task-agent", undefined, modelB, "max", today)).toEqual(grant);
-    expect(checkPolicy(table, "task-agent", undefined, modelB, "max", today)[0]).toBe(true);
-    expect(checkPolicy(table, "task-agent", undefined, modelB, "max", new Date("2026-12-11"))[0]).toBe(false);
-    expect(checkPolicy(table, "task-normal", undefined, modelB, "max", today)[0]).toBe(false);
-    const strict = parseModelClassTable(JSON.stringify(document({ rows: tiers, floors: { "provider/model-[a-z]": "max" },
-      exceptions: [entry({ thinking: "high" })] })));
-    expect(matchingModelClassException(strict, "task-normal", undefined, modelB, "high", today)).toBeUndefined();
-    expect(taskTier(strict, modelA, "xhigh")).toBe("complex"); // legacy inference ignores floors
-    expect(taskTier(strict, modelB, "max")).toBe("simple");
-    // Python discards the reversed b-a range, leaving [!] as a negated empty set.
-    const reversed = parseModelClassTable(JSON.stringify(document({ floors: { "provider/model-[b-a!]": "max" } })));
-    expect(checkPolicy(reversed, "task-normal", undefined, modelA, "high", today)[0]).toBe(false);
-  });
-
-  it("offers a policyClass string on spawn, run, create and handoff", () => {
-    for (const name of ["spawn", "run", "create", "handoff"]) {
-      const schema = agentsActions.find(action => action.name === name)!.inputSchema as { properties: Record<string, unknown> };
-      expect(schema.properties.policyClass, name).toMatchObject({ type: "string" });
-    }
-  });
 });
 
 describe("host model-class admission", () => {

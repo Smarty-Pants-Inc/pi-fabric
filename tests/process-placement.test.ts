@@ -142,7 +142,7 @@ describe("host process task placement", () => {
     expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "argv.json"), "utf8"))).toEqual(["--host", "auto", "--minutes", "1", "--cwd", f.root, "--model", "test/model", "--thinking", "high", "--require", requires[0], "--require", requires[1], "--", "inputs"]);
     expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "poll-argv.json"), "utf8"))).toEqual([]);
   });
-  it("carries the admitted class pin and receipt through remote placement, and refuses a launcher that drops the pin", async () => {
+  it("refuses class-table remote placement before launching even when the launcher accepts both pins", async () => {
     const f = fixture(true);
     const row = { allowed: [{ model: "test/model", provider_family: "openai", thinking: "high" }],
       class: "task-normal", reviewer_provider_differs_from_writer: false, v1_roles: [], v2_points: [],
@@ -154,16 +154,8 @@ describe("host process task placement", () => {
     fs.writeFileSync(tablePath, JSON.stringify({ ...body, sha256 }));
     f.config.modelPolicy = { ...f.config.modelPolicy, classTablePath: tablePath };
     const request = { task: "placed class", model: "test/model", thinking: "high", policyClass: "task-normal" } as const;
-    const result = await f.manager.run(request);
-    expect(result).toMatchObject({ status: "completed", text: "REMOTE: placed class", modelPolicy: {
-      policyVersion: 1, policySha256: sha256, class: "task-normal", row,
-    } });
-    expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "argv.json"), "utf8")))
-      .toEqual(expect.arrayContaining(["--model", "test/model", "--thinking", "high"]));
-    const effort = f.config.placement.command.indexOf("{thinking}");
-    f.config.placement.command.splice(effort - 1, 2);
-    await expect(f.manager.run(request)).rejects.toThrow("Remote placement requires {thinking}");
-    expect(fs.readdirSync(f.results)).toEqual([result.id]);
+    await expect(f.manager.run(request)).rejects.toThrow("remote placement cannot supply it");
+    expect(fs.existsSync(f.results)).toBe(false);
   });
   it("matches NFKC and Unicode-White_Space canonicalized compound capabilities and needs", async () => {
     const f = fixture();

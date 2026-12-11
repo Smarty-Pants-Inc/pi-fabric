@@ -12,6 +12,7 @@ import {
 import { createDurableAgentSession } from "./session.js";
 import { openDurableWorkerStorage } from "./storage.js";
 import type { DurableWorkerOptions } from "./worker-options.js";
+import { installModelClassDispatch } from "../worker/model-class-dispatch.js";
 
 /** Match native headless trust: only global/explicit extensions can decide trust. */
 export async function resolveDurableProjectTrust(options: {
@@ -89,6 +90,7 @@ export async function createDurableWorkerRuntime(options: DurableWorkerOptions):
         ],
       },
     });
+    installModelClassDispatch(services.modelRuntime, process.env.PI_FABRIC_MODEL_CLASS_DISPATCH);
     const extensionErrors = services.resourceLoader.getExtensions().errors;
     if (extensionErrors.length) throw new Error(`Durable worker extension loading failed: ${JSON.stringify(extensionErrors)}`);
     for (const diagnostic of services.diagnostics) {

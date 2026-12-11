@@ -3122,6 +3122,9 @@ export class AgentManager {
         // the model and effort admitted here are the ones passed to the worker.
         if (!classPolicyExempt && this.config.modelPolicy?.classTablePath !== undefined) {
           classAdmission = await this.admitModelClass(request.policyClass, model, launchThinking(), runner);
+          if (classAdmission && runner !== "pi" && runner !== "pi-durable") {
+            throw new Error("Model class policy requires a native Pi provider dispatch boundary; runner was not started");
+          }
         }
         while (this.#releasePaused && !request.residentStartupProbe) await this.#waitForRelease(signal);
         if (this.#closing) throw new Error("Fabric agent manager is closing");
@@ -8699,7 +8702,7 @@ export class AgentManager {
       ...(managed.residency === "durable" ? { residency: "durable" as const } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
-      ...policyRecordFields(managed.modelPolicy),
+      ...policyRecordFields(managed.latestRecord?.modelPolicy ?? managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),
@@ -8815,7 +8818,7 @@ export class AgentManager {
       ...(budget ? { budget } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
-      ...policyRecordFields(managed.modelPolicy),
+      ...policyRecordFields(record.modelPolicy ?? managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),

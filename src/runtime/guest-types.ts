@@ -354,6 +354,8 @@ interface FabricAgentHandle {
       pending?: unknown;
     };
     exceptionLink?: string;
+    /** Absent until the pair reaches the provider callback. */
+    dispatched?: { model: string; thinking: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" };
   };
   /** Original spawn brief metadata. task.txt may later contain a continuation. */
   promptSha256?: string;

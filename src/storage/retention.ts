@@ -269,7 +269,7 @@ const recordAgeReference = (record: RunRecordSummary, fallback: number): number 
 // Every file the worker and manager write into a run directory. A missing name made the run
 // unremovable forever: 54k expired actor runs with reply.json piled up in /tmp (smarty-dev#2010).
 const runFiles = new Set([
-  "task.txt", "task.txt.provenance.json", "status.json", "events.jsonl", "events.jsonl.original", "lifecycle.jsonl", "steer.jsonl", "schema.json", "images.json",
+  "task.txt", "task.txt.provenance.json", "model-policy-admission.json", "status.json", "events.jsonl", "events.jsonl.original", "lifecycle.jsonl", "steer.jsonl", "schema.json", "images.json",
   // Manager-owned exact settlement and byte-evicted legacy nested history.
   // Neither artifact substitutes for the worker status/receipt/exit proof.
   "manager-result.json", "manager-nested.json", "run-identity.json",

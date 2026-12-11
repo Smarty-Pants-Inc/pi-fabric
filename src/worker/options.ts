@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { AgentRunCarryOver, AgentWorkerOptions } from "../agents/types.js";
 
 const argumentMap = (argv: readonly string[]): Map<string, string> => {
@@ -89,6 +90,12 @@ export const parseWorkerOptions = (
   const routeClassSource = optional(args, "route-class-source");
   if (routeClassSource !== undefined && routeClassSource !== "explicit" && routeClassSource !== "derived") {
     throw new Error("Invalid worker route class source");
+  }
+  const receipt = optional(args, "model-policy-receipt");
+  const modelPolicy = receipt ? JSON.parse(fs.readFileSync(receipt, "utf8")) as AgentWorkerOptions["modelPolicy"] : undefined;
+  if (receipt && (modelPolicy?.policyVersion !== 1 || !/^[a-f0-9]{64}$/.test(modelPolicy.policySha256) ||
+      !modelPolicy.class || modelPolicy.class !== modelPolicy.row?.class)) {
+    throw new Error("Invalid worker model policy receipt");
   }
   const protection = optional(args, "protected");
   if (protection !== undefined && protection !== "true" && protection !== "false") {
@@ -280,6 +287,7 @@ export const parseWorkerOptions = (
     ...(routeClass !== undefined ? { routeClass } : {}),
     ...(routeClassSource ? { routeClassSource } : {}),
     ...(protection !== undefined ? { protected: protection === "true" } : {}),
+    ...(modelPolicy ? { modelPolicy } : {}),
     ...(thinking ? { thinking } : {}),
     ...(thinkingBounds ? { thinkingBounds } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),

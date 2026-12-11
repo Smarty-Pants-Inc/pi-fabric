@@ -4,7 +4,7 @@ import { withFabricWakeAdmission, fabricWakeCause } from "../fabric-provenance.j
 import { randomUUID } from "node:crypto";
 import { CompletionJournal, completionRecipientFromRun, completionConsumed, consumeCompletion, legacyCompletionConsumed, saveCompletion, type CompletionRecipient, type CompletionSummary } from "../agents/completion-journal.js";
 import { newResidentRequestId, ResidentRequestExpiredError, RESIDENT_EXPIRING_COMMAND_FORMAT } from "./request-expiry.js";
-import { FabricModelDeniedError } from "../core/model-policy.js";
+import { FabricModelClassDeniedError, FabricModelDeniedError } from "../core/model-policy.js";
 import { ActorSessionResetCancelledError } from "../actors/session-reset-error.js";
 
 import { throwIfAborted } from "../async-settlement.js";
@@ -1083,6 +1083,9 @@ export class ResidencyClient {
               throw new FabricModelDeniedError(response.modelDenied.model,
                 typeof response.modelDenied.replacement === "string" ? response.modelDenied.replacement : undefined);
             }
+            if (response.errorCode === "FABRIC_MODEL_CLASS_DENIED" && response.modelClassDenied) {
+              throw new FabricModelClassDeniedError(response.modelClassDenied.denial, response.error ?? "Model policy class refused");
+            }
             const cleanupFailure = command.operation === "cleanup"
               ? residentCleanupErrorFields({ code: response.errorCode, cleanupStatus: response.cleanupStatus }) : {};
             if (cleanupOwner && command.operation === "cleanup" && response.error === `Unknown Fabric agent: ${command.id}` &&
@@ -1121,7 +1124,7 @@ export class ResidencyClient {
       // The protected receiver upgrades every post-accept failure to distinct
       // slot uncertainty, so these terminal native refusals retain their codes.
       if (error instanceof ResidentActorAuthorizationError || error instanceof ResidentCommandUnsupportedError ||
-          error instanceof FabricModelDeniedError || error instanceof FabricActorQueuedWorkError) { dispatched = false; throw error; }
+          error instanceof FabricModelDeniedError || error instanceof FabricModelClassDeniedError || error instanceof FabricActorQueuedWorkError) { dispatched = false; throw error; }
       if (error instanceof ResidentRequestExpiredError) throw residentRequestExpiredOutcome(this.options.config.residencyRoot, command, signal);
       let decision;
       try {
@@ -1213,6 +1216,7 @@ export class ResidencyClient {
       status: "failed",
       ...(handle.routeClass !== undefined ? { routeClass: handle.routeClass } : {}),
       ...(handle.routeClassSource !== undefined ? { routeClassSource: handle.routeClassSource } : {}),
+      ...(handle.modelPolicy ? { modelPolicy: handle.modelPolicy } : {}),
       ...(handle.protected !== undefined ? { protected: handle.protected } : {}),
       runner: handle.runner,
       transport: handle.transport,

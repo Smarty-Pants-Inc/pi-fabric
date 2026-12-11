@@ -268,6 +268,11 @@ export interface FabricAgentConfig {
     fallbackModel?: string;
     /** Thinking level paired with the indirect fallback model. */
     fallbackThinking?: FabricThinking;
+    /**
+     * Host-only absolute path of the model-policy class table. Root policy wins over the host
+     * `fabric.json`; workspace values are ignored. Unset: no class check at all.
+     */
+    classTablePath?: string;
   };
   deniedModelReplacement?: string;
   /**
@@ -1636,6 +1641,9 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const fallbackThinking = isFabricThinking(modelPolicy.fallbackThinking)
     ? modelPolicy.fallbackThinking
     : undefined;
+  // Any present value means "configured": a malformed one must refuse launches, never switch the check off.
+  const classTablePath = typeof modelPolicy.classTablePath === "string" ? modelPolicy.classTablePath.trim()
+    : JSON.stringify(modelPolicy.classTablePath);
   const wakeText = normalizeWakeTextConfig(agents.wakeText);
   const router = normalizeAgentRouterConfig(agents.router);
   const deniedModelReplacement = stringValue(agents.deniedModelReplacement)?.trim();
@@ -1931,6 +1939,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           .map(model => model.trim().toLowerCase()))],
         ...(fallbackModel ? { fallbackModel } : {}),
         fallbackThinking: fallbackThinking ?? "high",
+        ...(classTablePath !== undefined ? { classTablePath } : {}),
       },
       deniedModels: [...new Set((Array.isArray(agents.deniedModels) ? agents.deniedModels : [])
         .filter((model): model is string => typeof model === "string" && !!model.trim())
@@ -2523,13 +2532,19 @@ const resolveFabricConfig = (
     // Whitelist authority keys: root policy is not a third general settings layer.
     const agents = objectValue(policy.document.agents);
     const requireReason = objectValue(agents.modelPolicy).requireReason;
+    const classTablePath = objectValue(agents.modelPolicy).classTablePath;
+    // Any present root value configures the check, even a malformed one (it then refuses launches).
+    const rootClassTable = classTablePath !== undefined;
     merged = mergeObjects(merged, {
       agents: {
         ...(Object.hasOwn(agents, "processSlice") ? { processSlice: agents.processSlice } : {}),
         ...(Object.hasOwn(agents, "processMemoryMaxBytes") ? { processMemoryMaxBytes: agents.processMemoryMaxBytes } : {}),
         ...(Object.hasOwn(agents, "sandbox") ? { sandbox: agents.sandbox } : {}),
         ...(Array.isArray(agents.deniedModels) ? { deniedModels: agents.deniedModels } : {}),
-        ...(Array.isArray(requireReason) ? { modelPolicy: { requireReason } } : {}),
+        ...(Array.isArray(requireReason) || rootClassTable ? { modelPolicy: {
+          ...(Array.isArray(requireReason) ? { requireReason } : {}),
+          ...(rootClassTable ? { classTablePath } : {}),
+        } } : {}),
       },
     });
   }
@@ -2571,6 +2586,11 @@ const resolveFabricConfig = (
         requireReason: union(objectValue(inheritedAgents.modelPolicy).requireReason,
           objectValue(agents.modelPolicy).requireReason),
       };
+      // A root-set class table cannot be redirected or cleared from the agent-writable file.
+      const rootClassTablePath = objectValue(inheritedAgents.modelPolicy).classTablePath;
+      if (rootClassTablePath !== undefined) {
+        (agents.modelPolicy as Record<string, unknown>).classTablePath = rootClassTablePath;
+      }
       document.agents = agents;
     }
     if (plan === projectPlan) {

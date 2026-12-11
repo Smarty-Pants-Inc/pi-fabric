@@ -124,6 +124,7 @@ const lazyEntryPoints = [
   "src/core/auto-approval-classifier-impl.ts",
   "src/guards/bash-guard-policy.ts",
   "src/guards/foreground-wait.ts",
+  "src/agents/model-class-policy.ts",
   "src/agents/model-route.ts",
   "src/agents/model-route-prepare.ts",
   "src/agents/per-call-route.ts",

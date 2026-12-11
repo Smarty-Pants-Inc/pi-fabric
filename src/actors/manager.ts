@@ -268,6 +268,8 @@ interface ManagedActor extends FabricActorBatching {
   exceptionLane?: AgentExceptionLane;
   thinking?: FabricThinking;
   routeClass?: "status-groom";
+  /** Row of the host's model-policy class table for every activation. */
+  policyClass?: string;
   protected?: boolean;
   tools?: string[];
   transport?: FabricAgentTransport;
@@ -1925,6 +1927,12 @@ export class ActorManager {
       modelSource: request.modelSource ?? (request.routeClass !== undefined ? "route" : requestedModel ? "explicit" : "default"),
     }, request.routeClass !== undefined, false, `actor:${name}`);
     const admittedModel = admittedBinding.model;
+    // Dynamic unbound actors resolve their model on activation; check any already-resolved
+    // binding (including a fallback) before publishing the actor, then recheck at dispatch.
+    if (this.agents.config.modelPolicy?.classTablePath !== undefined) {
+      await this.agents.admitModelClass(request.policyClass, admittedModel,
+        admittedBinding.thinking ?? request.thinking ?? this.agents.config.thinking, runner, !admittedModel);
+    }
     // Unchanged defaults stay dynamic; a substituted target/thinking must travel together.
     const model = requestedModel || admittedBinding.modelPolicyOriginalModel ? admittedModel : undefined;
     request = { ...request,
@@ -1976,6 +1984,7 @@ export class ActorManager {
       ...(exceptionLane ? { exceptionLane } : {}),
       ...(request.thinking ? { thinking: request.thinking } : {}),
       ...(request.routeClass ? { routeClass: request.routeClass } : {}),
+      ...(request.policyClass ? { policyClass: request.policyClass } : {}),
       ...(typeof request.protected === "boolean" ? { protected: request.protected } : {}),
       ...(request.tools ? { tools: [...new Set(request.tools)] } : {}),
       ...(request.transport ? { transport: request.transport } : {}),
@@ -3595,6 +3604,7 @@ export class ActorManager {
       ...(actor.modelReason !== undefined ? { modelReason: actor.modelReason } : {}),
       ...(actor.thinking ? { thinking: actor.thinking } : {}),
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
+      ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.tools ? { tools: [...actor.tools] } : {}),
       ...(actor.transport ? { transport: actor.transport } : {}),
@@ -7633,6 +7643,7 @@ export class ActorManager {
       actorName: actor.name,
       actorSelf,
       ...(actor.routeClass !== undefined ? { routeClass: actor.routeClass } : {}),
+      ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.principalScope ? { inheritedScope: actor.principalScope } : {}),
       ...(capabilityRequirements
@@ -10019,6 +10030,7 @@ export class ActorManager {
         ...(actor.thinking ? { thinking: actor.thinking } : {}),
       },
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
+      ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.tools ? { tools: actor.tools } : {}),
       ...(actor.transport ? { transport: actor.transport } : {}),
@@ -10628,6 +10640,7 @@ export class ActorManager {
           ...(isFabricThinking(binding.thinking) ? { thinking: binding.thinking } : {}),
         } } : {}),
         ...(typeof record.routeClass === "string" ? { routeClass: record.routeClass as "status-groom" } : {}),
+        ...(typeof record.policyClass === "string" && record.policyClass ? { policyClass: record.policyClass } : {}),
         ...(typeof record.protected === "boolean" ? { protected: record.protected } : {}),
         ...(Array.isArray(record.tools)
           ? { tools: record.tools.filter((tool): tool is string => typeof tool === "string") }
@@ -11809,6 +11822,7 @@ export class ActorManager {
       coalesce: actor.coalesce,
       residency: actor.residency,
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
+      ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(effective.model ? { model: effective.model } : {}),
       ...(effective.modelReason !== undefined ? { modelReason: effective.modelReason } : {}),

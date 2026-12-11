@@ -1,4 +1,5 @@
 import type { ModelRouteDecision } from "./model-route.js";
+import type { ModelClassAdmission } from "./model-class-policy.js";
 import type { FabricTurnProvenance } from "../fabric-provenance.js";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type {
@@ -103,6 +104,8 @@ export interface AgentRunRequest {
   /** Explicit history class; routing still requires a separately prepared decision. */
   routeClass?: string;
   protected?: boolean;
+  /** Row of the host's model-policy class table this launch must satisfy. Required only when that table is configured. */
+  policyClass?: string;
   /** Resident-host create deduplication key; reuse on retry (host-local, bounded retention). */
   idempotencyKey?: string;
   /** Host-created shadow decision; never accepted from external argument normalization. */
@@ -260,6 +263,8 @@ export interface AgentRunRecord {
   routeClass?: string;
   routeClassSource?: AgentRunRouteMetadata["routeClassSource"];
   protected?: boolean;
+  /** Host-stamped model class admission; absent if the table was not configured. */
+  modelPolicy?: ModelClassAdmission;
   /** Immediate caller, distinct from the lineage Main. */
   spawner?: AgentSpawner;
   /** Requested launch model; model below follows verified state/assistant attribution. */
@@ -437,6 +442,8 @@ export interface AgentHandleInfo {
   routeClass?: string;
   routeClassSource?: AgentRunRouteMetadata["routeClassSource"];
   protected?: boolean;
+  /** Host-stamped model class admission; absent until admission. */
+  modelPolicy?: ModelClassAdmission;
   spawner?: AgentSpawner;
   /** Present on terminal status snapshots when the full log was retained. */
   compactionSkipped?: string;
@@ -486,6 +493,8 @@ export interface AgentWorkerOptions {
   routeClass?: string;
   routeClassSource?: AgentRunRouteMetadata["routeClassSource"];
   protected?: boolean;
+  /** Host-stamped model class admission for this worker attempt. */
+  modelPolicy?: ModelClassAdmission;
   residentStartupProbe?: boolean;
   id: string;
   runner: FabricAgentRunner;

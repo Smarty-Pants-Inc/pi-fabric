@@ -36,6 +36,27 @@ entry point as the first argument to compare the original head. On
 public guest catches a denied error without `code`; inheritance itself already
 works. The missing-evidence review finding is not a distinct behavioral bug.
 
+## Model class table probe
+
+`agents.modelPolicy.classTablePath` has its own real-CLI proof in the same style:
+
+```sh
+bun run build
+env -i PATH="$PATH" HOME="$TMPDIR/offline-home" TMPDIR="$TMPDIR" \
+  node scripts/probe-model-class-policy-cli.mjs dist/index.js "$TASK_OUT/class-table"
+```
+
+The probe starts the real Pi CLI in RPC mode with the compiled extension and the offline keyless provider. The `configured` session points the host `fabric.json` at a temporary table and checks, through public `fabric_exec` calls:
+
+- refusals with `FABRIC_MODEL_CLASS_DENIED`, each one line naming the table file and the exception to add: no class, unknown class, model and thinking outside the row, an expired exception, and the model Fabric substitutes through `agents.modelPolicy.fallbackModel` when it lies outside the row. They cover `agents.spawn`, `agents.run`, durable `agents.spawn` (refused by the resident host) and `agents.create`, plus a spawn made by an actor activation. Task and actor registries are unchanged afterwards and no refused prompt reaches a model;
+- admissions: an in-row task, a task admitted by a current exception, a task launched on the fallback model, a durable task, an actor activation and that activation's own child. Every run record on disk carries `modelPolicy` with the version, verified canonical digest, class and row. Only the exception run carries `modelPolicy.exceptionLink`.
+
+The `unconfigured` session uses the same host without the setting: a request with no class and a request naming an unknown class both run, and no record carries a `modelPolicy` receipt. A workspace `.pi/fabric.json` that tries to set the path does not change the result.
+
+Separate sessions exercise four invalid inputs: a missing `floors` object, a missing required floor even with a recomputed digest, a changed floor with a stale digest, and a live exception with a non-URL link and a recomputed digest. Each must refuse with `FABRIC_MODEL_CLASS_DENIED` and leave no worker record or worker inference.
+
+Retained output per session: `command.json`, `events.jsonl`, `public-tool-result.json`, `guest-value.json`, `run-records.json`, `native-state-receipts.jsonl`, `stderr.log`, `runs/`, `profile/` and `workspace/`, plus a top-level `summary.json`. The probe waits for Main and the resident host to exit before it deletes its scratch state.
+
 ## Local creation cancellation (#3115)
 
 Public session `agents.create` and `agents.import` commit after asynchronous

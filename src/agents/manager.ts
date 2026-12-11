@@ -8,6 +8,7 @@ import { taskReturnAddressArguments, type TaskReturnAddress } from "./task-retur
 import type { SpawnRouterAdmission } from "./spawn-router.js";
 import { AgentWaitBoundError, describeWaitBound } from "./wait-bound.js";
 import { admitModelException, appendOpusPolicyLog, FabricModelExceptionDeniedError, isClaudeModel, type ModelExceptionEntry } from "./model-policy-log.js";
+import type { ModelClassAdmission } from "./model-class-policy.js";
 import { normalizeAgentRequires } from "./input-validation.js";
 import { AgentInputError, normalizeAgentCapabilityTokens } from "../host-compatibility.js";
 import {
@@ -886,6 +887,9 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   model?: string;
   modelReason?: string;
   modelPolicyWarnings?: string[];
+  /** Original request class and the host receipt for the current attempt. */
+  policyClass?: string;
+  modelPolicy?: ModelClassAdmission;
   thinking?: AgentRunRequest["thinking"];
   routeOutcome?: (result: AgentRunResult) => void;
   /** Original authority for every attempt, never a prepared/observed replacement label. */
@@ -1009,6 +1013,10 @@ const terminalWorkerResult = (candidate: AgentRunRecord | undefined): boolean =>
       (!recoverableStop(candidate) && !transportExitedWithoutResult(candidate.error) && !retryablePiStartupError(candidate.error)));
 
 const MAX_RESUME_NOTE_CHARS = 2_000;
+
+/** Host-owned receipt accompanies the exact launch, including worker replacements. */
+const modelPolicyReceiptPath = (directory: string): string => path.join(directory, "model-policy-admission.json");
+const policyRecordFields = (modelPolicy: ModelClassAdmission | undefined) => modelPolicy ? { modelPolicy } : {};
 
 const setWorkerArgument = (args: string[], name: string, value: string): void => {
   const index = args.indexOf(`--${name}`);
@@ -1401,6 +1409,7 @@ const failedRecord = (
     ...carriedWriteReceipt(managed.runner, previous),
     ...(managed.model ? { model: managed.model } : {}),
     ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
+    ...policyRecordFields(managed.modelPolicy),
     ...(managed.thinking ? { thinking: managed.thinking } : {}),
     ...(managed.latestRecord?.admittedModel ? { admittedModel: managed.latestRecord.admittedModel } : {}),
     ...(managed.latestRecord?.admittedThinking ? { admittedThinking: managed.latestRecord.admittedThinking } : {}),
@@ -2156,6 +2165,34 @@ export class AgentManager {
     });
   }
 
+  /**
+   * Class-row admission for one launch (`agents.modelPolicy.classTablePath`). Not configured:
+   * returns undefined and nothing changes. Configured: reads the table now and refuses a missing
+   * or unknown class, and a resolved model/thinking pair outside the row without a current
+   * exception. `classOnly` checks the row name alone, before a model alias is resolved.
+   * Every worker launch and relaunch calls this with the model it will actually pass on.
+   */
+  async admitModelClass(
+    policyClass: unknown,
+    model: string | undefined,
+    thinking: FabricThinking | undefined,
+    runner: FabricAgentRunner = this.config.runner,
+    classOnly = false,
+  ): Promise<ModelClassAdmission | undefined> {
+    const tablePath = this.config.modelPolicy?.classTablePath;
+    if (tablePath === undefined) return undefined;
+    const { checkModelClass, loadModelClassTable, requireModelClassRow } = await import("./model-class-policy.js");
+    const table = loadModelClassTable(tablePath, policyClass);
+    if (classOnly) {
+      requireModelClassRow(table, policyClass);
+      return undefined;
+    }
+    // Exactly one canonical worker target, never the original alias or a list of candidates.
+    const key = model && runner === "claude" ? `anthropic/${normalizeClaudeModel(model)}`
+      : model && runner === "veda" ? normalizeVedaModel(model) : model;
+    return checkModelClass(table, policyClass, key, thinking);
+  }
+
   assertModelAllowed(model: string | undefined, runner?: FabricAgentRunner): void {
     // Veda owns its backend default. With an active deny policy, absence cannot
     // prove admission; require a selector before queueing or durable dispatch.
@@ -2187,7 +2224,8 @@ export class AgentManager {
       return prepared;
     }
     // A grant needs a concrete canonical target even without a deny-list.
-    if (this.config.deniedModels.length === 0 && !this.#nativeClaudeRequiresReason(runner)) return model;
+    if (this.config.deniedModels.length === 0 && !this.#nativeClaudeRequiresReason(runner) &&
+        this.config.modelPolicy?.classTablePath === undefined) return model;
     const unresolved = (): never => {
       if (this.#nativeClaudeRequiresReason(runner)) {
         throw new FabricModelExceptionDeniedError({ denial: "model-mismatch", model: this.#exceptionModel(model, runner),
@@ -2917,6 +2955,18 @@ export class AgentManager {
     // after admission. Concrete explicit selections can refuse before queueing;
     // aliases and inherited defaults receive the full post-resolution check below.
     this.assertModelAllowed(model, runner);
+    // Class table: a missing or unknown row refuses before queueing. The row's model/thinking
+    // check runs on the resolved launch target below. The no-inference startup probe has no model.
+    const classPolicyExempt = request.residentStartupProbe === true;
+    if (!classPolicyExempt && this.config.modelPolicy?.classTablePath !== undefined) {
+      await this.admitModelClass(request.policyClass, undefined, undefined, runner, true);
+    }
+    let classAdmission: ModelClassAdmission | undefined;
+    // The exact effort the worker is launched with (the same expression as the launch below).
+    const launchThinking = (): FabricThinking => {
+      const requested = routePin?.effort ?? request.thinking ?? this.config.thinking;
+      return requested && !routePin ? clampThinkingToBounds(requested, thinkingBounds) : requested;
+    };
     // Native Claude cannot demonstrate a non-Claude backend. Pi aliases must
     // resolve before the reason check, even when the alias itself says "claude".
     // Trusted role snapshot: Fabric-created children are task or actor:<name>, never lead.
@@ -3068,6 +3118,11 @@ export class AgentManager {
         if (routeDispatch && admitted.fallback) throw new Error("Model reason policy changed after route admission; no worker started (smarty-dev#2264)");
         applyAdmission(admitted);
         policyWarnings = switchWarnings();
+        // After every substitution (alias, default, inherited, route pin, policy fallback):
+        // the model and effort admitted here are the ones passed to the worker.
+        if (!classPolicyExempt && this.config.modelPolicy?.classTablePath !== undefined) {
+          classAdmission = await this.admitModelClass(request.policyClass, model, launchThinking(), runner);
+        }
         while (this.#releasePaused && !request.residentStartupProbe) await this.#waitForRelease(signal);
         if (this.#closing) throw new Error("Fabric agent manager is closing");
         if (signal?.aborted) throw new Error("Agent launch aborted");
@@ -3231,9 +3286,7 @@ export class AgentManager {
         if (timeoutNote) fs.appendFileSync(logFile, JSON.stringify({ type: "run.timeout_ignored", ts: Date.now(), id, timeoutNote }) + "\n", { mode: 0o600 });
         const requestedThinking = routePin?.effort ?? request.thinking ?? this.config.thinking;
         // A route pin's effort is exact and admitted as such; thinking bounds clamp the rest.
-        const thinking = requestedThinking && !routePin
-          ? clampThinkingToBounds(requestedThinking, thinkingBounds)
-          : requestedThinking;
+        const thinking = launchThinking();
         const clampedFrom = requestedThinking && thinking !== requestedThinking ? requestedThinking : undefined;
         const serializedThinkingBounds = serializeThinkingBounds(thinkingBounds);
         const nice = effectiveAgentNice(this.config.nice ?? 0, request.nice);
@@ -3415,6 +3468,7 @@ export class AgentManager {
             signal,
             timeoutMs,
             ...(policyWarnings.length ? { modelPolicyWarnings: [...policyWarnings] } : {}),
+            ...(classAdmission ? { classAdmission } : {}),
             files: { statusFile, lifecycleFile, logFile },
             prompt,
             ...(clampedFrom ? { requestedThinking: clampedFrom } : {}),
@@ -3507,12 +3561,14 @@ export class AgentManager {
           ...(model ? ["--model", model] : []),
           ...(request.modelReason !== undefined ? ["--model-reason", request.modelReason] : []),
           ...(policyWarnings.length ? ["--model-policy-warnings", JSON.stringify(policyWarnings)] : []),
+          ...(classAdmission ? ["--model-policy-receipt", modelPolicyReceiptPath(runDirectory)] : []),
           ...(thinking ? ["--thinking", thinking] : []),
           ...(serializedThinkingBounds ? ["--thinking-bounds", serializedThinkingBounds] : []),
           "--persist-session",
           String(request.persistSession === true),
           "--model-admission",
-          this.config.modelAdmission ?? "strict",
+          // A class row admits one exact model: the child may not report another one.
+          classAdmission ? "strict" : this.config.modelAdmission ?? "strict",
           ...(this.config.childQuestions === "route" && capabilities.questions
             ? ["--child-questions", String(this.config.childQuestionTimeoutMs ?? DEFAULT_CHILD_QUESTION_TIMEOUT_MS)]
             : []),
@@ -3617,6 +3673,7 @@ export class AgentManager {
         assertAuthorized();
         while (this.#releasePaused && !request.residentStartupProbe) await this.#waitForRelease(signal);
         assertAuthorized();
+        if (classAdmission) writeJsonAtomic(modelPolicyReceiptPath(runDirectory), classAdmission);
         const transport = await this.#launchTransport(adapter, launch, request.residentStartupProbe === true);
         transportLaunchReturned = true;
         const queued = this.#queued.get(id);
@@ -3676,6 +3733,8 @@ export class AgentManager {
           ...(model ? { model } : {}),
           ...(request.modelReason !== undefined ? { modelReason: request.modelReason } : {}),
           ...(policyWarnings.length ? { modelPolicyWarnings: [...policyWarnings] } : {}),
+          ...(request.policyClass !== undefined ? { policyClass: request.policyClass } : {}),
+          ...policyRecordFields(classAdmission),
           ...(thinking ? { thinking } : {}),
           ...(clampedFrom ? { requestedThinking: clampedFrom } : {}),
           ...(routeDispatch ? { routeOutcome: routeDispatch.outcome } : {}),
@@ -4252,6 +4311,7 @@ export class AgentManager {
       timeoutMs: number;
       files: { statusFile: string; lifecycleFile: string; logFile: string };
       modelPolicyWarnings?: string[];
+      classAdmission?: ModelClassAdmission;
       prompt: AgentPromptMetadata;
       requestedThinking?: AgentRunRequest["thinking"];
       branch?: string;
@@ -4273,6 +4333,7 @@ export class AgentManager {
       ...(context.model ? { model: context.model, requestedModel: context.model } : {}),
       ...(launch.request.modelReason !== undefined ? { modelReason: launch.request.modelReason } : {}),
       ...(launch.modelPolicyWarnings?.length ? { warnings: [...launch.modelPolicyWarnings] } : {}),
+      ...policyRecordFields(launch.classAdmission),
       ...(context.thinking ? { thinking: context.thinking } : {}),
       ...(launch.requestedThinking ? { requestedThinking: launch.requestedThinking } : {}),
       ...(context.residency === "durable" ? { residency: "durable" as const } : {}),
@@ -4380,6 +4441,7 @@ export class AgentManager {
       ...(record.model ? { model: record.model } : {}),
       ...(record.modelReason !== undefined ? { modelReason: record.modelReason } : {}),
       ...(record.warnings?.length ? { modelPolicyWarnings: [...record.warnings] } : {}),
+      ...policyRecordFields(record.modelPolicy),
       ...(record.thinking ? { thinking: record.thinking } : {}),
       ...(options.requestedThinking ? { requestedThinking: options.requestedThinking } : {}),
       ...(record.branch ? { branch: record.branch } : {}),
@@ -6984,6 +7046,21 @@ export class AgentManager {
           delete managed.model;
         }
       }
+      // A relaunch is another worker launch: the same class row must still admit this model and
+      // effort now (an expired exception or a changed table refuses the retry or resume).
+      const classAdmission = this.config.modelPolicy?.classTablePath === undefined ||
+        managed.launch.workerArguments.includes("--resident-startup-probe") ? undefined
+        : await this.admitModelClass(managed.policyClass, admission.model ?? managed.model,
+          managed.routePin?.effort ?? managed.thinking ?? record.thinking, managed.runner);
+      if (cancelled()) return false;
+      if (classAdmission) {
+        // The table may have changed since the first attempt: stamp the replacement separately.
+        const receipt = modelPolicyReceiptPath(managed.runDirectory);
+        writeJsonAtomic(receipt, classAdmission);
+        managed.modelPolicy = classAdmission;
+        setWorkerArgument(managed.launch.workerArguments, "model-policy-receipt", receipt);
+        setWorkerArgument(managed.launch.workerArguments, "model-admission", "strict");
+      }
       const attemptKind = resume ? "resume" : "startup-retry";
       const attemptNumber = resume ? managed.resumeAttempts : managed.startupAttempts;
       const supersedeTrace = (file: string): void => {
@@ -8622,6 +8699,7 @@ export class AgentManager {
       ...(managed.residency === "durable" ? { residency: "durable" as const } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
+      ...policyRecordFields(managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),
@@ -8737,6 +8815,7 @@ export class AgentManager {
       ...(budget ? { budget } : {}),
       ...(model ? { model } : {}),
       ...(managed.modelReason !== undefined ? { modelReason: managed.modelReason } : {}),
+      ...policyRecordFields(managed.modelPolicy),
       ...(thinking ? { thinking } : {}),
       ...(managed.requestedThinking ? { requestedThinking: managed.requestedThinking } : {}),
       ...(managed.actorId ? { actorId: managed.actorId } : {}),

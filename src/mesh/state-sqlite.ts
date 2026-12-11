@@ -121,7 +121,8 @@ import { createLockEvents, lockHeldEventThreshold, type LockTimingContext, type 
 import { admitExistingStateRoot, assertGatedFlagDirectory, assertPrivatePath, assertPrivateStateRoot, createStateRoot, filesystemRefusal,
   MeshStateUnsupportedError, openPrivateStateDb } from "./state-gate.js";
 
-import { recordSqliteHolds, sqliteHoldContext, type SqliteBatchHoldTag } from "./sqlite-holds.js";
+import { BRIDGE_NOTIFICATION_FENCE_OPERATION, recordSqliteHolds, sqliteHoldContext, withSqliteFencePhases,
+  type SqliteBatchHoldTag, type StateFenceCallback } from "./sqlite-holds.js";
 
 // The process's lock-event appender (smarty-dev#9290), shared with mesh-lock.ts through its registry.
 const lockEvents = createLockEvents();
@@ -1405,7 +1406,7 @@ export class SqliteStateStore {
    * budget; all retry waits happen outside `.lock`. This fence remains synchronous and zero-wait.
    * `operation` must be synchronous and must not call writers.
    */
-  fenceSync<T>(operation: () => T, timing?: LockTimingContext): T {
+  fenceSync<T>(operation: StateFenceCallback<T>, timing?: LockTimingContext): T {
     this.#assertOpen();
     if (this.#inTransaction) throw new Error("Fabric mesh state callbacks must not call store writers");
     // A caller may hold the fair mesh .lock while fencing an append. Never wait for a competing
@@ -1415,7 +1416,8 @@ export class SqliteStateStore {
     const lockClass: MeshLockClass = timing ? "bridge" : "other";
     let fenceRefusal: MeshLockTimeoutError | undefined;
     this.#db.exec("PRAGMA busy_timeout = 0");
-    sqliteHoldContext(this.#db, "state:fence", performance.now());
+    const notification = timing?.operation === BRIDGE_NOTIFICATION_FENCE_OPERATION;
+    sqliteHoldContext(this.#db, notification ? BRIDGE_NOTIFICATION_FENCE_OPERATION : "state:fence", performance.now());
     try {
       this.#db.exec("BEGIN IMMEDIATE");
     } catch (error) {
@@ -1434,7 +1436,7 @@ export class SqliteStateStore {
     try {
       const meta = this.#meta();
       if (meta.backend !== "sqlite" || meta.epoch !== this.#epoch) throw new MeshStateRetiredError(meta.backend, meta.epoch, this.#epoch);
-      const result = operation();
+      const result = notification ? withSqliteFencePhases(this.#db, operation) : operation();
       if (result !== null && typeof result === "object" && typeof (result as { then?: unknown }).then === "function") {
         throw new Error("Fabric mesh state fences must be synchronous");
       }

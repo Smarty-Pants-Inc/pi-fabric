@@ -33,6 +33,7 @@ import { isMeshIncarnationPending, isMeshSnapshotRetriesExhausted, isMeshLockTim
   MESH_STATE_WAL_CAP_CODE, isMeshStateWalCap } from "../core/atomic-write.js";
 import type { LockTimingContext } from "./commit-stats.js";
 import type { MeshIdentity } from "./event-log.js";
+import type { StateFenceCallback } from "./sqlite-holds.js";
 import { bindPrefixObservation, PrefixObservationCache, type PrefixObservation, type PrefixWitness } from "./prefix-observation.js";
 export type { DeepReadonly, PrefixEntries, PrefixObservation, PrefixWitness } from "./prefix-observation.js";
 import { isMeshStateBackendKind, MESH_STATE_BACKEND_KIND_LIST, type MeshStateBackendKind } from "./state-backend-kinds.js";
@@ -254,7 +255,7 @@ export interface StateBackend {
    * attempt, `operation` on that snapshot, ROLLBACK; a busy write lock throws `MeshStateBusyError`
    * before `operation` runs (nothing happened: retry after releasing `.lock`).
    */
-  withWriteFence<T>(operation: () => T, timing?: LockTimingContext): T;
+  withWriteFence<T>(operation: StateFenceCallback<T>, timing?: LockTimingContext): T;
 
   /**
    * Durability barrier (smarty-dev#9313): resolves once every state commit made before the call, by
@@ -824,11 +825,11 @@ export class SqliteStateBackend implements StateBackend {
     await this.#write((store) => store.confirmWritable(onAcquired));
   }
 
-  withWriteFence<T>(operation: () => T, timing?: LockTimingContext): T {
+  withWriteFence<T>(operation: StateFenceCallback<T>, timing?: LockTimingContext): T {
     const store = this.#read(() => this.#open());
     let entered = false;
     try {
-      return store.fenceSync(() => { entered = true; return operation(); }, timing);
+      return store.fenceSync((mark) => { entered = true; return operation(mark); }, timing);
     } catch (error) {
       if (entered || !(error instanceof MeshLockTimeoutError) || error instanceof MeshStateBusyError) throw error;
       this.#busyTimeouts += 1;

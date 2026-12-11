@@ -8,6 +8,7 @@ import { meshEventsNotDurable } from "./not-durable.js";
 import { FabricIdempotencyKeyReusedError } from "./control-idempotency.js";
 import { readJsonlPage } from "../log-tail.js";
 import { MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
+import type { MarkFencePhase, StateFenceCallback } from "./sqlite-holds.js";
 import { consumeInitialMeshLockAdmission, withInitialMeshLockAcquisition, delay, errorCode, type MeshLock, type MeshStoreContext } from "./mesh-lock.js";
 import type { LockTimingContext } from "./commit-stats.js";
 import { jsonClone } from "./state-file.js";
@@ -101,7 +102,7 @@ export interface MeshPublishInput {
    * append, inside a caller's synchronous fence (the bridge's state write fence), under `.lock`.
    * A fence that throws before running it leaves nothing appended.
    */
-  fence?: <T>(commit: () => T) => T;
+  fence?: <T>(commit: StateFenceCallback<T>) => T;
 }
 
 export interface MeshTailResult {
@@ -1070,10 +1071,12 @@ export class EventLog {
       // Only a new single archived keyed append gets this publish's proof. Recovery above,
       // batch, prior receipts and changed off-lock archive selection retain their defaults.
       let publishNamespace: ReturnType<KeyedPublishPrefix["forArchive"]>;
-      const append = (): { event: MeshEvent; line: string; bytes: number } => {
+      const append = (mark?: MarkFencePhase): { event: MeshEvent; line: string; bytes: number } => {
+        mark?.("append-admit");
         // Unknown admission/data/outbox errors and possible partial appends must never replay.
         consumeInitialMeshLockAdmission(this.root);
         input.admit?.();
+        mark?.("event-prepare");
         const createdAt = Date.now();
         const eventData = stamp ? jsonClone(stamp(createdAt)) : fixedData;
         const counter = this.#readSequenceState();
@@ -1121,10 +1124,13 @@ export class EventLog {
         // One slot per key, including unresolved intents. Admission must fail closed BEFORE
         // reserving a sequence or appending (failed compaction cannot grow pending files).
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
-        if (intentPath && !capacityHeadroom?.allowed && !censusAdmits &&
-            this.#pruneDedupeReceipts(1, counterTrusted) >= this.#maxDedupeReceipts) {
-          throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+        if (intentPath && !capacityHeadroom?.allowed && !censusAdmits) {
+          mark?.("receipt-capacity");
+          if (this.#pruneDedupeReceipts(1, counterTrusted) >= this.#maxDedupeReceipts) {
+            throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+          }
         }
+        mark?.("resident-wake");
         // Match and bound the wake set before touching the live/archive event. Overflow
         // remains a durable pending nudge for the next delivery, never a post-append throw.
         // A failed append can leave only a harmless nudge; actor cursors still own delivery.
@@ -1135,6 +1141,7 @@ export class EventLog {
         // ponytail: the archive's fdatasync (~15 ms on Dev1's NVMe) runs under the lock, so a
         // burst of 160 publishes held other writers up to 1.3 s at 5x the fleet rate. If the
         // lock's held share matters (#816), sync after unlocking so concurrent syncs share a commit.
+        mark?.("sequence-reserve");
         this.#writeSequence(sequence);
         if (process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE) pauseAfterReserveForTest(process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE, sequence);
         let liveOffset = 0;
@@ -1143,7 +1150,11 @@ export class EventLog {
         if (intentPath) {
           // A durable negative lookup exists before the intent. Only begin() can replace it
           // with the synced archive line address, before any live append.
-          archive?.reserveLookup(sequence, publishNamespace?.syncIndexDirectory);
+          if (archive) {
+            mark?.("absent-index");
+            archive.reserveLookup(sequence, publishNamespace?.syncIndexDirectory);
+          }
+          mark?.("receipt-intent");
           // This is the crash fence: the intent is durable before the live append begins.
           writeFileAtomic(intentPath, JSON.stringify({
             dedupeKey: input.dedupeKey!, reservedSequence: sequence, eventId: event.id, liveOffset,
@@ -1152,28 +1163,33 @@ export class EventLog {
         }
         const outbox = this.#outbox;
         if (outbox) {
+          mark?.("outbox-intent");
           writeFileAtomic(path.join(outboxDirectory(this.root, outbox.scope), outboxName(event)), JSON.stringify({
             format: 1, scope: outbox.scope, event, liveOffset, generation: this.#readGeneration(),
             ...(archive ? { archiveDir: archive.dir } : {}),
           } satisfies MeshEventOutboxRow), { durable: true });
         }
-        const pending = archive?.begin({ event, line }, publishNamespace?.syncIndexDirectory);
+        const pending = archive?.begin({ event, line }, publishNamespace?.syncIndexDirectory, mark);
+        mark?.("live-append");
         // Test-only process-death fence: unlike an append exception, no rollback can run.
         if (receiptPath && pending && process.env.PI_FABRIC_TEST_CRASH_AFTER_ARCHIVE_BEGIN === "1") process.kill(process.pid, "SIGKILL");
         try {
           if (batch) batch.appendStarted = true;
           fs.appendFileSync(this.#eventsPath, `${line}\n`, { encoding: "utf8", mode: 0o600 });
         } catch (error) {
-          if (pending) archive!.rollback(pending);
+          if (pending) { mark?.("archive-cutback"); archive!.rollback(pending); }
           throw error;
         }
         // Notify at the actual append boundary, not publish()'s return: a later archive/receipt
         // failure, a partial batch or a throwing transact callback must not strand committed rows.
         // The host callback only schedules off-lock work and must never change commit's outcome.
-        try { outbox?.committed(); } catch { /* durable row is retried by owner maintenance */ }
+        if (outbox) {
+          mark?.("outbox-schedule");
+          try { outbox.committed(); } catch { /* durable row is retried by owner maintenance */ }
+        }
         // This distinct fence leaves the live event complete but the sidecar unconfirmed.
         if (receiptPath && pending && process.env.PI_FABRIC_TEST_CRASH_BEFORE_ARCHIVE_COMMIT === "1") process.kill(process.pid, "SIGKILL");
-        if (pending) archive!.commit(pending);
+        if (pending) archive!.commit(pending, true, mark);
         return { event, line, bytes };
       };
       const { event, bytes } = input.fence ? input.fence(append) : append();

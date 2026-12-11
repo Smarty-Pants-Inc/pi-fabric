@@ -10903,18 +10903,20 @@ export class ActorManager {
       if (transfer && (!items.includes(transfer.item) ||
           this.#settledWindows.get(actorId)?.get(transfer.sourceId) !== transfer.window ||
           transfer.window.pending !== transfer.pending)) throw new Error("Held host event queue transfer no longer matches pending work");
-      // The regular restore still reconstructs its queues. Record placement for offline stop,
-      // where overflow and queued work otherwise share a single persisted items array.
-      const overflowItems = new Set(this.#overflow.get(actorId) ?? []);
-      const parkedItems = new Set([...parked, ...(this.#deferredHandoffs.get(actorId) ?? [])]);
-      const inFlightItems = new Set(this.#inFlightItems(actorId));
-      const placements: Record<string, string> = Object.create(null);
+      // Offline stop reads only durable actors. Keep session checkpoints unchanged when
+      // restore temporarily parks their work before an exact retry or recovery.
+      const placements: Record<string, string> | undefined = actor.residency === "durable" ? Object.create(null) : undefined;
+      const overflowItems = placements && new Set(this.#overflow.get(actorId) ?? []);
+      const parkedItems = placements && new Set([...parked, ...(this.#deferredHandoffs.get(actorId) ?? [])]);
+      const inFlightItems = placements && new Set(this.#inFlightItems(actorId));
       const records = items.flatMap((item) => {
         try {
           const record = this.#queueRecord(actorId, item);
-          const placement = inFlightItems.has(item) ? "in-flight" : overflowItems.has(item) ? "overflow" :
-            parkedItems.has(item) || item.deferredHandoff ? "parked" : "queued";
-          if (placement !== "queued") placements[item.id] = placement;
+          if (placements) {
+            const placement = inFlightItems?.has(item) ? "in-flight" : overflowItems?.has(item) ? "overflow" :
+              parkedItems?.has(item) || item.deferredHandoff ? "parked" : "queued";
+            if (placement !== "queued") placements[item.id] = placement;
+          }
           return [record];
         } catch (error) {
           if (durable) throw error;                         // a security fence cannot omit an activation
@@ -10926,7 +10928,7 @@ export class ActorManager {
       const pendingDeliveryOutcomes = this.#pendingDeliveryOutcomes.get(actorId) ?? [];
       snapshot = {
         format: 1, items: records, latestActivationSequence: actor.latestActivationSequence,
-        ...(Object.keys(placements).length ? { placements } : {}),
+        ...(placements && Object.keys(placements).length ? { placements } : {}),
         ...(pendingDeliveryOutcomes.length ? { pendingDeliveryOutcomes } : {}),
         ...(processedKeys.length ? { processedKeys } : {}),
         ...(natsEventReceipts.length ? { natsEventReceipts } : {}),

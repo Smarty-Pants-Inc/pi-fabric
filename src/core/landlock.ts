@@ -7,6 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { loadedFabricRoot } from "./agent-dir.js";
+import { retainCleanupRoot } from "../agents/worktree-manager.js";
 
 export interface LandlockSettings {
   mode: "off" | "enforce";
@@ -142,8 +143,15 @@ const quiescent = (exported: string, real: string, since: number, groups: Iterab
   return true;
 };
 
+/** The child gets this as its real TMPDIR, so nested run traces can be anywhere in it. */
+const archiveTemp = (dir: string, expected: Pick<fs.BigIntStats, "dev" | "ino" | "uid">): void => {
+  retainCleanupRoot(dir, path.join(path.dirname(dir), ".pi-fabric-trace-archive"), path.basename(dir),
+    "Landlock fallback TMPDIR", undefined, expected);
+  fs.rmSync(`${dir}${LEDGER}`, { force: true });
+};
+
 /**
- * Next-session sweep: bounded, and it applies the same two checks to temps retained by an
+ * Next-session sweep: bounded, and it applies the same custody checks to temps retained by an
  * ended session. A live owner, an unconfirmed launch, or any doubt keeps the directory.
  */
 const sweep = (parent: string, own: string): void => {
@@ -169,8 +177,7 @@ const sweep = (parent: string, own: string): void => {
       if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== BigInt(process.getuid!())
         || String(stat.dev) !== record.dev || String(stat.ino) !== record.ino) continue;
       if (!quiescent(dir, fs.realpathSync(dir), record.since, record.groups.map(Number))) continue;
-      fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(ledger, { force: true });
+      archiveTemp(dir, stat);
     } catch { /* unknown: keep */ }
   }
 };
@@ -275,7 +282,7 @@ export class LandlockBashConfinement {
   #pending = 0;
   /** Process groups of every launched command; release needs each one gone (ESRCH). */
   readonly #groups = new Set<number>();
-  /** A launch whose process group is unknown (escape, foreign operations): never auto-delete. */
+  /** A launch whose process group is unknown (escape, foreign operations): never auto-archive. */
   #unconfirmed = false;
   readonly #since = bootTicks();
   #closed = false;
@@ -315,16 +322,16 @@ export class LandlockBashConfinement {
     }
   }
 
-  /** Release the generated temp only with confirmed quiescence; otherwise retain it. */
+  /** Archive the generated temp only with confirmed quiescence; otherwise retain it. */
   close(): void {
     this.#closed = true;
     this.#release();
   }
 
   /**
-   * S4/F4: cleanup is housekeeping. A failure (e.g. EACCES on a non-writable nested
-   * directory) must never escape into close/settlement or a timer callback, where it
-   * would crash the live Pi process. Retain the directory and its custody ledger.
+   * S4/F4: cleanup is housekeeping. An archive failure must never escape into
+   * close/settlement or a timer callback, where it would crash the live Pi process.
+   * Retain the directory and its custody ledger when the archive move is refused.
    */
   #release(): void {
     try { this.#tryRelease(); }
@@ -336,12 +343,12 @@ export class LandlockBashConfinement {
 
   #tryRelease(): void {
     if (this.#retained || !this.#closed || !this.#ownsTmp || this.#pending > 0) return;
-    // Unknown process-group custody: never delete (the ledger also bars the sweep).
+    // Unknown process-group custody: never move (the ledger also bars the sweep).
     if (this.#unconfirmed) { clearInterval(this.#recheck); this.#recheck = undefined; return; }
-    // Identity discipline for cleanup too: remove only the directory we created.
+    // Identity discipline for cleanup too: archive only the directory we created.
     let stat: fs.BigIntStats | undefined;
     try { stat = fs.lstatSync(this.#tmpdir, { bigint: true }); } catch { /* already gone */ }
-    if (!stat || stat.isSymbolicLink() || stat.dev !== this.#tmpPin.dev || stat.ino !== this.#tmpPin.ino) {
+    if (!stat?.isDirectory() || stat.uid !== BigInt(process.getuid!()) || stat.dev !== this.#tmpPin.dev || stat.ino !== this.#tmpPin.ino) {
       clearInterval(this.#recheck); this.#recheck = undefined; return;
     }
     // A resolved shell is not quiescence: retain until every process group is gone and
@@ -352,11 +359,10 @@ export class LandlockBashConfinement {
       return;
     }
     clearInterval(this.#recheck); this.#recheck = undefined;
-    fs.rmSync(this.#tmpdir, { recursive: true, force: true });
-    fs.rmSync(`${this.#tmpdir}${LEDGER}`, { force: true });
+    archiveTemp(this.#tmpdir, stat);
   }
 
-  /** Settlement ends launch custody; deletion still needs confirmed quiescence. */
+  /** Settlement ends launch custody; archiving still needs confirmed quiescence. */
   #custody<T>(operation: Promise<T>): Promise<T> {
     this.#pending++;
     const settle = (): void => { this.#pending--; this.#release(); };

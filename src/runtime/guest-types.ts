@@ -57,6 +57,8 @@ interface FabricAction {
 interface FabricAgentRequest {
   /** Explicit run-history class; does not opt a non-auto task into routing. */
   routeClass?: string;
+  /** Row of the host's model-policy class table. Required when the host configures that table; ignored otherwise. */
+  policyClass?: string;
   /** Trusted protection snapshot; omitted remains unknown. */
   protected?: boolean;
   /** Deduplicate durable spawns on the same host; reuse for retries within 10 minutes (last 256 results). */
@@ -124,6 +126,8 @@ interface FabricHandoffFacts {
 type FabricHandoffPredicate = (facts: Readonly<FabricHandoffFacts>) => boolean;
 interface FabricHandoffRequest {
   routeClass?: string;
+  /** Row of the host's model-policy class table. Required when the host configures that table. */
+  policyClass?: string;
   protected?: boolean;
   kernel?: FabricKernel | "inherit";
   /** Exact visible provider/id, model id, or configured alias; closest matches are refused. */
@@ -335,6 +339,22 @@ interface FabricAgentHandle {
   routeClass?: string;
   routeClassSource?: "explicit" | "derived";
   protected?: boolean;
+  /** Host-stamped admission against the shared model-policy document. */
+  modelPolicy?: {
+    policyVersion: 1;
+    policySha256: string;
+    class: string;
+    row: {
+      class: string;
+      workload: { id: string; text: string };
+      v1_roles: string[];
+      v2_points: unknown[];
+      allowed: { provider_family: "openai" | "anthropic"; model: string; thinking: "low" | "medium" | "high" | "xhigh" | "max" }[];
+      reviewer_provider_differs_from_writer: boolean;
+      pending?: unknown;
+    };
+    exceptionLink?: string;
+  };
   /** Original spawn brief metadata. task.txt may later contain a continuation. */
   promptSha256?: string;
   promptBytes?: number;
@@ -834,6 +854,8 @@ interface FabricActorRequestBase extends FabricActorBatching {
   deadLetterReplayMaxAgeMs?: number;
   /** Per-activation shadow routing; requires explicit model/thinking. */
   routeClass?: "status-groom";
+  /** Row of the host's model-policy class table for every activation. Required when the host configures that table. */
+  policyClass?: string;
   /** Required clear trusted state; review/security/audit/needs-security-pass must be true. */
   protected?: boolean;
   runner?: FabricAgentRunner;
@@ -960,6 +982,7 @@ interface FabricActorInfo extends FabricActorBatching {
   model?: string;
   thinking?: FabricThinking;
   routeClass?: "status-groom";
+  policyClass?: string;
   protected?: boolean;
   binding?: FabricActorRunBinding & { scope: "session"; sessionId: string; updatedAt?: number };
   projectDefaults?: FabricActorRunBinding & { scope: "project" };
@@ -1188,7 +1211,7 @@ interface FabricAgentsApi {
   spawner(): Promise<{ id: string; kind: "main" | "agent" | "actor"; runId?: string }>;
   sessions(): Promise<FabricParticipantInfo[]>;
   peers(): Promise<FabricPeerInfo[]>;
-  /** Resolve by normalized repository origin and launch-recorded lead id; throws if unresolved or ambiguous. */
+  /** The exact launch-recorded lead, else the caller's own project-agent root; never elected by role. Throws if unresolved. */
   projectAgent(): Promise<FabricParticipantInfo>;
   subscribe(args: {
     from: string;

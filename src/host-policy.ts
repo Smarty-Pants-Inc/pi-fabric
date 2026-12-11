@@ -52,6 +52,8 @@ const validatePolicy = (document: Record<string, unknown>): void => {
   // gated admission without executing the worker or replaying it uncapped.
   if (agents.processMemoryMaxBytes !== undefined && (!Number.isSafeInteger(agents.processMemoryMaxBytes)
     || (agents.processMemoryMaxBytes as number) <= 0)) throw new Error("agents.processMemoryMaxBytes must be a positive safe integer");
+  // agents.modelPolicy.classTablePath is deliberately not validated here: a malformed value stays
+  // "configured" and refuses launches, instead of invalidating this file and dropping the check.
   const requireReason = object(agents.modelPolicy, "agents.modelPolicy").requireReason;
   for (const [name, value] of [["agents.deniedModels", agents.deniedModels], ["agents.modelPolicy.requireReason", requireReason]] as const) {
     if (value !== undefined && (!Array.isArray(value) || value.some(item => typeof item !== "string"))) {

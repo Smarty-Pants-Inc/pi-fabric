@@ -296,21 +296,17 @@ export class FabricProjectAgentUnresolvedError extends Error {
   readonly code = "FABRIC_PROJECT_AGENT_UNRESOLVED";
 }
 
-export class FabricProjectAgentAmbiguousError extends Error {
-  override readonly name = "FabricProjectAgentAmbiguousError";
-  readonly code = "FABRIC_PROJECT_AGENT_AMBIGUOUS";
-}
-
 /**
  * The launch-recorded id is an exact return address, independent of repository. The directory
  * admits live, non-colliding roots; an attributed but bridge-stale mirror cannot lead.
- * Without a binding, elect only same-repository native roots (smarty-dev#2045).
- * Legacy native records retain path matching. Never choose by recency.
+ * Without a binding nothing is elected: a role, a name or a checkout path is a root's own claim,
+ * not authority over another session. Only the caller's own root (selfId) may answer for itself,
+ * when it is this repository's native project-agent.
  */
 export const resolveProjectAgent = <T extends ProjectRoot>(
   allRoots: readonly T[],
   project: string,
-  options: { repository?: string; leadId?: string } = {},
+  options: { repository?: string; leadId?: string; selfId?: string } = {},
 ): T => {
   const eligible = (root: T): boolean => root.interactive !== false &&
     (!root.capabilities || (root.capabilities.includes("steer") && root.capabilities.includes("followUp")));
@@ -338,29 +334,11 @@ export const resolveProjectAgent = <T extends ProjectRoot>(
     return root.remoteHost === undefined &&
       (root.project ?? (root.cwd ? canonical(root.cwd) : undefined)) === project;
   };
-  const roots = allRoots.filter((root) => eligible(root) && sameProject(root));
-  const native = roots.filter((root) => root.remoteHost === undefined);
-  const tagged = native.filter((root) => root.role === "project-agent");
-  const untagged = native.filter((root) =>
-    root.role === undefined && root.project === undefined && root.cwd !== undefined && canonical(root.cwd) === project);
-  const candidates = tagged.length > 0 ? tagged : untagged;
-  if (candidates.length === 0) {
-    if (repository && allRoots.some((root) => eligible(root) && root.remoteHost === undefined &&
-      root.repository && normalizeOrigin(root.repository) !== repository)) {
-      throw new FabricProjectAgentUnresolvedError(
-        `No live project agent for ${project}. No recorded launch lead; live native roots belong to another repository.`,
-      );
-    }
-    const inProject = native.map((root) => `${root.id} (${root.role ?? "no role"})`);
-    throw new FabricProjectAgentUnresolvedError(
-      `No live project agent for ${project}. ` +
-        (inProject.length > 0 ? `Live roots in this project: ${inProject.join(", ")}.` : "No live root is in this project."),
-    );
-  }
-  if (candidates.length > 1) {
-    throw new FabricProjectAgentAmbiguousError(
-      `Ambiguous Fabric project agent for ${project}: ${candidates.map((root) => root.id).sort().join(", ")}. Record the launch lead in SMARTY_LEAD_SESSION or .local/lead.`,
-    );
-  }
-  return candidates[0]!;
+  const own = options.selfId === undefined ? undefined : allRoots.find((root) => root.id === options.selfId);
+  if (own && own.remoteHost === undefined && own.role === "project-agent" && eligible(own) && sameProject(own)) return own;
+  throw new FabricProjectAgentUnresolvedError(
+    `No live project agent for ${project}: no launch lead is recorded, and none is chosen by role, name or directory. ` +
+      "Record the lead's exact session id before this session starts: set SMARTY_LEAD_SESSION=session:<uuid> in its " +
+      "environment, or write session:<uuid> to .local/lead in its checkout. It is read once at start, so restart or reload after recording it.",
+  );
 };

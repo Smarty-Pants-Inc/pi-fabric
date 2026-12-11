@@ -45,6 +45,7 @@ const GUEST_MESH_RETRYABLE_ERROR_NAMES: Readonly<Record<string, string>> = Objec
 // properties or getters. Keep this dependency-free so runtime loading cannot pull in providers.
 const GUEST_FABRIC_ERROR_NAMES: Readonly<Record<string, string>> = Object.freeze({
   FABRIC_MODEL_EXCEPTION_DENIED: "FabricModelExceptionDeniedError",
+  FABRIC_MODEL_CLASS_DENIED: "FabricModelClassDeniedError",
   FABRIC_MESH_HOST_PUBLISH_REQUIRED: "MeshHostPublishError",
   FABRIC_DIRECTORY_UNAVAILABLE: "FabricDirectoryUnavailableError",
   FABRIC_CONTROL_INCARNATION_REQUIRED: "FabricControlIncarnationRequiredError",
@@ -60,7 +61,6 @@ const GUEST_FABRIC_ERROR_NAMES: Readonly<Record<string, string>> = Object.freeze
   FABRIC_PARTICIPANT_NON_INTERACTIVE: "FabricParticipantNonInteractiveError",
   FABRIC_TASK_ESCALATION_TARGET_DENIED: "TaskEscalationTargetError",
   FABRIC_PROJECT_AGENT_UNRESOLVED: "FabricProjectAgentUnresolvedError",
-  FABRIC_PROJECT_AGENT_AMBIGUOUS: "FabricProjectAgentAmbiguousError",
   FABRIC_PROJECT_LEAD_INVALID: "FabricProjectLeadInvalidError",
   FABRIC_AGENT_SPAWN_FORBIDDEN: "AgentSpawnForbiddenError",
   FABRIC_PYTHON_RUNTIME_POLICY: "FabricPythonRuntimePolicyError",

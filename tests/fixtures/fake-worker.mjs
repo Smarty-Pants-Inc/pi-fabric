@@ -27,6 +27,9 @@ function writeStatus(text) {
       routeClassSource: args.get("route-class-source"),
       ...(args.has("protected") ? { protected: args.get("protected") === "true" } : {}) });
   }
+  if (args.has("model-policy-receipt")) {
+    text = JSON.stringify({ ...JSON.parse(text), modelPolicy: JSON.parse(fs.readFileSync(args.get("model-policy-receipt"), "utf8")) });
+  }
   // Optional independent byte receipt for attempt-preservation tests, outside the run tree.
   if (args.has("status-evidence")) fs.writeFileSync(args.get("status-evidence"), text);
   const temporary = `${statusFile}.${process.pid}.${++statusWrites}.tmp`;

@@ -395,6 +395,7 @@ const actorRequest = (
     ...(activationFilter ? { activationFilter } : {}),
     ...(deadLetterReplayMaxAgeMs !== undefined ? { deadLetterReplayMaxAgeMs } : {}),
     ...(args.routeClass !== undefined ? { routeClass: args.routeClass as "status-groom" } : {}),
+    ...(typeof args.policyClass === "string" ? { policyClass: args.policyClass } : {}),
     ...(typeof args.protected === "boolean" ? { protected: args.protected } : {}),
     ...(typeof args.idempotencyKey === "string" ? { idempotencyKey: args.idempotencyKey } : {}),
     ...(slotClaim ? { slotClaim } : {}),
@@ -1238,7 +1239,8 @@ export class AgentsProvider implements FabricProvider {
         const repository = repositoryOf(project);
         return resolveProjectAgent(roots, project, {
           ...(repository ? { repository } : {}),
-          ...(this.#projectLeadId ? { leadId: this.#projectLeadId } : {}),
+          // No recorded lead: only this caller's own root may answer, never one chosen by its label.
+          ...(this.#projectLeadId ? { leadId: this.#projectLeadId } : { selfId: this.participants.self().rootId }),
         });
       }
       case "subscribe": {
@@ -1467,6 +1469,18 @@ export class AgentsProvider implements FabricProvider {
         const request = args.scope === "global" ? admitted
           : await this.#routeCreationDefault("actor", args, admitted, context);
         if (args.scope === "global") {
+          // A global template doesn't launch a worker, but create still requires a
+          // named row and checks any resolved binding before committing the template.
+          if (this.manager.config.modelPolicy?.classTablePath !== undefined) {
+            const runner = request.runner ?? this.manager.config.runner;
+            const model = request.model ?? this.manager.defaultModel(runner);
+            await this.manager.admitModelClass(request.policyClass, undefined, undefined, runner, true);
+            if (model) {
+              const admittedModel = await this.manager.prepareModelForAdmission(model, runner, undefined, false, context.signal);
+              await this.manager.admitModelClass(request.policyClass, admittedModel,
+                request.thinking ?? this.manager.config.thinking, runner);
+            }
+          }
           checkCommit();
           const { instructionsFile: _file, sha256: _digest, ...base } = request;
           const instructions = resolveActorInstructions(request, this.manager.config.instructionsRoot);

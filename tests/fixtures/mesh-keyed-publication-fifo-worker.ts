@@ -18,8 +18,8 @@ const receiptDirectory = path.join(root, "event-receipts");
 const receiptReads: number[] = [];
 let receiptReadsUnderOwnLock = 0;
 
-// The keyed path's names-only capacity observation must stay outside this process's canonical
-// lock. Keep the real filesystem call and record the live owner at each receipt-directory read.
+// Keep the real filesystem call and distinguish off-lock capacity observations from listings
+// under this process's canonical lock.
 const runtimeFs = fs as unknown as { readdirSync: (...args: unknown[]) => unknown };
 const originalReaddir = fs.readdirSync;
 runtimeFs.readdirSync = (target: unknown, ...args: unknown[]): unknown => {

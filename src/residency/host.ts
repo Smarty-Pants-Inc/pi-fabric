@@ -65,7 +65,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeJsonAtomic } from "../core/atomic-write.js";
-import { FabricModelDeniedError } from "../core/model-policy.js";
+import { FabricModelClassDeniedError, FabricModelDeniedError } from "../core/model-policy.js";
 import { normalizeModelAliases, type FabricModelCandidate } from "../core/model-resolution.js";
 import { resolvePiModel, resolvePiRoutePin, type PiModelRegistryView } from "../core/model-refresh.js";
 import { ShadowRouteOwner } from "../agents/model-route-owner.js";
@@ -3238,6 +3238,7 @@ export class ResidentHost {
         ...(error instanceof FabricModelDeniedError ? {
           errorCode: error.code, modelDenied: { model: error.model, ...(error.replacement ? { replacement: error.replacement } : {}) },
         } : {}),
+        ...(error instanceof FabricModelClassDeniedError ? { errorCode: error.code, modelClassDenied: { denial: error.denial } } : {}),
         ...slotFailure,
         ...cleanupFailure,
         completedAt: Date.now(),

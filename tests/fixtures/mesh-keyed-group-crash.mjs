@@ -33,8 +33,8 @@ let after = ""; // the last counted step, for the barrier that follows it
 // `.lock` was taken (the owner record is written at acquisition, before the hold's work).
 let members = 0, admittedAfterMs;
 const die = at => {
-  // Raw evidence, outside the fixture directory: the parent test keeps it when the case fails.
-  fs.writeFileSync(traceFile, JSON.stringify({ cut, at, members, admittedAfterMs, trace }));
+  // Write raw evidence directly into the retained trace directory before killing the child.
+  fs.writeFileSync(traceFile, JSON.stringify({ cut, at, members, admittedAfterMs, trace }), { flag: "wx" });
   process.kill(process.pid, "SIGKILL");
   throw new Error("SIGKILL unexpectedly returned");
 };

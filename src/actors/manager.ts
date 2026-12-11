@@ -85,6 +85,7 @@ import { evaluateActorValidWhile, validateActorValidWhile } from "./predicate.js
 import { ActorRecords, normalizeActorRecords, type FabricActorRecordsOptions } from "./records.js";
 import { ActorBindingStore } from "./binding-store.js";
 import { ActorRegistryStore, ActorRegistryUpdateVetoedError } from "./registry-store.js";
+import { commitStoppedQueue, prepareStoppedQueue, STOP_ARCHIVE_NAME, STOP_RECORDS_NAME, type StoppedQueueLine as ArchiveLine, type StoppedQueueEntry, type StopRecord } from "./stopped-queue.js";
 import { ActorSlotCreateUncertainError, slotAdmissionFor } from "./slot-admission.js";
 import { ActorSlotRecovery } from "./slot-recovery.js";
 import { ActorSlotClaimRefusedError } from "./slot-authority.js";
@@ -837,13 +838,7 @@ type ActorDeadLetter = { at: number; source: string; event: MeshEvent; coalesced
  * the call's first spill; each accepted spill then adds to the running count and byte size, so no spill re-reads the file.
  */
 type RequeueSpillBudget = { count?: number; bytes?: number; tornTail?: boolean };
-/** A stop archive's file name in <actor dir>/stopped-queues/ (smarty-dev#16416). */
-const STOP_ARCHIVE_NAME = /^[0-9TZ]+-[0-9a-f]{12}\.jsonl$/;
-/** One line of a stop archive (smarty-dev#16416; in-flight and settled: pi-fabric#1572 round 3). */
-type StoppedQueueLine =
-  | { format: 1; kind: "header"; actorId: string; actorName: string; rootId: string; stoppedAt: number; counts: FabricActorQueueCounts }
-  | { kind: "in-flight" | "queued" | "overflow" | "parked" | "settled"; item: Record<string, unknown> }
-  | { kind: "dead-letter"; entry?: ActorDeadLetter; raw?: string };
+type StoppedQueueLine = ArchiveLine<ActorDeadLetter>;
 /** A line's outcome in an archive's requeue ledger, <archive>.requeued.jsonl (smarty-dev#16416; skipped: pi-fabric#1572 round 7). */
 type RequeueLedgerOutcome = "requeued" | "filtered" | "superseded" | "skipped" | "notQueued";
 /**
@@ -851,14 +846,7 @@ type RequeueLedgerOutcome = "requeued" | "filtered" | "superseded" | "skipped" |
  * queued, a newer queued item covers it, or it is a caller's ask that is never fed again. A filtered item is not.
  */
 const RESOLVED_REQUEUE_OUTCOMES: ReadonlySet<unknown> = new Set<RequeueLedgerOutcome>(["requeued", "superseded", "skipped"]);
-/**
- * pi-fabric#1572 round 3: the stop records next to the archives, in <actor dir>/stopped-queues/. The manager appends
- * one per archive, with the same path and sha256 as the MOVED-TO message; a removal moves it to session-archive/
- * with the archives, where it authenticates a same-name successor's requeueArchived.
- */
-const STOP_RECORDS_NAME = "moved-to.jsonl";
-type StopRecord = { format: 1; kind: "MOVED-TO"; archive: string; sha256: string; actorId: string; actorName: string; rootId: string;
-  project?: string; stoppedAt: number; counts: FabricActorQueueCounts };
+
 /** <meshRoot>/session-archive/<rootId>/<actorId>.recoverable-<stamp>/, where a removal keeps an actor's recoverable work. */
 const RECOVERABLE_DIR_NAME = /^(.+)\.recoverable-[0-9TZ]+$/;
 
@@ -4175,17 +4163,14 @@ export class ActorManager {
     if (!inFlightOnly) try { deadLetterText = fs.readFileSync(this.#deadLetterFile(actor.id), "utf8"); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const deadLetters: StoppedQueueLine[] = deadLetterText.split("\n").filter(Boolean).map((line) => {
+    const deadLetters: StoppedQueueEntry[] = deadLetterText.split("\n").filter(Boolean).map((line) => {
       try { return { kind: "dead-letter", entry: JSON.parse(line) as ActorDeadLetter }; } catch { return { kind: "dead-letter", raw: line }; }
     });
-    const counts: FabricActorQueueCounts = { queued: queued.length, parked: parked.length, overflow: overflow.length, deadLetter: deadLetters.length,
-      inFlight: inFlight.length, settled: settled.length };
     const stoppedAt = Date.now();
-    const lines: StoppedQueueLine[] = [
-      { format: 1, kind: "header", actorId: actor.id, actorName: actor.name, rootId: actor.rootId, stoppedAt, counts },
-      ...sections.flatMap(([kind, items]) => items.map((item): StoppedQueueLine => ({ kind, item: this.#archiveRecord(actor.id, item) }))),
+    const lines: StoppedQueueEntry[] = [
+      ...sections.flatMap(([kind, items]) => items.map((item): StoppedQueueEntry => ({ kind, item: this.#archiveRecord(actor.id, item) }))),
       // A pending settled window holds an accepted agent_settled event the stop would cancel before it is queued.
-      ...settled.map(({ sourceId, pending }): StoppedQueueLine => {
+      ...settled.map(({ sourceId, pending }): StoppedQueueEntry => {
         const item = { id: pending.deliveryId ?? randomUUID(), source: "host:agent_settled", payload: pending.payload, createdAt: pending.observedAt,
           ...(pending.images.length ? { images: pending.images } : {}), settledWindow: { sourceId, sourceRootId: pending.sourceRootId } };
         try { return { kind: "settled", item: JSON.parse(JSON.stringify(item)) as Record<string, unknown> }; } catch {
@@ -4194,20 +4179,9 @@ export class ActorManager {
       }),
       ...deadLetters,
     ];
-    const text = lines.map((line) => `${JSON.stringify(line)}\n`).join("");
-    const sha256 = createHash("sha256").update(text).digest("hex");
-    const directory = this.#stoppedQueueDirectory(actor.id);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const archive = path.join(directory, `${new Date(stoppedAt).toISOString().replace(/[-:.]/g, "")}-${sha256.slice(0, 12)}.jsonl`);
-    const fd = fs.openSync(archive, "wx", 0o600);                 // never overwrite an earlier archive
-    try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    const stoppedQueue: FabricActorStoppedQueue = { archive, sha256, counts };
-    const record: StopRecord = { format: 1, kind: "MOVED-TO", archive, sha256, actorId: actor.id, actorName: actor.name, rootId: actor.rootId,
-      ...(actor.project !== undefined ? { project: actor.project } : {}), stoppedAt, counts };
-    const records = fs.openSync(path.join(directory, STOP_RECORDS_NAME), "a", 0o600);
-    try { fs.writeSync(records, `${JSON.stringify(record)}\n`); fs.fsyncSync(records); } finally { fs.closeSync(records); }
-    syncDirectoryChain(directory);
-    return { stoppedQueue, deadLetters: deadLetters.length > 0, stoppedAt };
+    const prepared = prepareStoppedQueue(this.#stoppedQueueDirectory(actor.id), actor, stoppedAt, lines);
+    commitStoppedQueue(prepared);
+    return { stoppedQueue: prepared.stoppedQueue, deadLetters: deadLetters.length > 0, stoppedAt };
   }
 
   /**
@@ -10929,9 +10903,19 @@ export class ActorManager {
       if (transfer && (!items.includes(transfer.item) ||
           this.#settledWindows.get(actorId)?.get(transfer.sourceId) !== transfer.window ||
           transfer.window.pending !== transfer.pending)) throw new Error("Held host event queue transfer no longer matches pending work");
+      // The regular restore still reconstructs its queues. Record placement for offline stop,
+      // where overflow and queued work otherwise share a single persisted items array.
+      const overflowItems = new Set(this.#overflow.get(actorId) ?? []);
+      const parkedItems = new Set([...parked, ...(this.#deferredHandoffs.get(actorId) ?? [])]);
+      const inFlightItems = new Set(this.#inFlightItems(actorId));
+      const placements: Record<string, string> = Object.create(null);
       const records = items.flatMap((item) => {
         try {
-          return [this.#queueRecord(actorId, item)];
+          const record = this.#queueRecord(actorId, item);
+          const placement = inFlightItems.has(item) ? "in-flight" : overflowItems.has(item) ? "overflow" :
+            parkedItems.has(item) || item.deferredHandoff ? "parked" : "queued";
+          if (placement !== "queued") placements[item.id] = placement;
+          return [record];
         } catch (error) {
           if (durable) throw error;                         // a security fence cannot omit an activation
           return [];
@@ -10942,6 +10926,7 @@ export class ActorManager {
       const pendingDeliveryOutcomes = this.#pendingDeliveryOutcomes.get(actorId) ?? [];
       snapshot = {
         format: 1, items: records, latestActivationSequence: actor.latestActivationSequence,
+        ...(Object.keys(placements).length ? { placements } : {}),
         ...(pendingDeliveryOutcomes.length ? { pendingDeliveryOutcomes } : {}),
         ...(processedKeys.length ? { processedKeys } : {}),
         ...(natsEventReceipts.length ? { natsEventReceipts } : {}),

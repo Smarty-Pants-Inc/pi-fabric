@@ -56,7 +56,7 @@ interface ResidentHostLaunchContext {
   attempt?: { id: string; kind: "target" | "fallback" };
 }
 import { lockFile, FileLockBusy } from "./file-lock.js";
-import { assertNoWatchdogCustody } from "./watchdog-custody.js";
+import { assertNoOfflineStopPending, assertNoWatchdogCustody } from "./watchdog-custody.js";
 import { readResidentOperatorEvidence, assertResidentOperatorConfirmed, assertRootParticipantQuiet } from "./operator-safety.js";
 import { closeWithActors } from "../actors/close-order.js";
 import { residentProcessWorkPending, subscribeResidentProcessWork } from "./process-work.js";
@@ -945,6 +945,7 @@ export class ResidentHost {
           admissionFd = await lockFile(path.join(this.config.residencyRoot, "handover.lock"), 0, process.platform === "linux");
         }
         assertNoWatchdogCustody(this.config.residencyRoot);
+        assertNoOfflineStopPending(this.config.residencyRoot);
       } finally { if (admissionFd !== undefined) fs.closeSync(admissionFd); }
       // Archived runs are read on demand, never walked before the host lease is up.
       // The streaming request collector replays pending full archives before

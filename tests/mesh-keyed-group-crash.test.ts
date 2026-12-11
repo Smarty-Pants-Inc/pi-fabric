@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFailed } from "vitest";
 import { MeshStore, type MeshEvent, type MeshIdentity } from "../src/mesh/store.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
 import { KEYED_GROUP_MAX_ADMIT_MS } from "../src/mesh/event-log.js";
@@ -15,11 +15,27 @@ import { KEYED_GROUP_MAX_ADMIT_MS } from "../src/mesh/event-log.js";
 // cut and the expected state follow the members it admitted. A fresh store then retries every key: each
 // is exactly once, an event that went live keeps its identity, an abandoned reservation stays a gap.
 // Process death keeps the page cache: replay, not power loss.
+// Raw evidence: the child writes each case's trace (every boundary it passed, where it died, the hold's
+// members) outside the case's disposable fixture directory, in this run's temporary root. Teardown removes
+// that root, so a failed case writes a copy into a new directory beside the root (exclusive creates only:
+// nothing there is replaced or deleted). PI_FABRIC_KEYED_GROUP_CRASH_EVIDENCE=<directory> keeps every
+// case's trace, in a new directory below that one.
 const roots: string[] = [];
+const keepEvery = process.env.PI_FABRIC_KEYED_GROUP_CRASH_EVIDENCE;
+let traces = "", kept: string | undefined;
+const keep = (trace: string): void => {
+  if (!fs.existsSync(trace)) return;
+  if (!kept) {
+    const base = keepEvery ? path.resolve(keepEvery) : path.dirname(os.tmpdir());
+    fs.mkdirSync(base, { recursive: true });
+    kept = fs.mkdtempSync(path.join(base, "keyed-group-crash-traces-"));
+  }
+  fs.writeFileSync(path.join(kept, path.basename(trace)), fs.readFileSync(trace), { flag: "wx" });
+};
 const from: MeshIdentity = { id: "session:group-crash", name: "group-crash", kind: "main" };
 const fixture = path.resolve("tests/fixtures/mesh-keyed-group-crash.mjs");
-const run = async (root: string, packets: object[], cut: string) => {
-  const child = spawn(process.execPath, [fixture, root, JSON.stringify(packets), cut], { stdio: ["ignore", "ignore", "pipe"] });
+const run = async (root: string, packets: object[], cut: string, trace: string) => {
+  const child = spawn(process.execPath, [fixture, root, JSON.stringify(packets), cut, trace], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.on("data", bytes => { stderr += String(bytes); });
   const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -33,10 +49,12 @@ const receipt = (root: string, key: string, suffix = ".json") =>
 const liveEvents = (root: string): MeshEvent[] =>
   fs.readFileSync(path.join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as MeshEvent);
 
+beforeAll(() => { traces = fs.mkdtempSync(path.join(os.tmpdir(), "keyed-group-crash-traces-")); });
 afterEach(() => {
-  // Every deletion is a freshly allocated private directory owned by this test.
+  // Every deletion is a freshly allocated private directory owned by this test (never a trace).
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
+afterAll(() => { if (kept) console.warn(`keyed group crash traces kept in ${kept}`); });
 
 const cuts = ["anchor-renamed", "anchor-barrier", "intent-renamed", "intent-barrier", "address-1-renamed", "address-1-barrier",
   "first-live", "last-live", "live-barrier", "receipt-renamed", "receipt-barrier", "unlinked", "unlink-barrier"] as const;
@@ -66,9 +84,11 @@ describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at ea
     await new Promise(resolve => setTimeout(resolve, 250)); // Warm and settled.
     const packets = Array.from({ length: k }, (_, index) => ({ topic: "mesh.group", from, dedupeKey: `kill-${cut}-${index}`, text: `event ${index}` }));
 
-    const crashed = await run(root, packets, cut);
+    const trace = path.join(traces, `group-${k}-${cut}.json`);
+    onTestFailed(() => keep(trace));
+    const crashed = await run(root, packets, cut, trace);
     expect(crashed, crashed.stderr).toMatchObject({ code: null, signal: "SIGKILL" });
-    const record = JSON.parse(fs.readFileSync(path.join(base, "cut.json"), "utf8")) as { cut: string; members: number; admittedAfterMs?: number };
+    const record = JSON.parse(fs.readFileSync(trace, "utf8")) as { cut: string; members: number; admittedAfterMs?: number };
     expect(record.cut).toBe(cut);
     // The first hold admitted m of the k queued publishes (k is within the count cap): all of them, unless
     // its admission ran past the time cap.
@@ -134,5 +154,6 @@ describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at ea
     expect(archive.pending()).toBeUndefined();
     expect(other.sequence).toBe(Math.max(...events.map(event => event.sequence)));
     restarted.closeState();
+    if (keepEvery) keep(trace);
   }, 40_000);
 });

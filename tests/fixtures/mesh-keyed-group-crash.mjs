@@ -1,16 +1,16 @@
 // Real isolated keyed publishers that queue behind a held `.lock` and commit in group holds, SIGKILLed
 // at one named stage boundary of the FIRST group hold. That hold admits all k queued publishes unless
 // its admission runs past KEYED_GROUP_MAX_ADMIT_MS (a loaded host); the cut is counted over the members
-// it admitted, which cut.json reports with how long admission ran. Loaded from source; it only touches
-// the private fixture directory its parent test made. No network or live mesh. Process death keeps the
-// page cache: this is not a power cut.
-// argv: <mesh root> <packets json array> <cut>
+// it admitted, which the trace file reports with how long admission ran. Loaded from source; it only
+// touches the private fixture directory its parent test made and the trace file it names. No network or
+// live mesh. Process death keeps the page cache: this is not a power cut.
+// argv: <mesh root> <packets json array> <cut> <trace file>
 import fs from "node:fs";
 import path from "node:path";
 import { createJiti } from "jiti";
 
-const [root, packetsJson, cut] = process.argv.slice(2);
-if (!root || !path.isAbsolute(root) || !packetsJson || !cut) throw new Error("invalid fixture arguments");
+const [root, packetsJson, cut, traceFile] = process.argv.slice(2);
+if (!root || !path.isAbsolute(root) || !packetsJson || !cut || !traceFile || !path.isAbsolute(traceFile)) throw new Error("invalid fixture arguments");
 const packets = JSON.parse(packetsJson);
 const k = packets.length;
 const jiti = createJiti(import.meta.url);
@@ -33,8 +33,8 @@ let after = ""; // the last counted step, for the barrier that follows it
 // `.lock` was taken (the owner record is written at acquisition, before the hold's work).
 let members = 0, admittedAfterMs;
 const die = at => {
-  // Evidence only, beside (not inside) the mesh root and archive.
-  fs.writeFileSync(path.join(path.dirname(root), "cut.json"), JSON.stringify({ cut, at, members, admittedAfterMs, trace }));
+  // Raw evidence, outside the fixture directory: the parent test keeps it when the case fails.
+  fs.writeFileSync(traceFile, JSON.stringify({ cut, at, members, admittedAfterMs, trace }));
   process.kill(process.pid, "SIGKILL");
   throw new Error("SIGKILL unexpectedly returned");
 };

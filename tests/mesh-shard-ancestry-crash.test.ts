@@ -3,9 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
+import { createCrashEvidenceDirectory } from "./helpers/crash-evidence.js";
 
 // Keep reason: data safety. A real keyed publisher is SIGKILLed at each point around the archive
 // sequence-index barriers whose ancestry a warm publish now pays before `.lock` (the off-lock shard
@@ -25,8 +26,8 @@ const prefixCapable = (directory: string): boolean => {
       [...fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8").matchAll(/^mnt_id:\s*(\d+)\s*$/gm)].length === 1;
   } catch { return false; } finally { fs.closeSync(fd); }
 };
-const run = async (root: string, packet: object, cut: string) => {
-  const child = spawn(process.execPath, [fixture, root, JSON.stringify(packet), cut], { stdio: ["ignore", "ignore", "pipe"] });
+const run = async (root: string, packet: object, cut: string, traceFile: string) => {
+  const child = spawn(process.execPath, [fixture, root, JSON.stringify(packet), cut, traceFile], { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.on("data", bytes => { stderr += String(bytes); });
   const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -47,6 +48,11 @@ afterEach(() => {
 const capable = prefixCapable(os.tmpdir());
 const cuts = ["preparing", "prepared", "rename-1", "leaf-1", "rename-2", "leaf-2", "before-live"] as const;
 describe.skipIf(process.platform === "win32")("keyed publish shard ancestry: SIGKILL at each barrier point, fresh retry", () => {
+  let traces: string;
+  beforeAll(() => {
+    traces = createCrashEvidenceDirectory("shard-ancestry", "PI_TEST_SHARD_ANCESTRY_CRASH_EVIDENCE");
+  });
+
   it.each(cuts.filter(cut => capable || !cut.startsWith("prep")))("%s", async cut => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "shard-ancestry-crash-"))); roots.push(base);
     // The live hub's layout: mesh root and archive are siblings below one common directory.
@@ -61,9 +67,11 @@ describe.skipIf(process.platform === "win32")("keyed publish shard ancestry: SIG
     const leaf = path.join(archiveDir, "sequence-index", "0"), index = path.join(leaf, "2.json");
     const packet = { topic: "mesh.shard", from, dedupeKey: `kill-${cut}`, text: "once" };
 
-    const crashed = await run(root, packet, cut);
+    // Keep every attempt, including a test retry at the same cut.
+    const traceFile = path.join(fs.mkdtempSync(path.join(traces, `${cut}-`)), "cut.json");
+    const crashed = await run(root, packet, cut, traceFile);
     expect(crashed, crashed.stderr).toMatchObject({ code: null, signal: "SIGKILL" });
-    const trace = JSON.parse(fs.readFileSync(path.join(base, "cut.json"), "utf8")) as { cut: string; at: string; common: string; trace: string[] };
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8")) as { cut: string; at: string; common: string; trace: string[] };
     expect(trace.cut).toBe(cut);
     expect(trace.common).toBe(base);
 

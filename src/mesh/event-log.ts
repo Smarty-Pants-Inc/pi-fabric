@@ -3,12 +3,12 @@ import type { FabricMessageSender } from "../protocol.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { writeFileAtomic, syncPathNamespace, requireNamespaceBarrier, syncPathNamespaceDurable, namespaceKey } from "../core/atomic-write.js";
+import { writeFileAtomic, syncPathNamespace, requireNamespaceBarrier, syncPathNamespaceDurable, namespaceKey, syncDirectoryChain } from "../core/atomic-write.js";
 import { meshEventsNotDurable } from "./not-durable.js";
 import { FabricIdempotencyKeyReusedError } from "./control-idempotency.js";
 import { readJsonlPage } from "../log-tail.js";
-import { MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
-import { consumeInitialMeshLockAdmission, withInitialMeshLockAcquisition, delay, errorCode, type MeshLock, type MeshStoreContext } from "./mesh-lock.js";
+import { MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, MESH_ARCHIVE_CONFIG, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
+import { consumeInitialMeshLockAdmission, initialMeshLockAdmissionActive, withInitialMeshLockAcquisition, delay, errorCode, type MeshLock, type MeshStoreContext } from "./mesh-lock.js";
 import type { LockTimingContext } from "./commit-stats.js";
 import { jsonClone } from "./state-file.js";
 import { RecoveryReader, type RecoveryHint, type RecoveryReadCost } from "./recovery-reader.js";
@@ -23,6 +23,12 @@ import { prepareKeyedPublishNamespace, prepareReceiptNamespace, receiptDirectory
 // be preempted. SQLite ownership fences already release per event; these cap the outer .lock.
 export const BRIDGE_BATCH_MAX_EVENTS = 32;
 export const BRIDGE_BATCH_MAX_MS = 50;
+
+// Keyed group commit: the fairness cap on one hold. At most this many queued keyed publishes join
+// one hold, and no further one is admitted once admission has run this long. Each event still pays
+// its own file barriers, so the cap bounds how long other processes wait for `.lock`.
+export const KEYED_GROUP_MAX_EVENTS = 8;
+export const KEYED_GROUP_MAX_ADMIT_MS = 250;
 
 export interface MeshIdentity {
   id: string;
@@ -205,6 +211,69 @@ interface AfterUnlock {
   namespace?: ReceiptNamespace | undefined;
 }
 
+/**
+ * A keyed append's stage boundaries (group commit). Alone, a commit runs straight through them with
+ * each barrier paid in place. In a group the driver stops every member at each boundary and pays the
+ * directory barrier the stage owes ONCE for all of them, before any member starts the next stage:
+ *   anchor   negative index entries renamed; next: their shard barrier, then the intents
+ *   intent   intents renamed; next: the `event-receipts` barrier (the crash fence), then the archive
+ *   appended archived, address durable, live line appended and archive committed; next: one live barrier
+ *   receipt  receipt renamed; next: the `event-receipts` barrier, then the intent unlink
+ *   unlinked intent unlinked; next: the `event-receipts` barrier
+ */
+type KeyedStage =
+  | { stage: "anchor"; bytes: number }
+  | { stage: "intent" }
+  | { stage: "appended"; live: LiveNamespaceBarrier | undefined }
+  | { stage: "receipt" }
+  | { stage: "unlinked" };
+/** A commit's steps. A group passes each member its planned live offset when it resumes from `anchor`. */
+type CommitSteps<T> = Generator<KeyedStage, T, number | undefined>;
+
+/** Runs a commit straight through, every barrier paid in place: the ungrouped publish path. */
+const runSteps = <T>(steps: CommitSteps<T>): T => {
+  for (let next = steps.next(); ; next = steps.next()) if (next.done) return next.value;
+};
+
+/** A keyed publish waiting for, or committed by, a group hold (see EventLog.#commitGroup). */
+interface KeyedGroupMember {
+  input: MeshPublishInput;
+  after: AfterUnlock;
+  start: () => CommitSteps<MeshEvent>;
+  steps?: CommitSteps<MeshEvent>;
+  at?: KeyedStage["stage"] | undefined;
+  /** The live line's bytes (with its newline), known once the member reaches `anchor`. */
+  bytes: number;
+  live?: LiveNamespaceBarrier | undefined;
+  deadline: number;
+  outcome?: { event: MeshEvent } | { error: unknown };
+  lead: boolean;
+  turn: Promise<void>;
+  wake: () => void;
+}
+
+/** One group hold's shared state. Members record the directory barriers they owe in a stage; the
+ * driver pays each directory once, and a failed barrier fails exactly the members that owed it. */
+interface KeyedGroup {
+  prefixScope?: KeyedPublishPrefix | undefined;
+  prefixArchiveDir?: string | undefined;
+  /** Members admitted in this hold whose intents are not written yet (capacity counting). */
+  uncounted: number;
+  current?: KeyedGroupMember | undefined;
+  owed: Map<string, { pay: () => void; members: Set<KeyedGroupMember> }>;
+}
+
+/** Thrown to a member that a failure earlier in its group's archive stage left unappended: its
+ * planned live offset no longer holds, so it settles its own intent and starts again. */
+class KeyedGroupRetry extends Error {
+  constructor(cause: unknown) { super("Keyed group member is retried after an earlier member failed", { cause }); }
+}
+
+/** Linux only, and off with PI_FABRIC_KEYED_GROUP_COMMIT=0 (or off/false/no): every keyed publish
+ * then commits alone, exactly as before. */
+const keyedGroupCommitEnabled = (): boolean => process.platform === "linux" &&
+  !["0", "off", "false", "no"].includes((process.env.PI_FABRIC_KEYED_GROUP_COMMIT ?? "").trim().toLowerCase());
+
 /** The kernel's boot id, or undefined: never an estimate (two boots must never share a census). Without
  * it no census is read or written, and every new key takes the locked listing. */
 const dedupeCensusBootId = (): string | undefined => {
@@ -303,6 +372,10 @@ export class EventLog {
   #oldestLive: { identity: string; sequence: number | undefined } | undefined;
   #preparedLiveCatchUp: PreparedLiveCatchUp | undefined;
   #outbox: { scope: string; committed: () => void; validate?: (event: MeshEvent) => void } | undefined;
+  /** Keyed publishes of this store waiting for a group hold, oldest first; the head leads the next one. */
+  readonly #groupQueue: KeyedGroupMember[] = [];
+  #groupLeading = false;
+  readonly #group: KeyedGroup = { uncounted: 0, owed: new Map() };
 
   /** Host-only. Configure before opening any producers; detaching the transport never discards rows. */
   enableOutbox(scope: string, committed: () => void, validate?: (event: MeshEvent) => void): void {
@@ -922,8 +995,12 @@ export class EventLog {
     } catch { /* Admission then lists again. */ }
   }
 
+  /** `group`: the commit is a member of a keyed group hold (#commitGroup). It stops at each stage
+   * boundary and records the directory barriers it owes instead of paying them; the group pays each
+   * once. The group, not this member, prepared the archive shard ancestry before `.lock`. */
   #preparePublish(input: MeshPublishInput, batch?: { appendStarted: boolean; bytes: number }, after?: AfterUnlock, prefixScope?: KeyedPublishPrefix,
-    capacityHeadroom?: DedupeCapacityHeadroom): () => MeshEvent {
+    capacityHeadroom?: DedupeCapacityHeadroom, group?: KeyedGroup): () => CommitSteps<MeshEvent> {
+    if (group && (input.fence || !input.dedupeKey || batch || prefixScope)) throw new Error("Only an unfenced keyed publish can join a group commit");
     this.#validateTopic(input.topic);
     if (input.to !== undefined && !input.to.trim()) throw new Error("Mesh recipient is empty");
     if (input.dedupeFingerprint !== undefined &&
@@ -1008,7 +1085,15 @@ export class EventLog {
       }).slice(1, -1)}`;
       encoded = { key, fields, verification, bytes: Buffer.byteLength(key + fields, "utf8"), chars: key.length + fields.length };
     }
-    return () => {
+    // A group member owes each directory barrier to its group: the recorder replaces the barrier
+    // the ungrouped path pays in place, and the group later pays exactly that barrier once.
+    const owe = <A extends unknown[]>(pay: (directory: string, ...rest: A) => void) => (directory: string, ...rest: A): void => {
+      const member = group!.current!;
+      const owed = group!.owed.get(directory);
+      if (owed) owed.members.add(member);
+      else group!.owed.set(directory, { pay: () => pay(directory, ...rest), members: new Set([member]) });
+    };
+    const commitSteps = function* (this: EventLog): CommitSteps<MeshEvent> {
       if (after) { after.finish = undefined; after.receipt = undefined; }
       input.signal?.throwIfAborted();
       const receiptPath = input.dedupeKey ? this.#dedupePath(input.dedupeKey, ".json") : undefined;
@@ -1070,7 +1155,7 @@ export class EventLog {
       // Only a new single archived keyed append gets this publish's proof. Recovery above,
       // batch, prior receipts and changed off-lock archive selection retain their defaults.
       let publishNamespace: ReturnType<KeyedPublishPrefix["forArchive"]>;
-      const append = (): { event: MeshEvent; line: string; bytes: number } => {
+      const appendSteps = function* (this: EventLog): CommitSteps<{ event: MeshEvent; line: string; bytes: number }> {
         // Unknown admission/data/outbox errors and possible partial appends must never replay.
         consumeInitialMeshLockAdmission(this.root);
         input.admit?.();
@@ -1090,8 +1175,10 @@ export class EventLog {
         const reserved = counterTrusted && census ? sequence - census.sequence : 0;
         const censusAdmits = census !== undefined && reserved >= 1 && reserved <= DEDUPE_CENSUS_CREDIT &&
           census.keys + reserved <= this.#maxDedupeReceipts;
-        publishNamespace = input.dedupeKey && !batch && archive?.meshRoot === this.root && archive.dir === prefixArchiveDir
-          ? prefixScope?.forArchive(archive.dir, sequence) : undefined;
+        // A group member uses the proof its group prepared before `.lock`, under the same conditions.
+        const scope = group ? group.prefixScope : prefixScope, scopeArchiveDir = group ? group.prefixArchiveDir : prefixArchiveDir;
+        publishNamespace = input.dedupeKey && !batch && archive?.meshRoot === this.root && archive.dir === scopeArchiveDir
+          ? scope?.forArchive(archive.dir, sequence) : undefined;
         const verification = encoded ? encoded.verification : verificationOf(eventData);
         const event: MeshEvent = {
           id: input.id ?? randomUUID(),
@@ -1121,8 +1208,9 @@ export class EventLog {
         // One slot per key, including unresolved intents. Admission must fail closed BEFORE
         // reserving a sequence or appending (failed compaction cannot grow pending files).
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
+        // A group's earlier members hold admitted keys whose intents are not on disk yet: count them.
         if (intentPath && !capacityHeadroom?.allowed && !censusAdmits &&
-            this.#pruneDedupeReceipts(1, counterTrusted) >= this.#maxDedupeReceipts) {
+            this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0) >= this.#maxDedupeReceipts) {
           throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
         }
         // Match and bound the wake set before touching the live/archive event. Overflow
@@ -1143,12 +1231,24 @@ export class EventLog {
         if (intentPath) {
           // A durable negative lookup exists before the intent. Only begin() can replace it
           // with the synced archive line address, before any live append.
-          archive?.reserveLookup(sequence, publishNamespace?.syncIndexDirectory);
+          // Grouped: the same shard barrier (prepared leaf or full chain), paid once for every anchor.
+          const namespace = publishNamespace;
+          archive?.reserveLookup(sequence, group
+            ? owe((directory: string, archiveDir: string, meshRoot: string, reserved: number) => namespace
+              ? namespace.syncIndexDirectory(directory, archiveDir, meshRoot, reserved) : syncDirectoryChain(directory))
+            : publishNamespace?.syncIndexDirectory);
+          // A group plans this event's live offset: the live end plus the lines of the members whose
+          // intents precede it in this hold (each is appended in that order or its successors retry).
+          const planned = yield { stage: "anchor", bytes: bytes + 1 };
+          if (planned !== undefined) liveOffset = planned;
           // This is the crash fence: the intent is durable before the live append begins.
+          const intentBarrier = after?.namespace ? receiptDirectoryBarrier(after.namespace) : undefined;
           writeFileAtomic(intentPath, JSON.stringify({
             dedupeKey: input.dedupeKey!, reservedSequence: sequence, eventId: event.id, liveOffset,
             ...(archive ? { archiveDir: archive.dir } : {}),
-          } satisfies MeshDedupeIntent), { durable: true, ...(after?.namespace ? { syncDirectory: receiptDirectoryBarrier(after.namespace) } : {}) });
+          } satisfies MeshDedupeIntent), { durable: true, ...(group ? { syncDirectory: owe(intentBarrier ?? syncDirectoryChain) }
+            : intentBarrier ? { syncDirectory: intentBarrier } : {}) });
+          yield { stage: "intent" };
         }
         const outbox = this.#outbox;
         if (outbox) {
@@ -1156,6 +1256,13 @@ export class EventLog {
             format: 1, scope: outbox.scope, event, liveOffset, generation: this.#readGeneration(),
             ...(archive ? { archiveDir: archive.dir } : {}),
           } satisfies MeshEventOutboxRow), { durable: true });
+        }
+        if (group) {
+          // The intent names the planned offset: append nothing anywhere unless the live log ends there.
+          let size = 0;
+          try { size = fs.statSync(this.#eventsPath).size; }
+          catch (error) { if (errorCode(error) !== "ENOENT") throw error; }
+          if (size !== liveOffset) throw new KeyedGroupRetry(new Error("Mesh live log moved under a group commit"));
         }
         const pending = archive?.begin({ event, line }, publishNamespace?.syncIndexDirectory);
         // Test-only process-death fence: unlike an append exception, no rollback can run.
@@ -1176,7 +1283,7 @@ export class EventLog {
         if (pending) archive!.commit(pending);
         return { event, line, bytes };
       };
-      const { event, bytes } = input.fence ? input.fence(append) : append();
+      const { event, bytes } = input.fence ? input.fence(() => runSteps(appendSteps.call(this))) : yield* appendSteps.call(this);
       // Test-only crash fence for the installed-Pi recovery proof; production never sets this.
       if (receiptPath && process.env.PI_FABRIC_TEST_CRASH_AFTER_LIVE_APPEND === "1") process.kill(process.pid, "SIGKILL");
       if (receiptPath && after && !archive) {
@@ -1185,16 +1292,23 @@ export class EventLog {
         // for an identity CAS. Both finish before publication resolves.
         this.#finishLiveReceipt(after, event, intentPath!, receiptPath);
       } else if (receiptPath) {
-        // Archive-coupled receipts keep their locked protocol (smarty-dev#6000).
-        this.#confirmEventFile(this.#eventsPath, false, publishNamespace?.syncLiveNamespace);
+        // Archive-coupled receipts keep their locked protocol (smarty-dev#6000). A group pays this
+        // live barrier once, after its last member's live append.
+        if (group) yield { stage: "appended", live: publishNamespace?.syncLiveNamespace };
+        else this.#confirmEventFile(this.#eventsPath, false, publishNamespace?.syncLiveNamespace);
         // Single and batch: the checked prepared-namespace leaf barrier (as for the intent);
         // an unprepared/changed namespace keeps the complete default barriers.
         const syncDirectory = after?.namespace && receiptDirectoryBarrier(after.namespace);
-        writeFileAtomic(receiptPath, JSON.stringify(event), { durable: true, ...(syncDirectory ? { syncDirectory } : {}) });
-        if (intentPath) this.#removeDedupeIntent(intentPath, syncDirectory);
+        writeFileAtomic(receiptPath, JSON.stringify(event), { durable: true, ...(group ? { syncDirectory: owe(syncDirectory || syncDirectoryChain) }
+          : syncDirectory ? { syncDirectory } : {}) });
+        yield { stage: "receipt" };
+        if (intentPath) {
+          this.#removeDedupeIntent(intentPath, group ? owe(syncDirectory || syncPathNamespace) : syncDirectory);
+          yield { stage: "unlinked" };
+        }
       }
       if (batch) batch.bytes = bytes + 1;
-      else {
+      else if (!group) { // A group compacts once, after its last member (#commitGroup).
         // Compaction stays under the lock, as on main (off-lock compaction: smarty-dev#7002).
         this.#compactEventLog();
         if (input.durable && !receiptPath) {
@@ -1205,6 +1319,7 @@ export class EventLog {
       }
       return event;
     };
+    return () => commitSteps.call(this);
   }
 
   /**
@@ -1213,12 +1328,13 @@ export class EventLog {
    */
   appendLocked(input: MeshPublishInput): MeshEvent {
     if (input.dedupeKey) throw new Error("appendLocked does not take a dedupe key");
-    return this.#preparePublish(this.#capturePublication(input))();
+    return runSteps(this.#preparePublish(this.#capturePublication(input))());
   }
 
   async publish(input: MeshPublishInput): Promise<MeshEvent> {
     // Freeze ordinary payload/principal bytes once, even if archive validation retries.
     input = this.#capturePublication(input);
+    if (this.#groupable(input)) return this.#publishGrouped(input);
     const recoveryDeadline = Date.now() + this.#lock.lockTimeoutMs;
     // Keyed: confirm the complete receipt namespace before `.lock`; a failure appends nothing.
     const preparation = input.dedupeKey ? prepareKeyedPublishNamespace(this.root) : undefined;
@@ -1231,7 +1347,7 @@ export class EventLog {
           ? this.#observeDedupeCapacityHeadroom([input.dedupeKey], preparation?.receiptNamespace) : undefined;
         event = await withInitialMeshLockAcquisition(this.root, () => {
           const commit = this.#preparePublish(input, undefined, after, preparation?.prefixScope, capacityHeadroom);
-          return this.#lock.withLock(() => this.#withDedupeCapacityHeadroom(capacityHeadroom, commit), undefined, "publish");
+          return this.#lock.withLock(() => this.#withDedupeCapacityHeadroom(capacityHeadroom, () => runSteps(commit())), undefined, "publish");
         });
         break;
       }
@@ -1244,6 +1360,220 @@ export class EventLog {
     // The publish resolves only after its bytes (and any receipt) are durable.
     await after.finish?.();
     return event;
+  }
+
+  /** An archived keyed publish with no caller fence, admission or try scope can share a hold. A fence
+   * (the bridge's state write fence) wraps one event's commit, so a fenced publish commits alone.
+   * Admission must be the census's: the off-lock names count is one publish's own observation. */
+  #groupable(input: MeshPublishInput): boolean {
+    return !!input.dedupeKey && !input.fence && !this.#outbox && keyedGroupCommitEnabled() && dedupeCensusEnabled() &&
+      !initialMeshLockAdmissionActive(this.root) && !this.#lock.tryLockScope.getStore()?.active &&
+      fs.existsSync(path.join(this.root, MESH_ARCHIVE_CONFIG));
+  }
+
+  /**
+   * Keyed group commit. The publish queues behind this store's other keyed publishes; when the
+   * queue's head acquires `.lock` it commits every queued publish (up to the fairness cap) in one
+   * hold, stage by stage, paying each shared directory barrier once (#commitGroup). Each event keeps
+   * its own sequence, files, file barriers and error; its retry and recovery are a single publish's.
+   */
+  async #publishGrouped(input: MeshPublishInput): Promise<MeshEvent> {
+    const recoveryDeadline = Date.now() + this.#lock.lockTimeoutMs;
+    for (;;) {
+      const after: AfterUnlock = {};
+      let start: () => CommitSteps<MeshEvent>;
+      // Off-lock, as for a single publish: validation, encoding and the archive preflight.
+      try { start = this.#preparePublish(input, undefined, after, undefined, undefined, this.#group); }
+      catch (error) {
+        if (!(error instanceof MeshArchiveRecoveryChanged) || Date.now() >= recoveryDeadline) throw error;
+        await delay(0);
+        continue;
+      }
+      let resolveTurn!: () => void;
+      const arm = (): Promise<void> => new Promise<void>(resolve => { resolveTurn = resolve; });
+      const member: KeyedGroupMember = { input, after, start, bytes: 0, deadline: Date.now() + this.#lock.lockTimeoutMs,
+        lead: false, turn: arm(), wake: () => { const resolve = resolveTurn; member.turn = arm(); resolve(); } };
+      this.#groupQueue.push(member);
+      // The queue's head leads; leadership passes to the next head after each hold.
+      if (!this.#groupLeading) { this.#groupLeading = true; member.lead = true; }
+      while (!member.outcome) {
+        if (member.lead) await this.#leadGroup();
+        else await member.turn;
+      }
+      if (member.lead) {
+        const next = this.#groupQueue[0];
+        if (next) { next.lead = true; next.wake(); } else this.#groupLeading = false;
+      }
+      const outcome = member.outcome;
+      if ("error" in outcome) {
+        // Neither retry class appended anything for this publish: it starts again, as a single
+        // publish does after a raced archive preflight, until its recovery budget runs out.
+        const retry = outcome.error instanceof KeyedGroupRetry;
+        if ((retry || outcome.error instanceof MeshArchiveRecoveryChanged) && Date.now() < recoveryDeadline) {
+          await delay(0);
+          continue;
+        }
+        throw retry ? (outcome.error as KeyedGroupRetry).cause : outcome.error;
+      }
+      // Committed. Never retry from here (as for a single publish).
+      await after.finish?.();
+      return outcome.event;
+    }
+  }
+
+  /** One hold, led by the queue's head. Off-lock, once for the group: the receipt namespace and the
+   * ancestry of the shard the next sequence selects (a single publish prepares both per attempt). */
+  async #leadGroup(): Promise<void> {
+    const queue = this.#groupQueue, group = this.#group, head = queue[0];
+    if (!head) return;
+    const settle = (member: KeyedGroupMember, error: unknown): void => {
+      queue.splice(queue.indexOf(member), 1);
+      member.outcome = { error };
+      member.wake();
+    };
+    let preparation: ReturnType<typeof prepareKeyedPublishNamespace>;
+    let prefixArchiveDir: string | undefined;
+    try {
+      preparation = prepareKeyedPublishNamespace(this.root);
+      const archive = preparation.prefixScope ? MeshArchive.fromRoot(this.root) : undefined;
+      const sequence = archive?.head()?.sequence;
+      if (archive && sequence !== undefined) {
+        prefixArchiveDir = archive.dir;
+        preparation.prefixScope!.prepareArchiveShard(archive.dir, sequence + 1);
+      }
+    } catch (error) {
+      // Fails closed as a single publish's preparation does: nothing is appended for the head.
+      settle(head, error);
+      return;
+    }
+    let taken: KeyedGroupMember[] = [];
+    try {
+      await this.#lock.withLock(() => {
+        group.prefixScope = preparation.prefixScope;
+        group.prefixArchiveDir = prefixArchiveDir;
+        try { taken = this.#commitGroup(queue, preparation.receiptNamespace); }
+        finally { group.prefixScope = undefined; group.prefixArchiveDir = undefined; }
+      }, undefined, "publish");
+    } catch (error) {
+      // No hold (a lock timeout or refusal) took nobody: the head fails as its single publish would,
+      // with every member past its own lock budget; the others wait for the next hold. A failure
+      // after a hold (an unconfirmed release) changes no committed outcome: each receipt is durable.
+      if (!taken.length) {
+        const now = Date.now();
+        for (const member of [...queue]) if (member === head || member.deadline <= now) settle(member, error);
+      }
+    }
+    for (const member of taken) member.wake();
+  }
+
+  /**
+   * Under `.lock`: commit up to KEYED_GROUP_MAX_EVENTS queued keyed publishes, stage by stage. Every
+   * member finishes a stage before any member starts the next, and each directory barrier a stage
+   * owes is paid once, so each crash fence still stands for every member before its next step:
+   *   1. each: reserve, durable negative anchor file (temp fsync + rename)  → one shard barrier
+   *   2. each: durable intent at its planned live offset                    → one `event-receipts` barrier
+   *   3. each, in order: archive line + fdatasync, durable address + shard barrier, live append, archive
+   *      commit. The archive's single PENDING record describes one append, so this stage is per event.
+   *   4. one live-log barrier (file + namespace) for every appended line
+   *   5. each: durable receipt (temp fsync + rename)                        → one `event-receipts` barrier
+   *   6. each: intent unlink                                                → one `event-receipts` barrier
+   * Per-event errors stay with their event: one that fails leaves exactly a single publish's residue
+   * at that point. A failed shared barrier fails the members that owed it. A failure in stage 3 makes
+   * the later members retry: their planned offsets no longer hold and nothing of theirs was appended.
+   * Returns the members it took, each with an outcome.
+   */
+  #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined): KeyedGroupMember[] {
+    const group = this.#group, members: KeyedGroupMember[] = [], keys = new Set<string>();
+    const started = performance.now();
+    const fail = (member: KeyedGroupMember, error: unknown): void => {
+      if (!member.outcome) member.outcome = { error };
+      member.at = undefined;
+      try { member.steps?.return(undefined as never); } catch { /* the failure is already recorded */ }
+    };
+    const advance = (member: KeyedGroupMember, planned?: number): void => {
+      group.current = member;
+      try {
+        const next = member.steps!.next(planned);
+        if (next.done) { member.outcome = { event: next.value }; member.at = undefined; return; }
+        member.at = next.value.stage;
+        if (next.value.stage === "anchor") member.bytes = next.value.bytes;
+        if (next.value.stage === "appended") member.live = next.value.live;
+      } catch (error) { member.outcome = { error }; member.at = undefined; }
+      finally { group.current = undefined; }
+    };
+    const expect = (member: KeyedGroupMember, stage: KeyedStage["stage"]): void => {
+      if (member.at !== undefined && member.at !== stage) fail(member, new Error(`Keyed group member stopped at ${member.at}, not ${stage}`));
+    };
+    const pay = (): void => {
+      for (const owed of group.owed.values()) {
+        try { owed.pay(); } catch (error) { for (const member of owed.members) fail(member, error); }
+      }
+      group.owed.clear();
+    };
+    const at = (stage: KeyedStage["stage"]): KeyedGroupMember[] => members.filter(member => member.at === stage);
+    try {
+      // Admission, FIFO: a member's preparation, recovery, receipt check, admission, sequence and anchor.
+      group.uncounted = 0;
+      while (queue.length && members.length < KEYED_GROUP_MAX_EVENTS &&
+          (!members.length || performance.now() - started < KEYED_GROUP_MAX_ADMIT_MS)) {
+        const member = queue[0]!;
+        // One commit per key in a hold: a second publish of the key must see the first one's receipt.
+        if (keys.has(member.input.dedupeKey!)) break;
+        queue.shift();
+        keys.add(member.input.dedupeKey!);
+        members.push(member);
+        member.after.namespace = namespace;
+        member.steps = member.start();
+        advance(member);
+        expect(member, "anchor");
+        if (member.at === "anchor") group.uncounted++;
+      }
+      pay();
+      // Intents, each at the live end plus the lines of the members whose intents precede it.
+      let offset = 0;
+      try { offset = fs.statSync(this.#eventsPath).size; }
+      catch (error) { if (errorCode(error) !== "ENOENT") for (const member of at("anchor")) fail(member, error); }
+      for (const member of at("anchor")) {
+        advance(member, offset);
+        expect(member, "intent");
+        if (member.at === "intent") offset += member.bytes;
+      }
+      group.uncounted = 0;
+      pay();
+      // Archive and live append, one member at a time.
+      const fresh = new Set<KeyedGroupMember>();
+      let broken: unknown;
+      for (const member of at("intent")) {
+        if (broken !== undefined) { fail(member, new KeyedGroupRetry(broken)); continue; }
+        advance(member);
+        expect(member, "appended");
+        if (member.outcome && "error" in member.outcome) broken = member.outcome.error;
+        else fresh.add(member);
+      }
+      const appended = at("appended");
+      if (appended.length) {
+        try { this.#confirmEventFile(this.#eventsPath, false, appended.at(-1)!.live); }
+        catch (error) { for (const member of appended) fail(member, error); }
+      }
+      for (const member of at("appended")) { advance(member); expect(member, "receipt"); }
+      pay();
+      for (const member of at("receipt")) { advance(member); expect(member, "unlinked"); }
+      pay();
+      for (const member of at("unlinked")) { advance(member); expect(member, "unlinked"); }
+      // Once for the group, as a single publish compacts after its own append.
+      if (fresh.size) {
+        try { this.#compactEventLog(); }
+        catch (error) { for (const member of fresh) if (member.outcome && "event" in member.outcome) member.outcome = { error }; }
+      }
+    } catch (error) {
+      // Defensive: no member may be left without an outcome.
+      for (const member of members) fail(member, error);
+    } finally {
+      group.owed.clear();
+      group.uncounted = 0;
+    }
+    for (const member of members) if (!member.outcome) fail(member, new Error("Keyed group member did not finish"));
+    return members;
   }
 
   /** Commits a prefix in order under one lock. At most BRIDGE_BATCH_MAX_EVENTS events and
@@ -1275,7 +1605,10 @@ export class EventLog {
         const prepared: Array<{ commit: () => MeshEvent; outcome: { appendStarted: boolean; bytes: number }; after: AfterUnlock }> = [];
         for (const input of inputs) {
           const outcome = { appendStarted: false, bytes: 0 }, after: AfterUnlock = { namespace };
-          try { prepared.push({ commit: this.#preparePublish({ ...input, durable: false }, outcome, after, undefined, capacityHeadroom), outcome, after }); }
+          try {
+            const steps = this.#preparePublish({ ...input, durable: false }, outcome, after, undefined, capacityHeadroom);
+            prepared.push({ commit: () => runSteps(steps()), outcome, after });
+          }
           catch (error) { if (error instanceof FabricIdempotencyKeyReusedError || !prepared.length) throw error; break; }
         }
         events = await withInitialMeshLockAcquisition(this.root, () => this.#lock.withLock(() => this.#withDedupeCapacityHeadroom(capacityHeadroom, () => {
@@ -1947,7 +2280,9 @@ export class EventLog {
    * reads and retirement with other writes.
    * Admission pressure evicts down to a low-water mark so the scan is amortized over many new keys;
    * compaction (no reserve) still stops at the cap itself. */
-  #pruneDedupeReceipts(reserve = 0, census = true): number {
+  /** `uncounted`: keys already admitted in this hold whose intents are not on disk yet (a group's
+   * earlier members). They count as present and are never eviction candidates. */
+  #pruneDedupeReceipts(reserve = 0, census = true, uncounted = 0): number {
     const directory = path.join(this.root, "event-receipts");
     let names: string[];
     try { names = fs.readdirSync(directory); }
@@ -1955,7 +2290,7 @@ export class EventLog {
     const pending = new Set(names.filter(name => /^[a-f0-9]{64}\.pending\.json$/.test(name))
       .map(name => name.slice(0, -".pending.json".length)));
     const receipts = names.filter(name => /^[a-f0-9]{64}\.json$/.test(name));
-    let count = new Set([...pending, ...receipts.map(name => name.slice(0, -".json".length))]).size;
+    let count = new Set([...pending, ...receipts.map(name => name.slice(0, -".json".length))]).size + uncounted;
     const initialCount = count;
     const limit = this.#maxDedupeReceipts - reserve;
     // TTL remains maintenance-driven below capacity; no receipt payload reads are needed.

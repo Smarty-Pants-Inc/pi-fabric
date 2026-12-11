@@ -1241,7 +1241,7 @@ export class StoreBridgeSide implements BridgeSide {
         }
       }
       const warning = `bridge ${this.peer}: capture deferred`;
-      deferredCapture.note(warning, `${warning}: retry ${retryMs}ms`);
+      deferredCapture.note(warning, { firstLine: `${warning}: retry ${retryMs}ms` });
       return undefined;
     };
     const flush = (): void => {
@@ -4103,7 +4103,7 @@ export class MeshBridge {
     const held = this.#refusedWork.get(key);
     if (held && now - held.lastSeen < BRIDGE_JOURNAL_REPEAT_MS) {
       held.lastSeen = now;
-      held.warning.note(key, firstLine);
+      held.warning.note(key, { firstLine });
       return;
     }
     if (held) {
@@ -4129,7 +4129,7 @@ export class MeshBridge {
     const timer = setTimeout(expire, BRIDGE_JOURNAL_REPEAT_MS);
     timer.unref?.();
     this.#refusedWork.set(key, { warning, lastSeen: now, timer });
-    warning.note(key, firstLine);
+    warning.note(key, { firstLine });
   }
 
   #closeJournalDiagnostics(): void {
@@ -4603,8 +4603,9 @@ export class MeshBridge {
     const reasons = new PresenceDropReasons([
       ...(remote.droppedReasons ?? []), ...(outbound.presence.droppedReasons ?? []),
     ], droppedCount);
+    // Both mirrors share this link's partial flag. Drop counts and reasons describe the current pass.
     if (partial) this.#partialPresence.note(`presence: ${droppedCount} dropped records; this sync is partial, omissions held${outbound.dropped
-      ? ` (${outbound.dropped} hosts pass the frame budget)` : ""}; reasons: ${reasons.summary() || "none"}`);
+      ? ` (${outbound.dropped} hosts pass the frame budget)` : ""}; reasons: ${reasons.summary() || "none"}`, { key: "partial-presence" });
     this.options.debug?.(`presence sync: inbound ${remote.hosts.length} hosts/${remote.participants.length} participants; outbound ${outbound.presence.hosts.length} hosts/${outbound.presence.participants.length} participants; partial=${partial} dropped=${droppedCount}`);
     // Both settle before a failure is reported, so no local write outlives this pass.
     const results = await Promise.allSettled([this.options.remote.mirror(outboundPresence), this.options.local.mirror(inboundPresence, inboundObservedAt)]);

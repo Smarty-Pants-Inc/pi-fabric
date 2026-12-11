@@ -2,18 +2,20 @@ export const BRIDGE_JOURNAL_REPEAT_MS = 10 * 60_000;
 
 /** A warning episode: preserve the first line, periodic repeat counts, and the final tally. */
 export class BridgeRepeatWarning {
-  #episode: { summary: string; reportedAt: number; repeats: number; total: number } | undefined;
+  #episode: { key: string; summary: string; reportedAt: number; repeats: number; total: number } | undefined;
 
   constructor(readonly log: (line: string) => void, readonly clock: () => number) {}
 
-  note(summary: string, firstLine = summary): void {
+  /** Supply a stable key when the summary contains detail that can change during an episode. */
+  note(summary: string, { key = summary, firstLine = summary }: { key?: string; firstLine?: string } = {}): void {
     const now = this.clock();
     const episode = this.#episode;
-    if (!episode || episode.summary !== summary) {
+    if (!episode || episode.key !== key) {
       this.end();
-      this.#episode = { summary, reportedAt: now, repeats: 0, total: 1 };
+      this.#episode = { key, summary, reportedAt: now, repeats: 0, total: 1 };
       this.#emit(firstLine);
     } else {
+      episode.summary = summary;
       episode.total++;
       episode.repeats++;
       if (now - episode.reportedAt >= BRIDGE_JOURNAL_REPEAT_MS) {

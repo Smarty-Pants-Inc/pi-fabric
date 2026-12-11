@@ -283,7 +283,9 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   renewal health. Increasing age alone does not trigger a line. Partial-sync, capture-deferred, and
   repeated work-topic `not allowed` warnings report the first occurrence, repeat counts every ten
   minutes on continued activity, and the end of the episode (ten quiet minutes for work drops).
-  Clean shutdown closes open warnings with their pending counts without implying recovery.
+  Partial-sync reminders show the current drop count. A change in that count keeps the episode
+  open until both mirrors complete a full sync. Clean shutdown closes open warnings with their
+  pending counts without implying recovery.
   This does not throttle alarm or link lifecycle lines.
 - A read page stays under 8 MiB of events, so it always fits one 16 MiB frame. An event that alone
   is over the budget is skipped and logged with its id and sequence, and the cursor moves on.

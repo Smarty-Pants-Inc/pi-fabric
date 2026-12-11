@@ -363,11 +363,13 @@ On the hub, run one bridge per remote host as the fleet user, under the service 
     mesh-bridge run --mesh ~/proj/.pi/fabric/mesh --name hub-a --remote peer-b \
       --cursor ~/.local/state/mesh-bridge/peer-b.cursor.json --ssh peer-b --ssh-key ~/.ssh/mesh-bridge
 
-A command between two remote hosts passes from one hub bridge to the other through a local relay,
-which accepts only a bridge running the same node binary and the same `mesh-bridge` script
-(`src/mesh/bridge-relay.ts`). Change the bridge release on all of a hub's links in one step; while
-old and new bridges run side by side, host-to-host commands are refused with
-`Relay destination unavailable`, so tell their senders before such a window.
+A command between two remote hosts passes from one hub bridge to the other through a local relay.
+On Linux, bridges using the same Node executable can relay in both directions from sibling
+40-character lowercase hex release directories under the same releases root when both support
+sibling releases and share a relay protocol version. The first upgrade from the old exact-path
+check requires a coordinated restart of all hub bridges: old and new bridges refuse relay in
+both directions. The relay does not negotiate versions, so a later one-sided protocol version
+bump blocks cross-version relay until all bridges run the new version.
 
 Both modes accept `--max-state-bytes BYTES` for meshes larger than the default 32 MiB
 shared-state read ceiling. Set it explicitly on each side that needs the larger capacity;

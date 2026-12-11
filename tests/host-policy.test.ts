@@ -241,6 +241,31 @@ describe.runIf(process.platform !== "win32")("root-owned host policy (#7591)", (
     expect(load().agents.modelPolicy.requireReason).toEqual([]);
   });
 
+  it("lets root policy name the model class table, which the agent file and workspace cannot redirect or clear", () => {
+    simulateRootOwnership();
+    const classTable = (loaded = load()) => loaded.agents.modelPolicy.classTablePath;
+    writePolicy({});
+    writeAgent({ agents: { modelPolicy: { classTablePath: "/agent/model-policy.json" } } });
+    fs.writeFileSync(path.join(cwd, ".pi/fabric.json"), JSON.stringify({ agents: { modelPolicy: { classTablePath: "/workspace/model-policy.json" } } }));
+    expect(classTable()).toBe("/agent/model-policy.json"); // host file alone turns the check on
+    writePolicy({ agents: { modelPolicy: { classTablePath: "/root/model-policy.json" } } });
+    for (const loaded of [load(), config.loadGlobalFabricConfig(agentDir),
+      config.loadFabricConfigForScope({ cwd, agentDir, projectTrusted: true }, "global")]) {
+      expect(classTable(loaded)).toBe("/root/model-policy.json");
+    }
+    writeAgent({ agents: { modelPolicy: { classTablePath: "" } } });
+    expect(classTable()).toBe("/root/model-policy.json");
+    writeAgent({ agents: { modelPolicy: { classTablePath: null } } });
+    expect(classTable()).toBe("/root/model-policy.json");
+    // A malformed root value stays configured (launches then refuse); it never switches the check off.
+    writePolicy({ agents: { modelPolicy: { classTablePath: false } } });
+    writeAgent({});
+    expect(classTable()).toBe("false");
+    fs.rmSync(path.join(cwd, ".pi/fabric.json"));
+    writePolicy({});
+    expect(classTable()).toBeUndefined();
+  });
+
   it("ignores agent kill switch once provisioned and preserves root Landlock mode", () => {
     simulateRootOwnership(); writePolicy({});
     writeAgent({ executor: { landlock: { mode: "enforce", disabled: true } }, agents: {

@@ -108,6 +108,7 @@ export const normalizeAgentRunRequest = (
     runner,
     ...(typeof args.routeClass === "string" ? { routeClass: args.routeClass } : {}),
     ...(typeof args.protected === "boolean" ? { protected: args.protected } : {}),
+    ...(typeof args.policyClass === "string" ? { policyClass: args.policyClass } : {}),
     ...(kernel !== undefined ? { kernel } : {}),
     ...(typeof args.name === "string" ? { name: args.name } : {}),
     ...(transport ? { transport } : {}),

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FABRIC_CONFIG, loadFabricConfig, normalizeFabricConfig } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
@@ -140,6 +141,29 @@ describe("host process task placement", () => {
     expect(result).toMatchObject({ status: "completed", text: "REMOTE: inputs" });
     expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "argv.json"), "utf8"))).toEqual(["--host", "auto", "--minutes", "1", "--cwd", f.root, "--model", "test/model", "--thinking", "high", "--require", requires[0], "--require", requires[1], "--", "inputs"]);
     expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "poll-argv.json"), "utf8"))).toEqual([]);
+  });
+  it("carries the admitted class pin and receipt through remote placement, and refuses a launcher that drops the pin", async () => {
+    const f = fixture(true);
+    const row = { allowed: [{ model: "test/model", provider_family: "openai", thinking: "high" }],
+      class: "task-normal", reviewer_provider_differs_from_writer: false, v1_roles: [], v2_points: [],
+      workload: { id: "test", text: "Remote placement test" } };
+    const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
+    const body = { exceptions: [], floors, rows: [row], version: 1 };
+    const sha256 = createHash("sha256").update(JSON.stringify(body)).digest("hex");
+    const tablePath = path.join(f.profile, "model-policy.json");
+    fs.writeFileSync(tablePath, JSON.stringify({ ...body, sha256 }));
+    f.config.modelPolicy = { ...f.config.modelPolicy, classTablePath: tablePath };
+    const request = { task: "placed class", model: "test/model", thinking: "high", policyClass: "task-normal" } as const;
+    const result = await f.manager.run(request);
+    expect(result).toMatchObject({ status: "completed", text: "REMOTE: placed class", modelPolicy: {
+      policyVersion: 1, policySha256: sha256, class: "task-normal", row,
+    } });
+    expect(JSON.parse(fs.readFileSync(path.join(f.results, result.id, "argv.json"), "utf8")))
+      .toEqual(expect.arrayContaining(["--model", "test/model", "--thinking", "high"]));
+    const effort = f.config.placement.command.indexOf("{thinking}");
+    f.config.placement.command.splice(effort - 1, 2);
+    await expect(f.manager.run(request)).rejects.toThrow("Remote placement requires {thinking}");
+    expect(fs.readdirSync(f.results)).toEqual([result.id]);
   });
   it("matches NFKC and Unicode-White_Space canonicalized compound capabilities and needs", async () => {
     const f = fixture();

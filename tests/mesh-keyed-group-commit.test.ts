@@ -75,28 +75,28 @@ type BarrierCall = { path: string; op: string; hold: string; directory: boolean;
  * time it began. A hold's acquisition time is its owner record's mtime: the record is written when
  * `.lock` is taken, before the hold's work starts. `inject` may throw to fail a recorded call. */
 const spyBarriers = (root: string, inject?: (call: BarrierCall) => void) => {
-  const calls: BarrierCall[] = [], acquired = new Map<string, number>();
+  // `free`: the calls made while nobody held `.lock` (hold ""), never injected.
+  const calls: BarrierCall[] = [], free: BarrierCall[] = [], acquired = new Map<string, number>();
   let armed = false;
   const owner = path.join(root, ".lock", "owner");
   for (const op of ["fsyncSync", "fdatasyncSync"] as const) {
     const original = fs[op].bind(fs);
     vi.spyOn(fs, op).mockImplementation((fd: number) => {
       if (armed) {
-        let hold = "";
+        let hold = "", target = "";
         try { hold = fs.readFileSync(owner, "utf8").split("\n")[0] ?? ""; } catch { /* not held */ }
+        try { target = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* unknown */ }
+        const call = { path: target, op, hold, directory: fs.fstatSync(fd).isDirectory(), at: Date.now() };
         if (hold) {
           if (!acquired.has(hold)) acquired.set(hold, fs.statSync(owner).mtimeMs);
-          let target = "";
-          try { target = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* unknown */ }
-          const call = { path: target, op, hold, directory: fs.fstatSync(fd).isDirectory(), at: Date.now() };
           calls.push(call);
           inject?.(call);
-        }
+        } else free.push(call);
       }
       original(fd);
     });
   }
-  return { calls, acquired, arm: () => { armed = true; }, disarm: () => { armed = false; } };
+  return { calls, free, acquired, arm: () => { armed = true; }, disarm: () => { armed = false; } };
 };
 
 // Wall clock against an mtime: room for clock slew only (a coarse mtime errs early, never late).
@@ -346,10 +346,17 @@ describe.skipIf(!linux)("keyed group commit", () => {
     expect(live(root).map(row => row.dedupeKey)).toEqual([undefined, "oldest", ...Array.from({ length: cap - 1 }, (_, index) => `fill-${index + 2}`), "new"]);
     expect(fs.existsSync(receiptPath(root, "oldest"))).toBe(false);
     expect(JSON.parse(fs.readFileSync(receiptPath(root, "new"), "utf8"))).toEqual(event);
-    // One hold took both: the new key's, in which the replayed receipt was fsynced before its eviction.
+    // The replayed receipt is fsynced exactly once, before the eviction. One hold took both (the new key's):
+    // then under it, during the new key's admission, before its anchor. Only if that hold's admission had
+    // stopped after the replay (KEYED_GROUP_MAX_ADMIT_MS) is it fsynced after the replay's own release.
     const holds = holdsOf(barriers, path.join(archiveDir, "sequence-index", "0"));
     expect(holds.map(hold => hold.sequences)).toEqual([[event.sequence]]);
-    expect(holds[0]!.calls.filter(call => call.path === receiptPath(root, "oldest")).map(call => call.op)).toEqual(["fsyncSync"]);
+    const oldest = receiptPath(root, "oldest"), calls = holds[0]!.calls;
+    const confirmed = [...calls, ...barriers.free].filter(call => call.path === oldest);
+    expect(confirmed.map(call => call.op)).toEqual(["fsyncSync"]);
+    if (confirmed[0]!.hold) {
+      expect(calls.indexOf(confirmed[0]!)).toBeLessThan(calls.findIndex(call => call.path.endsWith(".tmp")));
+    }
     expect(await store.publish(packet("new"))).toEqual(event);
     store.closeState();
   }, 60_000);

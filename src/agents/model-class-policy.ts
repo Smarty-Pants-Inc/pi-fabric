@@ -15,6 +15,8 @@ export interface ModelClassAdmission {
   class: string;
   row: ModelClassRow;
   exceptionLink?: string;
+  /** Set by the worker only after the admitted pair reaches Pi's provider callback. */
+  dispatched?: import("../worker/model-class-dispatch.js").DispatchPair;
 }
 
 const deny = (denial: ModelClassDenial, tablePath: string, row: string, reason: string): never => {

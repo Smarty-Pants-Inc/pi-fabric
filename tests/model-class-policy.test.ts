@@ -126,7 +126,7 @@ describe("host model-class admission", () => {
     expect(state.launch).toHaveBeenCalledTimes(2);
   });
 
-  it.each([true, false])("exports only admitted policy facts to the Pi child (configured=%s)", async configured => {
+  it.each([true, false])("refuses an opaque Pi launcher only with the class table (configured=%s)", async configured => {
     vi.stubEnv("PI_FABRIC_POLICY_CLASS", "parent-class");
     vi.stubEnv("PI_FABRIC_POLICY_SHA256", "parent-digest");
     const root = scratch();
@@ -142,10 +142,14 @@ describe("host model-class admission", () => {
     `);
     const { manager } = fixture({ configured, piBinary });
     const result = await manager.run({ ...request, extensions: false });
-    expect(result.status, result.error).toBe("completed");
-    expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual(configured
-      ? { class: request.policyClass, policySha256: document().sha256 }
-      : {});
+    if (configured) {
+      expect(result.status).toBe("failed");
+      expect(result.error).toContain("requires a native Pi SDK with a provider dispatch boundary");
+      expect(fs.existsSync(observed)).toBe(false);
+    } else {
+      expect(result.status, result.error).toBe("completed");
+      expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual({});
+    }
   });
 
   it.each([null, "not json", { version: 3 }, { ...document(), sha256: "wrong" }])("refuses an unusable table before launch: %j", async (table) => {

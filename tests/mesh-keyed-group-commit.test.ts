@@ -6,12 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MeshStore, type MeshEvent, type MeshIdentity, type MeshPublishInput } from "../src/mesh/store.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
 import { MeshLock } from "../src/mesh/mesh-lock.js";
-import { KEYED_GROUP_MAX_EVENTS } from "../src/mesh/event-log.js";
+import { KEYED_GROUP_MAX_ADMIT_MS, KEYED_GROUP_MAX_EVENTS } from "../src/mesh/event-log.js";
 import { FabricIdempotencyKeyReusedError } from "../src/mesh/control-idempotency.js";
 
 // Keyed group commit: keyed archived publishes of one store that queue behind `.lock` commit in one
 // hold, stage by stage, and share each directory barrier and the live barrier. Each event keeps its
 // own sequence, files, file barriers and error; a fresh retry of any key stays exactly once.
+// How many queued publishes one hold admits depends on the host: admission stops after
+// KEYED_GROUP_MAX_ADMIT_MS, so a loaded host splits a group. These tests assert each event and each
+// hold, whatever the grouping, and never that a group fitted in one hold.
 const roots: string[] = [];
 const from: MeshIdentity = { id: "session:group", name: "group", kind: "main" };
 const linux = process.platform === "linux";
@@ -60,9 +63,12 @@ const eventOf = (settled: Settled): MeshEvent => {
   return settled.event;
 };
 
-/** Every fsync/fdatasync under `.lock`, by path and by hold (the lock owner's token). */
-const spyBarriers = (root: string) => {
-  const calls: Array<{ path: string; op: string; hold: string; directory: boolean }> = [];
+type BarrierCall = { path: string; op: string; hold: string; directory: boolean; at: number };
+/** Every fsync/fdatasync under `.lock`, by path and by hold (the lock owner's token), with the wall
+ * time it began. A hold's acquisition time is its owner record's mtime: the record is written when
+ * `.lock` is taken, before the hold's work starts. `inject` may throw to fail a recorded call. */
+const spyBarriers = (root: string, inject?: (call: BarrierCall) => void) => {
+  const calls: BarrierCall[] = [], acquired = new Map<string, number>();
   let armed = false;
   const owner = path.join(root, ".lock", "owner");
   for (const op of ["fsyncSync", "fdatasyncSync"] as const) {
@@ -72,15 +78,49 @@ const spyBarriers = (root: string) => {
         let hold = "";
         try { hold = fs.readFileSync(owner, "utf8").split("\n")[0] ?? ""; } catch { /* not held */ }
         if (hold) {
+          if (!acquired.has(hold)) acquired.set(hold, fs.statSync(owner).mtimeMs);
           let target = "";
           try { target = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* unknown */ }
-          calls.push({ path: target, op, hold, directory: fs.fstatSync(fd).isDirectory() });
+          const call = { path: target, op, hold, directory: fs.fstatSync(fd).isDirectory(), at: Date.now() };
+          calls.push(call);
+          inject?.(call);
         }
       }
       original(fd);
     });
   }
-  return { calls, arm: () => { armed = true; }, disarm: () => { armed = false; } };
+  return { calls, acquired, arm: () => { armed = true; }, disarm: () => { armed = false; } };
+};
+
+// Wall clock against an mtime: room for clock slew only (a coarse mtime errs early, never late).
+const CLOCK_SLACK_MS = 10;
+type Hold = { hold: string; calls: BarrierCall[]; sequences: number[]; admittedAfterMs: number };
+/** The group holds in order. A hold admits its members first, each writing a negative anchor temp file
+ * named by its sequence in the shard, then pays one shard barrier: the anchors before that barrier are
+ * the hold's members, and the barrier begins once admission has stopped. */
+const holdsOf = (barriers: ReturnType<typeof spyBarriers>, shard: string): Hold[] =>
+  [...new Set(barriers.calls.map(call => call.hold))].map(hold => {
+    const calls = barriers.calls.filter(call => call.hold === hold);
+    const barrier = calls.findIndex(call => call.directory && call.path === shard);
+    expect(barrier).toBeGreaterThan(0);
+    const sequences = calls.slice(0, barrier).flatMap(call => {
+      const anchor = /^(\d+)\.json\..*\.tmp$/.exec(path.basename(call.path));
+      return !call.directory && path.dirname(call.path) === shard && anchor ? [Number(anchor[1])] : [];
+    });
+    return { hold, calls, sequences, admittedAfterMs: calls[barrier]!.at - barriers.acquired.get(hold)! };
+  });
+/** The fairness cap, whatever the host's speed: a hold admits 1..KEYED_GROUP_MAX_EVENTS members, and
+ * one that stopped short while a publish was still queued (the holds before index `queued`: by default
+ * every hold but the last, when all were queued before the first and none retries) stopped only after
+ * KEYED_GROUP_MAX_ADMIT_MS of admission. */
+const expectCap = (holds: Hold[], queued = holds.length - 1): void => {
+  for (const [index, hold] of holds.entries()) {
+    expect(hold.sequences.length).toBeGreaterThanOrEqual(1);
+    expect(hold.sequences.length).toBeLessThanOrEqual(KEYED_GROUP_MAX_EVENTS);
+    if (hold.sequences.length < KEYED_GROUP_MAX_EVENTS && index < queued) {
+      expect(hold.admittedAfterMs).toBeGreaterThanOrEqual(KEYED_GROUP_MAX_ADMIT_MS - CLOCK_SLACK_MS);
+    }
+  }
 };
 
 afterEach(() => {
@@ -91,7 +131,7 @@ afterEach(() => {
 });
 
 describe.skipIf(!linux)("keyed group commit", () => {
-  it.each([1, 2, 8])("%i queued keyed publishes share one hold and its directory and live barriers", async k => {
+  it.each([1, 2, 8])("%i queued keyed publishes commit once each, in order, sharing each hold's directory and live barriers", async k => {
     const { root, archiveDir, store, seed } = await setup();
     const barriers = spyBarriers(root);
     const packets = Array.from({ length: k }, (_, index) => ({ topic: "mesh.group", from, dedupeKey: `group-${k}-${index}`, text: `event ${index}` }));
@@ -108,22 +148,28 @@ describe.skipIf(!linux)("keyed group commit", () => {
       expect(fs.existsSync(receiptPath(root, event.dedupeKey!, ".pending.json"))).toBe(false);
     }
     expect(archive.pending()).toBeUndefined();
-    // One hold for the group.
-    expect(new Set(barriers.calls.map(call => call.hold)).size).toBe(1);
-    const count = (predicate: (call: typeof barriers.calls[number]) => boolean) => barriers.calls.filter(predicate).length;
+    // Holds in order (one, unless admission ran past its cap), each a FIFO run of the queued events.
     const shard = path.join(archiveDir, "sequence-index", "0"), receipts = path.join(root, "event-receipts");
-    // Per event: its own file barriers (anchor, intent, address, receipt temp files) and segment fdatasync.
-    expect(count(call => !call.directory && call.path.endsWith(".tmp"))).toBe(4 * k);
-    expect(count(call => call.op === "fdatasyncSync" && call.path.endsWith(".jsonl"))).toBe(k);
-    // Shared: one anchor shard barrier (+ each event's own address barrier), three `event-receipts`
-    // barriers (intents, receipts, unlinks) and one live-log barrier for the whole group.
-    expect(count(call => call.directory && call.path === shard)).toBe(1 + k);
-    expect(count(call => call.directory && call.path === receipts)).toBe(3);
-    expect(count(call => !call.directory && call.path === path.join(root, "events.jsonl"))).toBe(1);
-    if (capable) {
-      // Warm, settled, prepared: nothing else under the lock but the live namespace (mesh root): 6k + 6.
-      expect(count(call => call.directory && call.path === root)).toBe(1);
-      expect(barriers.calls.length).toBe(6 * k + 6);
+    const holds = holdsOf(barriers, shard);
+    expectCap(holds);
+    expect(holds.flatMap(hold => hold.sequences)).toEqual(events.map(event => event.sequence));
+    for (const [index, hold] of holds.entries()) {
+      const m = hold.sequences.length;
+      const count = (predicate: (call: BarrierCall) => boolean) => hold.calls.filter(predicate).length;
+      // Per event: its own file barriers (anchor, intent, address, receipt temp files) and segment fdatasync.
+      expect(count(call => !call.directory && call.path.endsWith(".tmp"))).toBe(4 * m);
+      expect(count(call => call.op === "fdatasyncSync" && call.path.endsWith(".jsonl"))).toBe(m);
+      // Shared: one anchor shard barrier (+ each event's own address barrier), three `event-receipts`
+      // barriers (intents, receipts, unlinks) and one live-log barrier for the whole hold.
+      expect(count(call => call.directory && call.path === shard)).toBe(1 + m);
+      expect(count(call => call.directory && call.path === receipts)).toBe(3);
+      expect(count(call => !call.directory && call.path === path.join(root, "events.jsonl"))).toBe(1);
+      if (capable && index === 0) {
+        // Warm, settled, prepared: nothing else under the lock but the live namespace (mesh root): 6m + 6.
+        // Only the first hold is known settled: a later one starts right after it changed these directories.
+        expect(count(call => call.directory && call.path === root)).toBe(1);
+        expect(hold.calls.length).toBe(6 * m + 6);
+      }
     }
     // Retries stay exactly once.
     for (const [index, packet] of packets.entries()) expect(await store.publish({ ...packet, text: "again" })).toEqual(events[index]);
@@ -166,62 +212,77 @@ describe.skipIf(!linux)("keyed group commit", () => {
 
   it("a failed shared barrier fails the members that owed it; each fresh retry is exactly once", async () => {
     const { root, archiveDir, store, seed } = await setup();
-    const receipts = path.join(root, "event-receipts");
-    const original = fs.fsyncSync.bind(fs);
-    let failed = false;
-    vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
-      // The intents' shared `event-receipts` barrier (the crash fence), once.
-      if (!failed && fs.existsSync(path.join(root, ".lock", "owner")) && fs.fstatSync(fd).isDirectory() &&
-          fs.readlinkSync(`/proc/self/fd/${fd}`) === receipts && fs.readdirSync(receipts).some(name => name.endsWith(".pending.json"))) {
-        failed = true;
+    const receipts = path.join(root, "event-receipts"), shard = path.join(archiveDir, "sequence-index", "0");
+    let failed: string | undefined;
+    const barriers = spyBarriers(root, call => {
+      // The first hold's shared `event-receipts` barrier after its intents (the crash fence), once.
+      if (!failed && call.directory && call.path === receipts && fs.readdirSync(receipts).some(name => name.endsWith(".pending.json"))) {
+        failed = call.hold;
         throw Object.assign(new Error("EIO: injected intent barrier failure"), { code: "EIO" });
       }
-      original(fd);
     });
     const packets = [0, 1, 2].map(index => ({ topic: "mesh.group", from, dedupeKey: `barrier-${index}`, text: `event ${index}` }));
-    const settled = await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)));
-    expect(failed).toBe(true);
-    for (const result of settled) expect((result as { error: { code: string } }).error.code).toBe("EIO");
-    // Nothing was appended; each intent was left as a single publish leaves it at this point.
-    expect(live(root)).toEqual([seed]);
+    const settled = await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)), barriers.arm);
+    const holds = holdsOf(barriers, shard);
+    expectCap(holds);
+    expect(failed).toBe(holds[0]!.hold);
+    // Every member of that hold owed the barrier and fails; any member a later hold admitted commits.
+    const owed = holds[0]!.sequences.length;
+    expect(holds[0]!.sequences).toEqual(packets.slice(0, owed).map((_, index) => seed.sequence + 1 + index));
+    for (const result of settled.slice(0, owed)) expect((result as { error: { code: string } }).error.code).toBe("EIO");
+    const later = settled.slice(owed).map(eventOf);
+    expect(later.map(event => event.sequence)).toEqual(later.map((_, index) => seed.sequence + owed + 1 + index));
+    // Nothing of the failed hold was appended; each intent was left as a single publish leaves it here.
+    expect(live(root)).toEqual([seed, ...later]);
     vi.restoreAllMocks();
     const restarted = new MeshStore(root, 64 * 1024, 500);
     const retried = [];
     for (const packet of packets) retried.push(await restarted.publish(packet));
-    expect(live(root)).toEqual([seed, ...retried]);
+    expect(retried.slice(owed)).toEqual(later);
+    expect(live(root)).toEqual([seed, ...later, ...retried.slice(0, owed)]);
     const archive = new MeshArchive(archiveDir, root);
     for (const event of retried) {
       expect(archive.lookup(event.sequence)).toEqual(event);
       expect(fs.existsSync(receiptPath(root, event.dedupeKey!, ".pending.json"))).toBe(false);
     }
     // The abandoned reservations stay gaps that never resolve.
-    for (let sequence = seed.sequence + 1; sequence < retried[0]!.sequence; sequence++) expect(archive.lookup(sequence)).toBeUndefined();
+    for (let sequence = seed.sequence + 1; sequence <= seed.sequence + owed; sequence++) expect(archive.lookup(sequence)).toBeUndefined();
     store.closeState(); restarted.closeState();
   }, 30_000);
 
   it("a member that fails in the archive stage fails alone; the members after it retry and commit", async () => {
     const { root, archiveDir, store, seed } = await setup();
-    const original = fs.fdatasyncSync.bind(fs);
-    let datasyncs = 0;
-    vi.spyOn(fs, "fdatasyncSync").mockImplementation((fd: number) => {
+    const shard = path.join(archiveDir, "sequence-index", "0");
+    let datasyncs = 0, failed: string | undefined;
+    const barriers = spyBarriers(root, call => {
       // The second member's segment fdatasync fails (begin cuts its line back and throws).
-      if (fs.readlinkSync(`/proc/self/fd/${fd}`).endsWith(".jsonl") && fs.existsSync(path.join(root, ".lock", "owner")) && ++datasyncs === 2) {
+      if (call.op === "fdatasyncSync" && call.path.endsWith(".jsonl") && ++datasyncs === 2) {
+        failed = call.hold;
         throw Object.assign(new Error("EIO: injected segment failure"), { code: "EIO" });
       }
-      original(fd);
     });
     const packets = [0, 1, 2].map(index => ({ topic: "mesh.group", from, dedupeKey: `archive-${index}`, text: `event ${index}` }));
-    const settled = await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)));
+    const settled = await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)), barriers.arm);
     const first = eventOf(settled[0]!);
     expect((settled[1] as { error: { code: string } }).error.code).toBe("EIO");
     const third = eventOf(settled[2]!);
     expect(first.sequence).toBe(seed.sequence + 1);
-    // The third settled its own unappended reservation and committed again, after the failed one's gap.
-    expect(third.sequence).toBeGreaterThan(seed.sequence + 3);
+    const holds = holdsOf(barriers, shard);
+    // The third publish was queued until a hold first admitted it, at sequence seed + 3 either way.
+    expectCap(holds, holds.findIndex(hold => hold.sequences.includes(seed.sequence + 3)));
+    const failing = holds.find(hold => hold.hold === failed)!;
+    expect(failing.sequences).toContain(seed.sequence + 2);
+    if (failing.sequences.includes(seed.sequence + 3)) {
+      // The third shared the failed member's hold: it settled its own unappended reservation and
+      // committed again in a later hold, after the failed one's gap.
+      expect(third.sequence).toBeGreaterThan(seed.sequence + 3);
+    } else {
+      // A later hold admitted the third: it commits there, right after the failed member's gap.
+      expect(third.sequence).toBe(seed.sequence + 3);
+    }
     expect(live(root)).toEqual([seed, first, third]);
     const archive = new MeshArchive(archiveDir, root);
-    expect(archive.lookup(seed.sequence + 2)).toBeUndefined();
-    expect(archive.lookup(seed.sequence + 3)).toBeUndefined();
+    for (let sequence = seed.sequence + 2; sequence < third.sequence; sequence++) expect(archive.lookup(sequence)).toBeUndefined();
     expect(archive.lookup(third.sequence)).toEqual(third);
     expect(archive.pending()).toBeUndefined();
     vi.restoreAllMocks();
@@ -235,19 +296,24 @@ describe.skipIf(!linux)("keyed group commit", () => {
   }, 30_000);
 
   it("caps a hold at KEYED_GROUP_MAX_EVENTS in FIFO order", async () => {
-    const { root, store, seed } = await setup();
+    const { root, archiveDir, store, seed } = await setup();
     const barriers = spyBarriers(root);
     const total = 2 * KEYED_GROUP_MAX_EVENTS + 1;
     const packets = Array.from({ length: total }, (_, index) => ({ topic: "mesh.group", from, dedupeKey: `cap-${index}`, text: `event ${index}` }));
     const events = (await queuedBehindLock(root, () => packets.map(packet => store.publish(packet)), barriers.arm)).map(eventOf);
     expect(events.map(event => event.sequence)).toEqual(packets.map((_, index) => seed.sequence + 1 + index));
-    // Holds in order: 8, 8, 1 events (one live-log barrier each).
-    const liveSyncs = barriers.calls.filter(call => !call.directory && call.path === path.join(root, "events.jsonl"));
-    expect(liveSyncs.length).toBe(3);
-    const holds = [...new Set(barriers.calls.map(call => call.hold))];
-    expect(holds.length).toBe(3);
-    expect(holds.map(hold => barriers.calls.filter(call => call.hold === hold && call.op === "fdatasyncSync").length))
-      .toEqual([KEYED_GROUP_MAX_EVENTS, KEYED_GROUP_MAX_EVENTS, 1]);
+    expect(live(root)).toEqual([seed, ...events]);
+    // Holds in order, each at most the cap and a FIFO run of the queue: 8, 8, 1 when admission is fast;
+    // a hold stops short of 8 only once admission has run KEYED_GROUP_MAX_ADMIT_MS.
+    const holds = holdsOf(barriers, path.join(archiveDir, "sequence-index", "0"));
+    expectCap(holds);
+    expect(holds.length).toBeGreaterThanOrEqual(Math.ceil(total / KEYED_GROUP_MAX_EVENTS));
+    expect(holds.flatMap(hold => hold.sequences)).toEqual(events.map(event => event.sequence));
+    for (const hold of holds) {
+      // One live-log barrier per hold, one segment fdatasync per member.
+      expect(hold.calls.filter(call => !call.directory && call.path === path.join(root, "events.jsonl")).length).toBe(1);
+      expect(hold.calls.filter(call => call.op === "fdatasyncSync").length).toBe(hold.sequences.length);
+    }
     store.closeState();
   }, 30_000);
 

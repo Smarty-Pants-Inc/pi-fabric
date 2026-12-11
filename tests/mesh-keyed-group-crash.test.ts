@@ -6,12 +6,15 @@ import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { MeshStore, type MeshEvent, type MeshIdentity } from "../src/mesh/store.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
+import { KEYED_GROUP_MAX_ADMIT_MS } from "../src/mesh/event-log.js";
 
-// Keep reason: data safety. Keyed publishers queue behind a held `.lock` and commit as ONE group; the
-// child is SIGKILLed at each stage boundary of that hold, before and after each barrier the group now
+// Keep reason: data safety. Keyed publishers queue behind a held `.lock` and commit in group holds; the
+// child is SIGKILLed at each stage boundary of the first hold, before and after each barrier the group
 // shares (anchor shard, intent fence, live log, receipts, unlinks) and inside the per-event archive
-// stage. A fresh store then retries every key: each is exactly once, an event that went live keeps its
-// identity, an abandoned reservation stays a gap. Process death keeps the page cache: replay, not power loss.
+// stage. That hold admits all k unless admission runs past KEYED_GROUP_MAX_ADMIT_MS (a loaded host); the
+// cut and the expected state follow the members it admitted. A fresh store then retries every key: each
+// is exactly once, an event that went live keeps its identity, an abandoned reservation stays a gap.
+// Process death keeps the page cache: replay, not power loss.
 const roots: string[] = [];
 const from: MeshIdentity = { id: "session:group-crash", name: "group-crash", kind: "main" };
 const fixture = path.resolve("tests/fixtures/mesh-keyed-group-crash.mjs");
@@ -37,15 +40,18 @@ afterEach(() => {
 
 const cuts = ["anchor-renamed", "anchor-barrier", "intent-renamed", "intent-barrier", "address-1-renamed", "address-1-barrier",
   "first-live", "last-live", "live-barrier", "receipt-renamed", "receipt-barrier", "unlinked", "unlink-barrier"] as const;
-// Raw state the death leaves, by cut: how many events are live, and which group files exist.
-const stateAt = (cut: typeof cuts[number], k: number) => {
+// Raw state the death leaves among the hold's m members, by cut: how many events are live, and which
+// group files exist.
+const stateAt = (cut: typeof cuts[number], m: number) => {
   const order = cuts.indexOf(cut);
   return {
-    live: order >= cuts.indexOf("last-live") ? k : order >= cuts.indexOf("first-live") ? 1 : 0,
-    intents: order >= cuts.indexOf("intent-renamed") && order < cuts.indexOf("unlinked") ? k : 0,
-    receipts: order >= cuts.indexOf("receipt-renamed") ? k : 0,
+    live: order >= cuts.indexOf("last-live") ? m : order >= cuts.indexOf("first-live") ? 1 : 0,
+    intents: order >= cuts.indexOf("intent-renamed") && order < cuts.indexOf("unlinked") ? m : 0,
+    receipts: order >= cuts.indexOf("receipt-renamed") ? m : 0,
   };
 };
+// Wall clock against an mtime: room for clock slew only (a coarse mtime errs early, never late).
+const CLOCK_SLACK_MS = 10;
 
 describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at each stage boundary, fresh retry", () => {
   const cases = [1, 2, 8].flatMap(k => cuts.filter(cut => k > 1 || cut !== "first-live").map(cut => [k, cut] as const));
@@ -62,16 +68,30 @@ describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at ea
 
     const crashed = await run(root, packets, cut);
     expect(crashed, crashed.stderr).toMatchObject({ code: null, signal: "SIGKILL" });
-    expect(JSON.parse(fs.readFileSync(path.join(base, "cut.json"), "utf8")).cut).toBe(cut);
+    const record = JSON.parse(fs.readFileSync(path.join(base, "cut.json"), "utf8")) as { cut: string; members: number; admittedAfterMs?: number };
+    expect(record.cut).toBe(cut);
+    // The first hold admitted m of the k queued publishes (k is within the count cap): all of them, unless
+    // its admission ran past the time cap.
+    const m = record.members;
+    expect(m).toBeGreaterThanOrEqual(1);
+    expect(m).toBeLessThanOrEqual(k);
+    if (m < k) expect(record.admittedAfterMs).toBeGreaterThanOrEqual(KEYED_GROUP_MAX_ADMIT_MS - CLOCK_SLACK_MS);
 
     // The state the death left, read raw.
-    const expected = stateAt(cut, k);
+    const expected = stateAt(cut, m);
     const before = liveEvents(root);
     expect(before[0]).toEqual(seed);
     expect(before.length - 1).toBe(expected.live);
     const shard = path.join(archiveDir, "sequence-index", "0");
     for (const [index, packet] of packets.entries()) {
       const sequence = seed.sequence + 1 + index;
+      if (index >= m) {
+        // Still queued for a later hold: nothing reserved, written or renamed.
+        expect(fs.existsSync(path.join(shard, `${sequence}.json`))).toBe(false);
+        expect(fs.existsSync(receipt(root, packet.dedupeKey, ".pending.json"))).toBe(false);
+        expect(fs.existsSync(receipt(root, packet.dedupeKey))).toBe(false);
+        continue;
+      }
       const indexed = JSON.parse(fs.readFileSync(path.join(shard, `${sequence}.json`), "utf8"));
       // A negative anchor before any intent; an address only after the archive line is synced.
       if (index >= expected.live && !(cut.startsWith("address-1") && index === 0)) expect(indexed).toEqual({ sequence, absent: true });
@@ -95,7 +115,7 @@ describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at ea
       // other was never published and takes a new sequence.
       const original = kept.get(packet.dedupeKey);
       if (original) expect(accepted[index]).toEqual(original);
-      else expect(accepted[index]!.sequence).toBeGreaterThan(seed.sequence + k);
+      else expect(accepted[index]!.sequence).toBeGreaterThan(seed.sequence + m);
     }
     const events = liveEvents(root);
     for (const packet of packets) expect(events.filter(event => event.dedupeKey === packet.dedupeKey)).toHaveLength(1);
@@ -108,7 +128,7 @@ describe.skipIf(process.platform !== "linux")("keyed group commit: SIGKILL at ea
       expect(fs.existsSync(receipt(root, event.dedupeKey!, ".pending.json"))).toBe(false);
     }
     // Abandoned reservations never resolve.
-    for (let sequence = seed.sequence + 1; sequence <= seed.sequence + k; sequence++) {
+    for (let sequence = seed.sequence + 1; sequence <= seed.sequence + m; sequence++) {
       if (!events.some(event => event.sequence === sequence)) expect(archive.lookup(sequence)).toBeUndefined();
     }
     expect(archive.pending()).toBeUndefined();

@@ -1,7 +1,9 @@
-// Real isolated keyed publishers that queue behind a held `.lock` and commit as one group, SIGKILLed at
-// one named stage boundary of that group hold. Loaded from source; it only touches the private fixture
-// directory its parent test made. No network or live mesh. Process death keeps the page cache: this is
-// not a power cut.
+// Real isolated keyed publishers that queue behind a held `.lock` and commit in group holds, SIGKILLed
+// at one named stage boundary of the FIRST group hold. That hold admits all k queued publishes unless
+// its admission runs past KEYED_GROUP_MAX_ADMIT_MS (a loaded host); the cut is counted over the members
+// it admitted, which cut.json reports with how long admission ran. Loaded from source; it only touches
+// the private fixture directory its parent test made. No network or live mesh. Process death keeps the
+// page cache: this is not a power cut.
 // argv: <mesh root> <packets json array> <cut>
 import fs from "node:fs";
 import path from "node:path";
@@ -27,9 +29,12 @@ const trace = [];
 let armed = false;
 const counts = { index: 0, intent: 0, receipt: 0, live: 0, unlink: 0 };
 let after = ""; // the last counted step, for the barrier that follows it
+// The first hold's members (its anchors before its shard barrier), and when that barrier began after
+// `.lock` was taken (the owner record is written at acquisition, before the hold's work).
+let members = 0, admittedAfterMs;
 const die = at => {
   // Evidence only, beside (not inside) the mesh root and archive.
-  fs.writeFileSync(path.join(path.dirname(root), "cut.json"), JSON.stringify({ cut, at, trace }));
+  fs.writeFileSync(path.join(path.dirname(root), "cut.json"), JSON.stringify({ cut, at, members, admittedAfterMs, trace }));
   process.kill(process.pid, "SIGKILL");
   throw new Error("SIGKILL unexpectedly returned");
 };
@@ -48,40 +53,53 @@ fs.renameSync = (from, to) => {
   if (!armed) return;
   const target = String(to);
   if (path.dirname(path.dirname(target)) === indexRoot && target.endsWith(".json")) {
+    // Anchors until the hold's shard barrier, then each member's address in turn.
     counts.index++;
-    if (counts.index === k) step("anchor-renamed", `rename:${target}`);
-    else if (counts.index === k + 1) step("address-1-renamed", `rename:${target}`);
+    if (members && counts.index === members + 1) step("address-1-renamed", `rename:${target}`);
     else trace.push(`rename:${target}`);
   } else if (target.endsWith(".pending.json")) {
-    if (++counts.intent === k) step("intent-renamed", `rename:${target}`);
+    if (++counts.intent === members) step("intent-renamed", `rename:${target}`);
   } else if (path.dirname(target) === receipts && target.endsWith(".json")) {
-    if (++counts.receipt === k) step("receipt-renamed", `rename:${target}`);
+    if (++counts.receipt === members) step("receipt-renamed", `rename:${target}`);
   }
 };
 fs.fsyncSync = fd => {
+  const file = descriptors.get(fd) ?? `fd:${fd}`;
+  if (armed && !members && counts.index > 0 && path.dirname(file) === indexRoot && fs.fstatSync(fd).isDirectory()) {
+    // The hold's shard barrier begins once admission has stopped: every admitted member's anchor is
+    // renamed (the last rename is the step right before this barrier) and none is durable by name yet.
+    members = counts.index;
+    try { admittedAfterMs = Date.now() - fs.statSync(path.join(root, ".lock", "owner")).mtimeMs; } catch { /* unknown */ }
+    step("anchor-renamed", `before-dir:${file}`);
+    sync(fd);
+    step("anchor-barrier", `dir:${file}`);
+    return;
+  }
   sync(fd);
   if (!armed) return;
-  const file = descriptors.get(fd) ?? `fd:${fd}`;
   if (fs.fstatSync(fd).isDirectory()) {
-    if (after === "anchor-renamed" && path.dirname(file) === indexRoot) step("anchor-barrier", `dir:${file}`);
-    else if (after === "address-1-renamed" && path.dirname(file) === indexRoot) step("address-1-barrier", `dir:${file}`);
+    if (after === "address-1-renamed" && path.dirname(file) === indexRoot) step("address-1-barrier", `dir:${file}`);
     else if (after === "intent-renamed" && file === receipts) step("intent-barrier", `dir:${file}`);
     else if (after === "receipt-renamed" && file === receipts) step("receipt-barrier", `dir:${file}`);
-    else if (after === "unlinked" && file === receipts) step("unlink-barrier", `dir:${file}`);
+    else if (after === "unlinked" && file === receipts) {
+      step("unlink-barrier", `dir:${file}`);
+      armed = false; // The first hold is complete: any later hold is not traced.
+    }
   } else if (file === live && after === "last-live") step("live-barrier", `fsync:${file}`);
 };
 fs.appendFileSync = (file, ...rest) => {
   const result = append(file, ...rest);
   if (armed && String(file) === live) {
     counts.live++;
+    // With one member admitted, its append is both the first and the last.
     if (counts.live === 1 && k > 1) step("first-live", `append:${file}`);
-    if (counts.live === k) step("last-live", `append:${file}`);
+    if (counts.live === members) step("last-live", `append:${file}`);
   }
   return result;
 };
 fs.rmSync = (file, ...rest) => {
   const result = remove(file, ...rest);
-  if (armed && String(file).endsWith(".pending.json") && ++counts.unlink === k) step("unlinked", `unlink:${file}`);
+  if (armed && String(file).endsWith(".pending.json") && ++counts.unlink === members) step("unlinked", `unlink:${file}`);
   return result;
 };
 const store = new MeshStore(root, 64 * 1024, 100, { lockTimeoutMs: 20_000 });
@@ -92,4 +110,4 @@ await new MeshLock(root, { lockTimeoutMs: 20_000 }, () => undefined).withLockAcr
   armed = true; // Only the group hold that follows is traced.
 });
 await Promise.allSettled(started);
-throw new Error(`Group crash point ${cut} was not reached`);
+throw new Error(`Group crash point ${cut} was not reached (first hold: ${members} of ${k} members)`);

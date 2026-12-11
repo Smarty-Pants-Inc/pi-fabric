@@ -101,12 +101,12 @@ interface LinkProcess {
   diagnostics(): string;
 }
 
-const startLink = (base: string, remote: "ryzen2" | "ryzen3", env: NodeJS.ProcessEnv): LinkProcess => {
+const startLink = (base: string, remote: "ryzen2" | "ryzen3", bin: string, env: NodeJS.ProcessEnv): LinkProcess => {
   // Each link is its own installed CLI process, not runBridge()/MeshBridge in the test process.
   // Each also runs the actual installed agent command as its stdio transport.
-  const child = spawn(process.execPath, [BIN, "run", "--mesh", path.join(base, "ryzen1"), "--name", "ryzen1",
+  const child = spawn(process.execPath, [bin, "run", "--mesh", path.join(base, "ryzen1"), "--name", "ryzen1",
     "--remote", remote, "--cursor", path.join(base, `${remote}.json`), "--call-timeout-ms", "5000", "--",
-    process.execPath, BIN, "agent", "--mesh", path.join(base, remote), "--peer", "ryzen1"], {
+    process.execPath, bin, "agent", "--mesh", path.join(base, remote), "--peer", "ryzen1"], {
     env, stdio: ["ignore", "ignore", "pipe"], timeout: PROCESS_DEADLINE_MS, killSignal: "SIGTERM",
   });
   let stderr = "";
@@ -157,7 +157,7 @@ const relaySocket = (runtime: string, remote: string): string => {
   return matches[0]!;
 };
 
-const fixture = async () => {
+const fixture = async (mixed = false) => {
   expect(HOSTED, "real CLI fixture must never execute locally").toBe(true);
   expect(fs.existsSync(BUILT_CLI), "parent must run bun run build FIRST").toBe(true);
   // Exclusive private allocation. Product sockets and the connector probe use short
@@ -174,7 +174,21 @@ const fixture = async () => {
     new MeshStore(path.join(base, name), 256 * 1024, 500, { stateBackend: "file" })]));
   const mains = Object.fromEntries(await Promise.all(Object.entries(stores).map(async ([name, store]) => [name, await native(store, name)] as const)));
   const env = { ...process.env, HOME: home, XDG_RUNTIME_DIR: runtime, PI_FABRIC_MESH_STATE_BACKEND: "file" };
-  const links = [startLink(base, "ryzen2", env), startLink(base, "ryzen3", env)];
+  // A real release path, not a symlink to the checkout: import.meta.url in the
+  // built CLI and the kernel's argv must identify the same installed generation.
+  fs.symlinkSync(path.resolve("node_modules"), path.join(base, "node_modules"));
+  const install = (sha: string) => {
+    const root = path.join(base, "releases", sha);
+    const bin = path.join(root, "bin", "mesh-bridge");
+    fs.mkdirSync(path.dirname(bin), { recursive: true, mode: 0o700 });
+    fs.copyFileSync(BIN, bin);
+    fs.copyFileSync("package.json", path.join(root, "package.json"));
+    fs.cpSync(path.dirname(BUILT_CLI), path.join(root, "dist"), { recursive: true });
+    return bin;
+  };
+  const first = install("a".repeat(40));
+  const second = mixed ? install("b".repeat(40)) : first;
+  const links = [startLink(base, "ryzen2", first, env), startLink(base, "ryzen3", second, env)];
   await Promise.all(links.map(link => link.ready));
   expect(links[0]!.child.pid).toBeGreaterThan(0);
   expect(links[1]!.child.pid).toBeGreaterThan(0);
@@ -212,8 +226,8 @@ describe.skipIf(!HOSTED)("real two-process built mesh-bridge relay (hosted Linux
     expect(f.links.map(link => link.diagnostics()).join("\n")).not.toContain(marker);
   }, 30_000);
 
-  it.each([1, 3])("relays %s sensitive controls through two real link processes without hub body persistence", async count => {
-    const f = await fixture();
+  it.each([[1, false], [3, true]] as const)("relays %s sensitive controls through two real link processes without hub body persistence (mixed releases: %s)", async (count, mixed) => {
+    const f = await fixture(mixed);
     const a = f.stores.ryzen3!, b = f.stores.ryzen2!, hub = f.stores.ryzen1!;
     const source = f.mains.ryzen3!, target = f.mains.ryzen2!;
     const directory = new ParticipantDirectory(a, { enabled: true, hostId: source.identity.id, rootId: source.identity.id, identity: source.identity });

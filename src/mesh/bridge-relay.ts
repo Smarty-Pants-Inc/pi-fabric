@@ -18,7 +18,19 @@ export class BridgeRelayUnavailableError extends Error {
   }
 }
 
+// Relay wire version, independent of both the registration schema and the release SHA.
+const RELAY_PROTOCOL_VERSION = 1;
+const PROTOCOL_MISMATCH = "FABRIC_RELAY_PROTOCOL_MISMATCH";
+export class BridgeRelayProtocolMismatchError extends Error {
+  readonly code = PROTOCOL_MISMATCH;
+  constructor() {
+    super("Bridge relay protocol version mismatch");
+    this.name = "BridgeRelayProtocolMismatchError";
+  }
+}
+
 const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
+const RELEASE_SHA = /^[a-f0-9]{40}$/;
 const DEADLINE_MS = 4_000;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES = 8 * 1024;
@@ -68,6 +80,13 @@ interface Registration extends Binding {
 }
 interface ProcIdentity extends Binding { pid: number; startTicks: string }
 interface RegisteredPeer { credentials: PeerInfo; identity: ProcIdentity }
+interface Releases { root: string; directory: Directory }
+
+const trustedEntry = (stat: fs.Stats, uid: number): boolean => {
+  // Root-owned sticky ancestors (e.g. /tmp) cannot unlink another uid's owned entry.
+  const stickyRoot = stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o1000) !== 0;
+  return (stat.uid === uid || stat.uid === 0) && ((stat.mode & 0o022) === 0 || stickyRoot);
+};
 
 /** Every component is opened no-follow, held, and checked again before any pathname commit. */
 const pinDirectory = (uid: number): Directory => {
@@ -75,40 +94,43 @@ const pinDirectory = (uid: number): Directory => {
   if (configured !== undefined && (!configured || !path.isAbsolute(configured))) throw unavailable();
   const home = path.resolve(os.homedir());
   const base = configured === undefined ? path.join(home, ".local", "state") : path.resolve(configured);
-  const parts = path.join(base, "mesh-bridge", "relay").split(path.sep).filter(Boolean);
   const baseDepth = base.split(path.sep).filter(Boolean).length;
   const homeDepth = home.split(path.sep).filter(Boolean).length;
   const createFrom = configured === undefined ? homeDepth : baseDepth;
-  const pins: Array<Pin & { at: string; strict: boolean; own: boolean }> = [];
-  const validate = (stat: fs.Stats, strict: boolean, own: boolean): void => {
-    // Root-owned sticky ancestors (e.g. /tmp) cannot unlink another uid's owned entry.
-    const stickyRoot = stat.uid === 0 && (stat.mode & 0o1000) !== 0;
-    if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) ||
-      ((stat.mode & 0o022) !== 0 && !stickyRoot) ||
-      (own && stat.uid !== uid) || (strict && (stat.mode & 0o7777) !== 0o700)) throw unavailable();
+  return pinDirectoryTree(path.join(base, "mesh-bridge", "relay"), uid, depth => ({
+    create: depth > createFrom,
+    strict: depth > baseDepth || (configured !== undefined && depth === baseDepth),
+    own: configured === undefined && depth === homeDepth,
+  }));
+};
+
+type DirectoryPolicy = { create?: boolean; strict?: boolean; own?: boolean };
+const pinDirectoryTree = (rootPath: string, uid: number, policy: (depth: number) => DirectoryPolicy = () => ({})): Directory => {
+  const parts = rootPath.split(path.sep).filter(Boolean);
+  const pins: Array<Pin & { at: string; rules: DirectoryPolicy }> = [];
+  const validate = (stat: fs.Stats, { strict, own }: DirectoryPolicy): void => {
+    if (!stat.isDirectory() || !trustedEntry(stat, uid) || ((strict || own) && stat.uid !== uid) ||
+      (strict && (stat.mode & 0o7777) !== 0o700)) throw unavailable();
   };
   try {
     const root = fs.openSync("/", DIR_FLAGS);
-    const rootStrict = configured !== undefined && baseDepth === 0;
-    const rootOwn = rootStrict || (configured === undefined && homeDepth === 0);
-    pins.push({ fd: root, stat: fs.fstatSync(root), at: "/", strict: rootStrict, own: rootOwn });
-    validate(pins[0]!.stat, rootStrict, rootOwn);
+    pins.push({ fd: root, stat: fs.fstatSync(root), at: "/", rules: policy(0) });
+    validate(pins[0]!.stat, pins[0]!.rules);
     for (let index = 0; index < parts.length; index++) {
       const parent = pins[pins.length - 1]!;
       const at = `/proc/self/fd/${parent.fd}/${parts[index]!}`;
+      const rules = policy(index + 1);
       let fd: number;
       try { fd = fs.openSync(at, DIR_FLAGS); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || index < createFrom) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !rules.create) throw error;
         try { fs.mkdirSync(at, { mode: 0o700 }); }
         catch (mkdirError) { if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError; }
         fd = fs.openSync(at, DIR_FLAGS);
       }
-      const strict = index >= baseDepth || (configured !== undefined && index === baseDepth - 1);
-      const own = strict || (configured === undefined && index === homeDepth - 1);
-      const pin = { fd, stat: fs.fstatSync(fd), at, strict, own };
+      const pin = { fd, stat: fs.fstatSync(fd), at, rules };
       pins.push(pin);
-      validate(pin.stat, strict, own);
+      validate(pin.stat, rules);
       if (!sameInode(pin.stat, fs.lstatSync(at))) throw unavailable();
     }
     const last = pins[pins.length - 1]!;
@@ -116,7 +138,7 @@ const pinDirectory = (uid: number): Directory => {
     const check = (): void => {
       for (const pin of pins) {
         const now = fs.fstatSync(pin.fd);
-        validate(now, pin.strict, pin.own);
+        validate(now, pin.rules);
         if (!sameInode(pin.stat, now) || !sameInode(now, fs.lstatSync(pin.at))) throw unavailable();
       }
       if (!sameInode(last.stat, fs.statSync(`${route}/.`))) throw unavailable();
@@ -164,8 +186,34 @@ const startTicks = (pid: number): string => {
 };
 const canonical = (value: string, cwd: string): string => fs.realpathSync(path.resolve(cwd, value));
 
+/** Resolve only the exact release layout, without following any script-path symlink. */
+const inspectScript = (value: string, cwd: string, releases: Releases, uid: number): string => {
+  // Do not normalize '..' across a component the kernel might resolve as a symlink.
+  if (value.split(path.sep).includes("..")) throw unavailable();
+  const script = path.resolve(cwd, value);
+  const [sha, bin, name, extra] = path.relative(releases.root, script).split(path.sep);
+  if (!sha || !RELEASE_SHA.test(sha) || bin !== "bin" || name !== "mesh-bridge" || extra !== undefined) throw unavailable();
+  const pins: Array<Pin & { at: string }> = [];
+  try {
+    releases.directory.check();
+    let route = releases.directory.route;
+    for (const component of [sha, bin, name]) {
+      const at = `${route}/${component}`;
+      const fd = fs.openSync(at, component === name ? O_PATH | fs.constants.O_NOFOLLOW : DIR_FLAGS);
+      const stat = fs.fstatSync(fd);
+      pins.push({ fd, stat, at });
+      if (!trustedEntry(stat, uid) || (component === name ? !stat.isFile() : !stat.isDirectory())) throw unavailable();
+      route = `/proc/self/fd/${fd}`;
+    }
+    releases.directory.check();
+    if (fs.realpathSync.native(script) !== script || !sameInode(pins[2]!.stat, fs.lstatSync(script)) ||
+      pins.some(pin => !sameInode(pin.stat, fs.lstatSync(pin.at)))) throw unavailable();
+    return script;
+  } finally { for (const pin of pins.reverse()) closeFd(pin.fd); }
+};
+
 /** Main script is argv[1], not a matching token in flags or in the transport command. */
-const inspectProcess = (pid: number, uid: number, expected: Binding, remote?: string): ProcIdentity => {
+const inspectProcess = (pid: number, uid: number, expected: Binding, releases: Releases, remote?: string): ProcIdentity => {
   if (!Number.isSafeInteger(pid) || pid <= 0 || fs.statSync(`/proc/${pid}`).uid !== uid) throw unavailable();
   const before = startTicks(pid);
   const nodePath = fs.realpathSync(`/proc/${pid}/exe`);
@@ -173,8 +221,8 @@ const inspectProcess = (pid: number, uid: number, expected: Binding, remote?: st
   const raw = procText(`/proc/${pid}/cmdline`, 64 * 1024);
   if (!raw.endsWith("\0")) throw unavailable();
   const argv = raw.slice(0, -1).split("\0");
-  if (!argv[0] || !argv[1] || argv[1].startsWith("-") || argv[2] !== "run" || nodePath !== expected.nodePath ||
-    canonical(argv[1], cwd) !== expected.bridgeScriptPath) throw unavailable();
+  if (!argv[0] || !argv[1] || argv[1].startsWith("-") || argv[2] !== "run" || nodePath !== expected.nodePath) throw unavailable();
+  const bridgeScriptPath = inspectScript(argv[1], cwd, releases, uid);
   const flags = new Map<string, string>();
   for (let index = 3; index < argv.length; index += 2) {
     if (argv[index] === "--") break;
@@ -191,7 +239,7 @@ const inspectProcess = (pid: number, uid: number, expected: Binding, remote?: st
     canonical(mesh, cwd) !== expected.meshRoot || !flags.get("cursor")) throw unavailable();
   if (startTicks(pid) !== before || fs.realpathSync(`/proc/${pid}/exe`) !== nodePath ||
     procText(`/proc/${pid}/cmdline`, 64 * 1024) !== raw || fs.statSync(`/proc/${pid}`).uid !== uid) throw unavailable();
-  return { ...expected, pid, startTicks: before, remoteName: sourceRemote };
+  return { ...expected, pid, startTicks: before, remoteName: sourceRemote, bridgeScriptPath };
 };
 
 const pinSocket = (directory: Directory, name: string, uid: number): Pin => {
@@ -228,11 +276,11 @@ const readRegistration = (directory: Directory, remote: string, uid: number): { 
 const sameBinding = (a: Binding, b: Binding): boolean => a.localName === b.localName && a.remoteName === b.remoteName &&
   a.meshRoot === b.meshRoot && a.bridgeScriptPath === b.bridgeScriptPath && a.nodePath === b.nodePath;
 
-const validatePeer = (credentials: PeerInfo, expected: Binding, directory: Directory, uid: number,
+const validatePeer = (credentials: PeerInfo, expected: Binding, releases: Releases, directory: Directory, uid: number,
   currentBoot: string, remote?: string, connectedSocket?: Pin): ProcIdentity => {
   if (credentials.uid !== uid) throw unavailable();
   directory.check();
-  const identity = inspectProcess(credentials.pid, uid, expected, remote);
+  const identity = inspectProcess(credentials.pid, uid, expected, releases, remote);
   const registration = readRegistration(directory, identity.remoteName, uid);
   let socket: Pin | undefined;
   try {
@@ -314,14 +362,18 @@ const encode = (value: unknown): Buffer => {
   frame.write(text, 4, length, "utf8");
   return frame;
 };
-const READY = encode({ version: 1, ready: true });
-const OK = encode({ version: 1, ok: true });
-const REFUSED = encode({ version: 1, ok: false, code: FABRIC_RELAY_DESTINATION_UNAVAILABLE });
-const IDEMPOTENCY_REFUSED = encode({ version: 1, ok: false, code: FABRIC_IDEMPOTENCY_KEY_REUSED });
-const parse = (buffer: Buffer): unknown => {
+const READY = encode({ version: RELAY_PROTOCOL_VERSION, ready: true });
+const OK = encode({ version: RELAY_PROTOCOL_VERSION, ok: true });
+const REFUSED = encode({ version: RELAY_PROTOCOL_VERSION, ok: false, code: FABRIC_RELAY_DESTINATION_UNAVAILABLE });
+const IDEMPOTENCY_REFUSED = encode({ version: RELAY_PROTOCOL_VERSION, ok: false, code: FABRIC_IDEMPOTENCY_KEY_REUSED });
+const PROTOCOL_REFUSED = encode({ version: RELAY_PROTOCOL_VERSION, ok: false, code: PROTOCOL_MISMATCH });
+const parseRelayFrame = (buffer: Buffer): Record<string, unknown> => {
   const text = buffer.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(buffer)) throw unavailable();
-  return JSON.parse(text);
+  const value: unknown = JSON.parse(text);
+  if (!object(value)) throw unavailable();
+  if (value.version !== RELAY_PROTOCOL_VERSION) throw new BridgeRelayProtocolMismatchError();
+  return value;
 };
 
 /** DELIVER is the only envelope. Topic/principal/origin/destination authority belongs to deliver(). */
@@ -400,6 +452,7 @@ export async function startBridgeRelay(options: {
   deliver: (sourceRemote: string, event: BridgePublish) => Promise<void>;
 }): Promise<{ send: (destinationRemote: string, event: BridgePublish) => Promise<void>; close: () => Promise<void> }> {
   let directory: Directory | undefined;
+  let releaseDirectory: Directory | undefined;
   let bindFd: number | undefined;
   let ownedSocket: Pin | undefined;
   let ownedRegistration: Pin | undefined;
@@ -444,6 +497,7 @@ export async function startBridgeRelay(options: {
     if (ownedRegistration) closeFd(ownedRegistration.fd);
     if (ownedSocket) closeFd(ownedSocket.fd);
     directory?.close();
+    releaseDirectory?.close();
     if (failed) throw unavailable();
     // deliver() has no cancellation argument. Admitted work may complete after receipt loss;
     // its slot remains occupied until settlement, and bridge teardown owns the underlying transport.
@@ -455,14 +509,16 @@ export async function startBridgeRelay(options: {
     const uid = process.getuid();
     const expected: Binding = {
       localName: options.localName, remoteName: options.remoteName,
-      meshRoot: fs.realpathSync(options.meshRoot), bridgeScriptPath: fs.realpathSync(options.bridgeScriptPath),
+      meshRoot: fs.realpathSync(options.meshRoot), bridgeScriptPath: path.resolve(options.bridgeScriptPath),
       nodePath: fs.realpathSync(process.execPath),
     };
-    if (path.basename(expected.bridgeScriptPath) !== "mesh-bridge" || path.basename(path.dirname(expected.bridgeScriptPath)) !== "bin" ||
-      !fs.statSync(expected.bridgeScriptPath).isFile() || !fs.statSync(expected.meshRoot).isDirectory() ||
-      !/^node(?:js)?$/.test(path.basename(expected.nodePath))) throw unavailable();
+    if (!fs.statSync(expected.meshRoot).isDirectory() || !/^node(?:js)?$/.test(path.basename(expected.nodePath))) throw unavailable();
+    const releaseRoot = path.dirname(path.dirname(path.dirname(expected.bridgeScriptPath)));
+    const releases = { root: releaseRoot, directory: releaseDirectory = pinDirectoryTree(releaseRoot, uid) };
     const currentBoot = bootId();
-    const own = inspectProcess(process.pid, uid, expected, options.remoteName);
+    const own = inspectProcess(process.pid, uid, expected, releases, options.remoteName);
+    // Only peer admission can use a sibling release; our registration must be for our own CLI.
+    if (!sameBinding(own, expected)) throw unavailable();
     const pinned = directory = pinDirectory(uid);
     reclaimStale(pinned, expected, uid, currentBoot);
     pinned.check();
@@ -479,17 +535,17 @@ export async function startBridgeRelay(options: {
         try {
           const credentials = await credentialsFor(socket, limit);
           if (!credentials) throw unavailable();
-          const identity = validatePeer(credentials, expected, pinned, uid, currentBoot);
+          const identity = validatePeer(credentials, expected, releases, pinned, uid, currentBoot);
           if (identity.remoteName === expected.remoteName || closed || !ready) throw unavailable();
           const peer: RegisteredPeer = { credentials, identity };
           // READY proves this server accepted the registered real source before any body is sent.
           await limit.wait(writeFrame(socket, READY, false));
-          const value = parse(await limit.wait(readFrame(socket, MAX_FRAME_BYTES, true)));
-          if (!object(value) || !exactKeys(value, ["version", "sourceRemote", "event"]) || value.version !== 1 ||
+          const value = parseRelayFrame(await limit.wait(readFrame(socket, MAX_FRAME_BYTES, true)));
+          if (!exactKeys(value, ["version", "sourceRemote", "event"]) ||
             value.sourceRemote !== peer.identity.remoteName || !publishShape(value.event) || closed || !ready ||
             deliveries.size >= MAX_DELIVERIES) throw unavailable();
-          const fresh = validatePeer(peer.credentials, expected, pinned, uid, currentBoot, peer.identity.remoteName);
-          if (fresh.startTicks !== peer.identity.startTicks) throw unavailable();
+          const fresh = validatePeer(peer.credentials, expected, releases, pinned, uid, currentBoot, peer.identity.remoteName);
+          if (fresh.startTicks !== peer.identity.startTicks || !sameBinding(fresh, peer.identity)) throw unavailable();
           limit.remaining();
           const delivery = Promise.resolve(options.deliver(fresh.remoteName, value.event));
           deliveries.add(delivery);
@@ -500,7 +556,8 @@ export async function startBridgeRelay(options: {
           await limit.wait(writeFrame(socket, OK, true));
         } catch (error) {
           if (!socket.destroyed && !socket.writableEnded) {
-            const refusal = object(error) && error.code === FABRIC_IDEMPOTENCY_KEY_REUSED ? IDEMPOTENCY_REFUSED : REFUSED;
+            const refusal = error instanceof BridgeRelayProtocolMismatchError ? PROTOCOL_REFUSED
+              : object(error) && error.code === FABRIC_IDEMPOTENCY_KEY_REUSED ? IDEMPOTENCY_REFUSED : REFUSED;
             try { await limit.wait(writeFrame(socket, refusal, true)); } catch { /* fixed refusal or connection loss only */ }
           }
         } finally { limit.finish(); socket.destroy(); incoming.delete(socket); }
@@ -559,23 +616,26 @@ export async function startBridgeRelay(options: {
           }));
           const credentials = await credentialsFor(socket, limit);
           if (!credentials) throw unavailable();
-          const identity = validatePeer(credentials, expected, pinned, uid, currentBoot, destinationRemote, destination);
-          const hello = parse(await limit.wait(readFrame(socket, 1024, false)));
-          if (!object(hello) || !exactKeys(hello, ["version", "ready"]) || hello.version !== 1 || hello.ready !== true || closed) throw unavailable();
+          const identity = validatePeer(credentials, expected, releases, pinned, uid, currentBoot, destinationRemote, destination);
+          const hello = parseRelayFrame(await limit.wait(readFrame(socket, 1024, false)));
+          if (!exactKeys(hello, ["version", "ready"]) || hello.ready !== true || closed) throw unavailable();
           // Authentication and the source-accepted handshake precede even body serialization.
-          const fresh = validatePeer(credentials, expected, pinned, uid, currentBoot, destinationRemote, destination);
-          if (fresh.startTicks !== identity.startTicks) throw unavailable();
+          const fresh = validatePeer(credentials, expected, releases, pinned, uid, currentBoot, destinationRemote, destination);
+          if (fresh.startTicks !== identity.startTicks || !sameBinding(fresh, identity)) throw unavailable();
           limit.remaining();
-          const frame = encode({ version: 1, sourceRemote: expected.remoteName, event });
+          const frame = encode({ version: RELAY_PROTOCOL_VERSION, sourceRemote: expected.remoteName, event });
           limit.remaining();
           const [, receipt] = await limit.wait(Promise.all([
             writeFrame(socket, frame, true), readFrame(socket, 1024, true),
           ]));
-          const result = parse(receipt);
-          if (object(result) && exactKeys(result, ["version", "ok", "code"]) && result.version === 1 && result.ok === false &&
-            result.code === FABRIC_IDEMPOTENCY_KEY_REUSED) throw new FabricIdempotencyKeyReusedError();
-          if (!object(result) || !exactKeys(result, ["version", "ok"]) || result.version !== 1 || result.ok !== true) throw unavailable();
+          const result = parseRelayFrame(receipt);
+          if (exactKeys(result, ["version", "ok", "code"]) && result.ok === false) {
+            if (result.code === FABRIC_IDEMPOTENCY_KEY_REUSED) throw new FabricIdempotencyKeyReusedError();
+            if (result.code === PROTOCOL_MISMATCH) throw new BridgeRelayProtocolMismatchError();
+          }
+          if (!exactKeys(result, ["version", "ok"]) || result.ok !== true) throw unavailable();
         } catch (error) {
+          if (error instanceof BridgeRelayProtocolMismatchError) throw error;
           if (object(error) && error.code === FABRIC_IDEMPOTENCY_KEY_REUSED) throw new FabricIdempotencyKeyReusedError();
           throw unavailable();
         }

@@ -696,6 +696,15 @@ const main = async (): Promise<void> => {
   // A nested explicit-model task must never inherit its parent's route attribution.
   delete childEnvironment.PI_FABRIC_ROUTE_HEADER;
   if (options.routeHeader) childEnvironment.PI_FABRIC_ROUTE_HEADER = options.routeHeader;
+  // Use only this worker attempt's admission receipt, never its parent's environment.
+  for (const key of Object.keys(childEnvironment)) {
+    const name = process.platform === "win32" ? key.toUpperCase() : key;
+    if (name === "PI_FABRIC_POLICY_CLASS" || name === "PI_FABRIC_POLICY_SHA256") delete childEnvironment[key];
+  }
+  if (options.modelPolicy) {
+    childEnvironment.PI_FABRIC_POLICY_CLASS = options.modelPolicy.class;
+    childEnvironment.PI_FABRIC_POLICY_SHA256 = options.modelPolicy.policySha256;
+  }
   if (options.actorId && options.bashTimeoutSeconds !== undefined &&
     Number.isInteger(options.bashTimeoutSeconds) && options.bashTimeoutSeconds >= 0) {
     childEnvironment.PI_FABRIC_ACTOR_BASH_TIMEOUT_S = String(options.bashTimeoutSeconds);

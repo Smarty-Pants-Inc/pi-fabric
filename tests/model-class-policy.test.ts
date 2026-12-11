@@ -48,6 +48,7 @@ afterEach(async () => {
   await Promise.all(actorManagers.splice(0).map(manager => manager.close()));
   await Promise.all(managers.splice(0).map(manager => manager.close()));
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
@@ -55,6 +56,7 @@ function fixture(options: {
   configured?: boolean;
   table?: unknown;
   agents?: Partial<typeof DEFAULT_FABRIC_CONFIG.agents>;
+  piBinary?: string;
   preparePiModel?: (model: string | undefined) => Promise<string | void>;
 } = {}) {
   const root = scratch();
@@ -66,8 +68,9 @@ function fixture(options: {
     modelPolicy: { ...DEFAULT_FABRIC_CONFIG.agents.modelPolicy, ...options.agents?.modelPolicy,
       ...(options.configured === false ? {} : { classTablePath: tablePath }) },
   }, {
-    workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot,
+    workerPath: path.resolve(options.piBinary ? "src/worker.ts" : "tests/fixtures/fake-worker.mjs"), runRoot,
     rootSessionCwd: () => root,
+    ...(options.piBinary ? { piBinary: options.piBinary } : {}),
     ...(options.preparePiModel ? { preparePiModel: options.preparePiModel } : {}),
   });
   managers.push(manager);
@@ -188,6 +191,28 @@ describe("host model-class admission", () => {
       expect(result).not.toHaveProperty("modelPolicy");
     }
     expect(state.launch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])("exports only admitted policy facts to the Pi child (configured=%s)", async configured => {
+    vi.stubEnv("PI_FABRIC_POLICY_CLASS", "parent-class");
+    vi.stubEnv("PI_FABRIC_POLICY_SHA256", "parent-digest");
+    const root = scratch();
+    const piBinary = path.join(root, "policy-pi.mjs");
+    const observed = path.join(root, "policy-env.json");
+    fs.writeFileSync(piBinary, `
+      import fs from "node:fs";
+      fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+        class: process.env.PI_FABRIC_POLICY_CLASS,
+        policySha256: process.env.PI_FABRIC_POLICY_SHA256,
+      }));
+      await import(${JSON.stringify(new URL("./fixtures/fake-pi-model.mjs", import.meta.url).href)});
+    `);
+    const { manager } = fixture({ configured, piBinary });
+    const result = await manager.run({ ...request, extensions: false });
+    expect(result.status, result.error).toBe("completed");
+    expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual(configured
+      ? { class: request.policyClass, policySha256: document().sha256 }
+      : {});
   });
 
   it.each([null, "not json", { version: 3 }, { ...document(), sha256: "wrong" }])("refuses an unusable table before launch: %j", async (table) => {

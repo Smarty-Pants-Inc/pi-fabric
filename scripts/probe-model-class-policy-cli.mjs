@@ -22,21 +22,25 @@ const row = (name, model, thinking) => ({ class: name, workload: { id: name, tex
 const exception = (seat_or_role, until) => ({ seat_or_role, until, model: 'policy-probe/denied', thinking: 'max',
   link, reason: 'Offline policy probe', recorded_by: 'test' });
 const body = {
+  version: 1,
   rows: [row('task-normal', 'allowed', 'max'), row('task-simple', 'allowed', 'low'), row('task-guarded', 'guarded', 'max')],
   exceptions: [exception('task-normal', '2999-01-01'), exception('task-simple', '2001-01-01')],
+  floors: { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh', 'cliproxyapi/gpt-6-luna': 'xhigh' },
 };
-const makeTable = (content, floors) => {
+const makeTable = (content) => {
   const canonical = JSON.stringify(content, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-  return { version: 1, ...content, floors, sha256: createHash('sha256').update(canonical, 'utf8').digest('hex') };
+  return { ...content, sha256: createHash('sha256').update(canonical, 'utf8').digest('hex') };
 };
-const floors = { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh', 'cliproxyapi/gpt-6-luna': 'xhigh' };
-const validTable = makeTable(body, floors);
+const validTable = makeTable(body);
 const tableSha256 = validTable.sha256;
 const validationCases = {
-  'missing-floor': { table: { ...validTable, floors: { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh' } },
+  'missing-floors': { table: { ...validTable, floors: undefined }, denial: /invalid model policy schema/ },
+  'missing-floor': { table: makeTable({ ...body, floors: { 'cliproxyapi-anthropic/claude-haiku-*': 'xhigh' } }),
     denial: /must retain xhigh or max floors/ },
-  'non-url-link': { table: makeTable({ ...body, exceptions: [{ ...body.exceptions[0], link: 'approval reference' }, body.exceptions[1]] }, floors),
+  'changed-floor': { table: { ...validTable, floors: { ...body.floors, 'cliproxyapi/gpt-6-luna': 'max' } },
+    denial: /model policy sha256 mismatch/ },
+  'non-url-link': { table: makeTable({ ...body, exceptions: [{ ...body.exceptions[0], link: 'approval reference' }, body.exceptions[1]] }),
     denial: /does not allow policy-probe\/denied at thinking max/ },
 };
 const assertReceipt = (record) => assert.deepEqual(record.modelPolicy, { policyVersion: 1, policySha256: tableSha256,
@@ -250,6 +254,6 @@ try {
   }
   if (validationFailures.length) throw new AggregateError(validationFailures, 'Class-table validation probe failed');
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ passed: true, configured, unconfigured, validation }, null, 2));
-  console.log('PASS: actual Pi CLI; class table refused no-class, unknown-class, outside-row, expired-exception and fallback-outside-row for session and durable spawn, run, create and a nested actor-owned spawn; in-row, exception, fallback, durable, actor-activation and actor-child workers were admitted with a versioned modelPolicy receipt on every run record; with no table configured the same requests ran unchanged and recorded no class fields. Missing required floor and non-URL exception link were refused without starting a worker.');
+  console.log('PASS: actual Pi CLI; class table refused no-class, unknown-class, outside-row, expired-exception and fallback-outside-row for session and durable spawn, run, create and a nested actor-owned spawn; in-row, exception, fallback, durable, actor-activation and actor-child workers were admitted with a versioned modelPolicy receipt on every run record; with no table configured the same requests ran unchanged and recorded no class fields. Missing floors, a missing required floor, a floor changed without recomputing the digest, and a non-URL exception link were refused without starting a worker.');
 } catch (error) { failure = error; console.error(error); }
 if (failure) process.exitCode = 1;

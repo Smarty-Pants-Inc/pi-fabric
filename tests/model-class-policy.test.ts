@@ -31,9 +31,9 @@ const sorted = (value: unknown) => JSON.stringify(value, (_key, child: unknown) 
   child && typeof child === "object" && !Array.isArray(child)
     ? Object.fromEntries(Object.entries(child).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : child);
 const document = (table: { rows?: unknown[]; exceptions?: unknown[] } = {}) => {
-  const body = { rows: table.rows ?? rows, exceptions: table.exceptions ?? [] };
   const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
-  return { version: 1, ...body, floors, sha256: createHash("sha256").update(sorted(body)).digest("hex") };
+  const body = { version: 1, rows: table.rows ?? rows, exceptions: table.exceptions ?? [], floors };
+  return { ...body, sha256: createHash("sha256").update(sorted(body)).digest("hex") };
 };
 const scratch = () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-model-class-"));

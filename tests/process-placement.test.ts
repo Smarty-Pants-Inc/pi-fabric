@@ -147,11 +147,11 @@ describe("host process task placement", () => {
     const row = { allowed: [{ model: "test/model", provider_family: "openai", thinking: "high" }],
       class: "task-normal", reviewer_provider_differs_from_writer: false, v1_roles: [], v2_points: [],
       workload: { id: "test", text: "Remote placement test" } };
-    const body = { exceptions: [], rows: [row] };
+    const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
+    const body = { exceptions: [], floors, rows: [row], version: 1 };
     const sha256 = createHash("sha256").update(JSON.stringify(body)).digest("hex");
     const tablePath = path.join(f.profile, "model-policy.json");
-    const floors = { "cliproxyapi-anthropic/claude-haiku-*": "xhigh", "cliproxyapi/gpt-6-luna": "xhigh" };
-    fs.writeFileSync(tablePath, JSON.stringify({ ...body, floors, version: 1, sha256 }));
+    fs.writeFileSync(tablePath, JSON.stringify({ ...body, sha256 }));
     f.config.modelPolicy = { ...f.config.modelPolicy, classTablePath: tablePath };
     const request = { task: "placed class", model: "test/model", thinking: "high", policyClass: "task-normal" } as const;
     const result = await f.manager.run(request);

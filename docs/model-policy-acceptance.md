@@ -53,7 +53,7 @@ The probe starts the real Pi CLI in RPC mode with the compiled extension and the
 
 The `unconfigured` session uses the same host without the setting: a request with no class and a request naming an unknown class both run, and no record carries a `modelPolicy` receipt. A workspace `.pi/fabric.json` that tries to set the path does not change the result.
 
-Two more sessions exercise malformed policy inputs: one removes a required floor without changing the embedded digest; the other replaces a live exception's approval URL with non-URL text and recomputes the digest. Both must refuse with `FABRIC_MODEL_CLASS_DENIED` and leave no worker record or worker inference. Both requests were admitted on `9db295862`.
+Separate sessions exercise four invalid inputs: a missing `floors` object, a missing required floor even with a recomputed digest, a changed floor with a stale digest, and a live exception with a non-URL link and a recomputed digest. Each must refuse with `FABRIC_MODEL_CLASS_DENIED` and leave no worker record or worker inference.
 
 Retained output per session: `command.json`, `events.jsonl`, `public-tool-result.json`, `guest-value.json`, `run-records.json`, `native-state-receipts.jsonl`, `stderr.log`, `runs/`, `profile/` and `workspace/`, plus a top-level `summary.json`. The probe waits for Main and the resident host to exit before it deletes its scratch state.
 

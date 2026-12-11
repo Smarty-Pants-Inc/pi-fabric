@@ -5,7 +5,7 @@ import { isIPv6 } from "node:net";
 export const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export const TASK_TIERS = ["normal", "complex", "simple", "delicate"] as const;
 type Level = typeof LEVELS[number];
-// Floors are outside the v1 digest. The table can raise, but not remove or lower, these two.
+// The table can raise, but not remove or lower, these two floors.
 const REQUIRED_FLOORS = ["cliproxyapi-anthropic/claude-haiku-*", "cliproxyapi/gpt-6-luna"] as const;
 const requiredFloorsPresent = (floors: Record<string, unknown>): boolean =>
   REQUIRED_FLOORS.every(pattern => floors[pattern] === "xhigh" || floors[pattern] === "max");
@@ -55,6 +55,8 @@ const compareKeys = (a: string, b: string): number => {
   return i - right.length;
 };
 
+const DIGEST_KEYS = ["version", "rows", "exceptions", "floors"].sort(compareKeys);
+
 // Preserve JSON integer precision and Python's int/float distinction, including
 // when unchecked metadata in rows or exceptions contains numbers.
 const canonicalNumber = (raw: string): string => {
@@ -99,7 +101,7 @@ const decode = (source: string): { document: unknown; canonicalFields: Map<strin
         const key = JSON.parse(tokens[i]!) as string;
         if (fields.has(key)) throw new Error(`duplicate policy key ${JSON.stringify(key)}`);
         i += 2; // string key and colon
-        fields.set(key, value(false, hashed || (root && (key === "rows" || key === "exceptions"))));
+        fields.set(key, value(false, hashed || (root && DIGEST_KEYS.includes(key))));
         if (tokens[i] === ",") i++;
       }
       i++;
@@ -123,7 +125,7 @@ const decode = (source: string): { document: unknown; canonicalFields: Map<strin
 };
 
 const digest = (fields: Map<string, string>): string => createHash("sha256")
-  .update(`{"exceptions":${fields.get("exceptions")},"rows":${fields.get("rows")}}`, "utf8").digest("hex");
+  .update(`{${DIGEST_KEYS.map(key => `${JSON.stringify(key)}:${fields.get(key)}`).join(",")}}`, "utf8").digest("hex");
 
 /** Parse and verify Python's compact, sorted, ensure_ascii=False canonical digest. */
 export const parseModelClassTable = (source: string): ModelClassTable => {

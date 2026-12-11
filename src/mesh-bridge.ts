@@ -339,18 +339,20 @@ export const runBridge = async (
       const warning = releaseComparison === "mismatch"
         ? `remote agent release ${agentRelease} differs from hub release ${hubRelease}`
         : hubRelease && !agentRelease ? `remote agent release unknown (not reported); cannot compare with hub release ${hubRelease}` : undefined;
+      if (warning) log(`WARN ${localName} <-> ${remoteName}: ${warning}`);
+      // A retryable first-pass refusal (busy custody: another link's pass holds a lease gate) backs off and
+      // starts again; only a permanent refusal, the transport or the start deadline ends the link (smarty-dev#13645).
+      await running.startWithBackoff(Math.max(0, startBy - Date.now()));
+      if (signal.aborted) return;
+      // A new link starts at the current log heads. Publish after its cursor is established
+      // so that even the first release alarm can reach an addressed remote Main.
       if (warning) {
-        log(`WARN ${localName} <-> ${remoteName}: ${warning}`);
         const to = meshAlarmRecipient();
         // A contended alarm write must not delay startup or affect the transport.
         if (to) releaseAlarm = local.store.publish({ topic: "ops.owner", kind: "bridge.release.alarm",
           from: { id: `bridge:${localName}`, name: "mesh-bridge", kind: "main" }, to, text: warning, data: status })
           .then(() => undefined, () => log(`could not publish bridge release alarm for ${localName} <-> ${remoteName}`));
       }
-      // A retryable first-pass refusal (busy custody: another link's pass holds a lease gate) backs off and
-      // starts again; only a permanent refusal, the transport or the start deadline ends the link (smarty-dev#13645).
-      await running.startWithBackoff(Math.max(0, startBy - Date.now()));
-      if (signal.aborted) return;
       if (process.platform === "linux") {
         try {
           const startedRelay = await startBridgeRelay({ localName, remoteName, meshRoot: local.store.root,

@@ -244,7 +244,7 @@ export const isBridgedTopic = (event: Pick<MeshEvent, "topic" | "kind"> & { to?:
   isWorkTopic(event.topic) ||
   (event.topic === "ops.owner" && (event.kind === "pr.wake" || event.kind === "inbox.age.alarm")) ||
   (event.topic === "ops.owner" && (event.kind === "bridge.lease.alarm" || event.kind === "bridge.lease.recovered" ||
-    event.kind === "bridge.delivery-age.alarm" || event.kind === "bridge.delivery-age.recovered" ||
+    event.kind === "bridge.delivery-age.alarm" || event.kind === "bridge.delivery-age.recovered" || event.kind === "bridge.release.alarm" ||
     event.kind === "bridge.legacy-baseline.alarm" || event.kind === "bridge.legacy-baseline.recovered") && isMeshAlarmTarget(event.to)) ||
   (event.topic === BRIDGE_STALL_ALARM_TOPIC && event.kind === "bridge-stall" && isMeshAlarmTarget(event.to)) ||
   (event.topic === FABRIC_MESH_OUTAGE_ALARM_TOPIC && (event.kind === "mesh-outage" || event.kind === "mesh-recovered") &&
@@ -5461,8 +5461,8 @@ export class MeshBridge {
                 return { forwarded, dropped };
               }
             }
-            // A key conflict belongs to this event, not the link. It is permanently dropped;
-            // other structural/permanent refusals keep their existing behavior.
+            // A key conflict belongs to this event, not the link. So does a permanent
+            // topic refusal, e.g. an older peer rejecting a newer owner alarm kind.
             if (isIdempotencyKeyReused(error)) {
               dropped += 1;
               this.#logIdempotencyConflict(direction, event, error);

@@ -401,7 +401,10 @@ one `WARN` per link start: `remote agent release X differs from hub release Y`. 
 known release also warns when the agent does not report a usable SHA (for example, an older
 agent). The hub publishes the same message to its mesh as an `ops.owner` event of kind
 `bridge.release.alarm`, addressed through `PI_FABRIC_MESH_ALARM_TO` using the same recipient
-selection as stall alarms. Without a configured recipient, the warning is still logged.
+selection as stall alarms. A live Main on a spoke can receive this alarm just like a delivery-age
+alarm. If an older agent does not accept this event kind, the warning and alarm remain on the
+hub and the link continues forwarding other traffic. Without a configured recipient, the warning
+is still logged.
 
 Use the same cursor path as `run` to inspect the most recent compatible handshake:
 

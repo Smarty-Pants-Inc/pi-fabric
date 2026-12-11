@@ -1015,7 +1015,7 @@ export const handleKeptTailBeforeCompact = (
       if (!auth.ok) throw new Error(auth.error);
       const { compact } = await import("@earendil-works/pi-coding-agent");
       event.signal.throwIfAborted();
-      const stream = context.modelRegistry.stream.bind(context.modelRegistry) as StreamFn;
+      const stream = context.modelRegistry.streamSimple.bind(context.modelRegistry) as StreamFn;
       const summaryStream: StreamFn = async (...args) => {
         const response = await stream(...args);
         // SDK 1.1's public compact() does not reject an aborted provider result

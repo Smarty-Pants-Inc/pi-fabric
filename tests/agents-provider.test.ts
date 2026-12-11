@@ -3148,7 +3148,6 @@ describe("AgentsProvider runner support", () => {
     ["incarnation-required", "FabricControlIncarnationRequiredError", "FABRIC_CONTROL_INCARNATION_REQUIRED"],
     ["not-yet-mirrored", "FabricParticipantNotYetMirroredError", "FABRIC_PARTICIPANT_NOT_YET_MIRRORED"],
     ["non-interactive", "FabricParticipantNonInteractiveError", "FABRIC_PARTICIPANT_NON_INTERACTIVE"],
-    ["ambiguous", "FabricProjectAgentAmbiguousError", "FABRIC_PROJECT_AGENT_AMBIGUOUS"],
     ["unresolved", "FabricProjectAgentUnresolvedError", "FABRIC_PROJECT_AGENT_UNRESOLVED"],
   ])("#201 preserves %s error metadata through normal TypeScript Fabric execution", async (scenario, name, code) => {
     const lane = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-guest-error-"));
@@ -3160,7 +3159,7 @@ describe("AgentsProvider runner support", () => {
       role: "project-agent", project: projectOf(lane) } as FabricParticipantInfo;
     const members = scenario === "incarnation-required" ? [{ ...base, ownerIncarnation: "" }]
       : scenario === "non-interactive" ? [{ ...base, interactive: false }]
-      : scenario === "ambiguous" ? [base, { ...base, id: "session:22222222-2222-4222-8222-222222222222" }] : [];
+      : scenario === "unresolved" ? [base] : []; // a tagged root nobody recorded is not a lead
     const peers = scenario === "not-yet-mirrored" ? [{ id, host: "forge" } as FabricPeerInfo] : [];
     const { provider, participants } = setup(peers, members, undefined, { cwd: lane });
     if (scenario === "directory-unavailable") {
@@ -3173,7 +3172,7 @@ describe("AgentsProvider runner support", () => {
     config.executor.kernel = "typescript";
     config.executor.runtime = "quickjs";
     const service = new FabricExecutionService(registry, config);
-    const call = scenario === "ambiguous" || scenario === "unresolved" ? "agents.projectAgent()"
+    const call = scenario === "unresolved" ? "agents.projectAgent()"
       : `agents.followUp({ id: ${JSON.stringify(id)}, message: "hello" })`;
     try {
       const result = await service.execute({
@@ -3236,7 +3235,7 @@ describe("AgentsProvider runner support", () => {
     await expect(provider.invoke("projectAgent", {}, { ...context, cwd: lane })).resolves.toMatchObject({ id: lead.id });
   });
 
-  // smarty-dev#784: a worktree agent finds its project agent by role and project.
+  // No recorded lead: a root answers for itself only; a role on another root is never authority.
   // smarty-dev#7554: run outside the checkout, whose lane may carry its own .local/lead marker.
   const leaderlessProject = () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-project-"));
@@ -3244,7 +3243,7 @@ describe("AgentsProvider runner support", () => {
     return { cwd, project: projectOf(cwd), context: { ...context, cwd } };
   };
 
-  it("returns this session's project agent", async () => {
+  it("returns the caller's own project-agent root and no other root by its role", async () => {
     const { cwd, project, context } = leaderlessProject();
     const base = {
       format: 1 as const, kind: "root" as const, name: "main", status: "idle", runner: "pi", transport: "host",
@@ -3259,9 +3258,13 @@ describe("AgentsProvider runner support", () => {
       ...base, id: "session:other", rootId: "session:other", ownerHostId: "session:other", ownerIdentityId: "session:other",
       sessionId: "other", role: "project-agent", project: "/elsewhere", cwd: "/elsewhere",
     } as FabricParticipantInfo;
-    const { provider } = setup([], [other, lead], undefined, { cwd });
+    const own = { id: "session:lead", name: "main", kind: "main" as const };
+    const { provider } = setup([], [other, lead], undefined, { cwd, identity: own });
     await expect(provider.invoke("projectAgent", {}, context)).resolves.toMatchObject({ id: "session:lead" });
     expect((await provider.describe("projectAgent", context))?.risk).toBe("read");
+    // The same directory seen from a lane: the tagged root in its project is not its lead.
+    await expect(setup([], [other, lead], undefined, { cwd }).provider.invoke("projectAgent", {}, context))
+      .rejects.toMatchObject({ code: "FABRIC_PROJECT_AGENT_UNRESOLVED", message: expect.stringContaining("SMARTY_LEAD_SESSION=session:<uuid>") });
   });
 
   // smarty-dev#2045 (security review F1 on pi-fabric#132): a mirrored root's role and project are
@@ -3281,9 +3284,10 @@ describe("AgentsProvider runner support", () => {
       ...base, id: "session:remote", rootId: "session:remote", ownerHostId: "session:remote", ownerIdentityId: "session:remote",
       sessionId: "remote", startedAt: 99, remoteHost: "forge",
     } as FabricParticipantInfo;
-    await expect(setup([], [lead, mirrored], undefined, { cwd }).provider.invoke("projectAgent", {}, context))
+    const identity = (id: string) => ({ id, name: "main", kind: "main" as const });
+    await expect(setup([], [lead, mirrored], undefined, { cwd, identity: identity(lead.id) }).provider.invoke("projectAgent", {}, context))
       .resolves.toMatchObject({ id: "session:lead" });
-    await expect(setup([], [mirrored], undefined, { cwd }).provider.invoke("projectAgent", {}, context))
+    await expect(setup([], [lead, mirrored], undefined, { cwd, identity: identity(mirrored.id) }).provider.invoke("projectAgent", {}, context))
       .rejects.toThrow(`No live project agent for ${project}`);
     // Resident delivery never elects a replacement: even a recorded integrator cannot inherit
     // a dead root's actor output, and an unrecorded mirror cannot either.

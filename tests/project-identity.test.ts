@@ -330,13 +330,36 @@ describe("project identity", () => {
       root("session:worktree", { role: "worktree-agent", project: P("/p/smarty-dev"), cwd: P("/p/smarty-dev/worktrees/x") }),
     ];
     expect(resolveProjectAgent(live, P("/p/smarty-dev"), { leadId: "session:dev-lead" }).id).toBe("session:dev-lead");
-    expect(resolveProjectAgent(live, P("/p/knowledge")).id).toBe("session:knowledge");
+    expect(resolveProjectAgent(live, P("/p/knowledge"), { selfId: "session:knowledge" }).id).toBe("session:knowledge");
   });
 
-  it("resolves a moved lane by repository identity, not the lead's local path", () => {
+  it("never elects another root by its role label, and says how to record the lead", () => {
+    const live = [
+      root("session:tagged", { role: "project-agent", project: P("/p/repo"), cwd: P("/p/repo") }),
+      root("session:lane", { role: "worktree-agent", project: P("/p/repo"), cwd: P("/p/repo/worktrees/x") }),
+    ];
+    for (const selfId of [undefined, "session:lane", "session:absent"]) {
+      expect(() => resolveProjectAgent(live, P("/p/repo"), selfId ? { selfId } : {})).toThrow(expect.objectContaining({
+        code: "FABRIC_PROJECT_AGENT_UNRESOLVED",
+        message: expect.stringMatching(/no launch lead is recorded.*SMARTY_LEAD_SESSION=session:<uuid>.*\.local\/lead/s),
+      }));
+    }
+    expect(resolveProjectAgent(live, P("/p/repo"), { selfId: "session:tagged" }).id).toBe("session:tagged");
+  });
+
+  it.each([{ remoteHost: "forge" }, { interactive: false }, { project: P("/p/other") }])(
+    "refuses the caller's own tagged root when it is %j", (patch) => {
+      const own = { ...root("session:own", { role: "project-agent", project: P("/p/repo") }), ...patch };
+      expect(() => resolveProjectAgent([own], P("/p/repo"), { selfId: own.id }))
+        .toThrow(expect.objectContaining({ code: "FABRIC_PROJECT_AGENT_UNRESOLVED" }));
+    });
+
+  it("matches the caller's own root by repository identity, not its local path", () => {
     const repository = "github.com/smarty-pants-inc/pi-fabric";
     const lead = { ...root("session:lead", { role: "project-agent", project: P("/lead/checkout") }), repository };
-    expect(resolveProjectAgent([lead], P("/moved/lane"), { repository }).id).toBe(lead.id);
+    expect(resolveProjectAgent([lead], P("/moved/lane"), { repository, selfId: lead.id }).id).toBe(lead.id);
+    expect(() => resolveProjectAgent([lead], P("/moved/lane"), { repository }))
+      .toThrow(expect.objectContaining({ code: "FABRIC_PROJECT_AGENT_UNRESOLVED" }));
   });
 
   it("uses the recorded launch lead id to resolve ambiguous same-origin roots, including its bridge mirror", () => {
@@ -346,10 +369,11 @@ describe("project identity", () => {
     expect(resolveProjectAgent([other, lead], P("/moved/lane"), { repository, leadId: lead.id }).id).toBe(lead.id);
   });
 
-  it("fails by name on ambiguous project agents instead of selecting the newest", () => {
+  it("answers only the caller's own root among several tagged roots, never the newest", () => {
     const all = [root("session:a", { role: "project-agent", project: P("/p/repo") }),
       root("session:b", { role: "project-agent", project: P("/p/repo"), startedAt: 2 })];
-    expect(() => resolveProjectAgent(all, P("/p/repo"))).toThrow(expect.objectContaining({ name: "FabricProjectAgentAmbiguousError" }));
+    expect(resolveProjectAgent(all, P("/p/repo"), { selfId: "session:a" }).id).toBe("session:a");
+    expect(() => resolveProjectAgent(all, P("/p/repo"))).toThrow(expect.objectContaining({ name: "FabricProjectAgentUnresolvedError" }));
   });
 
   describe("#3662 resident actor delivery", () => {
@@ -403,10 +427,11 @@ describe("project identity", () => {
     });
   });
 
-  it("falls back to a root without a role whose cwd is the project checkout, and explains a miss", () => {
+  it("never elects a root without a role because its cwd is the project checkout", () => {
     const older = [root("session:dev-lead", { cwd: P("/p/smarty-dev") }), root("session:worktree", { role: "worktree-agent", project: P("/p/smarty-dev") })];
-    expect(resolveProjectAgent(older, P("/p/smarty-dev")).id).toBe("session:dev-lead");
-    expect(() => resolveProjectAgent([root("session:worktree", { role: "worktree-agent", project: P("/p/smarty-dev") })], P("/p/smarty-dev")))
-      .toThrow(`No live project agent for ${P("/p/smarty-dev")}. Live roots in this project: session:worktree (worktree-agent).`);
+    for (const selfId of ["session:worktree", "session:dev-lead"]) {
+      expect(() => resolveProjectAgent(older, P("/p/smarty-dev"), { selfId }))
+        .toThrow(`No live project agent for ${P("/p/smarty-dev")}: no launch lead is recorded`);
+    }
   });
 });

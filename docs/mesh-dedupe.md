@@ -304,18 +304,18 @@ sequence `s` is admitted without a listing while
   A store whose protected intents leave room for one key lists on every
   admission, and a store full of protected intents on every refusal, as before.
 - The census is bound to the kernel's boot id (the counter and the census are
-  not synced; receipts and intents are). A reservation at or below its sequence
-  (a lost or restored counter) makes it unknown, and so does a boot id that
-  cannot be read: then every new key takes the locked listing.
-- A census requires a successful counter read. When the `sequence` counter is
-  missing, unreadable or malformed, the next sequence comes from the live log as
-  it always has, and may repeat a reservation whose intent is above the last live
-  line; so that event first withdraws the census (if it cannot, the append is
-  refused with `MeshDedupeRecoveryError`), a new key in it takes the listing, and
-  no census is left by that listing. A store's very first event has no counter
-  yet, so its first new key lists and the second one's listing leaves the census.
-  The reboot promotion of archived events, the only other writer of the counter,
-  withdraws the census first as well.
+  not synced; receipts and intents are). If the boot id cannot be read, every
+  new key takes the locked listing.
+- The `sequence` counter must be readable and at least as high as the last live
+  sequence, the highest reservation this store has seen, and the census's
+  recorded high-water. If the counter is missing, unreadable, malformed, or
+  below any of those marks, the store withdraws the census before reserving a
+  sequence. A new key then takes the locked listing without leaving a census.
+  An append that cannot withdraw the census fails with `MeshDedupeRecoveryError`.
+  This check does not change how the next sequence is chosen: a lost or rolled
+  back counter can still cause a reservation to be repeated. The reboot promotion
+  of archived events, the only other writer of the counter, withdraws the census
+  first as well.
 
 The census cannot see keys that arrive without a reservation: receipts or intents
 copied into the directory by something other than a publisher (not a supported
@@ -324,9 +324,15 @@ build of 2026-10-04 backfills for an old event. After such a change at most 256
 further keys are admitted before the next listing counts everything (255 when
 the admission that listed has already reserved its sequence), so publishers can
 take a store that such a copy filled at most 256 keys over its cap, until that
-listing evicts or refuses. The bound also assumes one boot and a reservation
-high-water that does not go back; a counter set back below the census is
-detected, one set back to a value still inside its credit is not.
+listing evicts or refuses. The bound assumes one boot and a reservation
+high-water that does not go back. A rollback that stays at or above every
+high-water known to the current store can go undetected, for example when a
+previous process reserved a sequence and failed before it reached the live log.
+
+`dedupe-census.json` is trusted like the rest of the mesh store root. The store
+creates the root with owner-only permissions (`0700`) and the census file with
+mode `0600`. Any OS user who can write the root can forge the census; the mesh
+lock does not enforce who can write the file.
 
 The census is used on Linux. There the off-lock grant is not used: admission is
 decided under the lock, by the census or by the listing, and no publish lists the
@@ -335,9 +341,9 @@ directory off-lock first. On other platforms, and in a process with
 the locked listing exactly as before, with that grant's own blind spot: keys
 copied in between its off-lock names count and its lock hold are not counted for
 that hold. Such a writer leaves no census; if it is intent-aware, its keys are
-counted by their reservations. An ordinary unkeyed publish neither reads
-nor writes the census; byte-triggered compaction, keyed or not, runs the listing
-and so leaves one.
+counted by their reservations. An ordinary unkeyed publish can withdraw a census
+on a counter mismatch so the next new key lists; byte-triggered compaction,
+keyed or not, runs the listing and can leave a fresh census.
 
 **Expiry is maintenance-driven, not a wall-clock timer:** below capacity, a
 receipt remains authoritative until compaction removes it. At admission pressure,

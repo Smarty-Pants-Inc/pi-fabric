@@ -127,7 +127,7 @@ const DEDUPE_CAPACITY_HEADROOM_SLACK = 10_000;
 /** Admission eviction frees this share of the cap (1/20: a 95% low-water mark), not one slot: a full
  * receipt scan then buys room for the next ~5% of new keys instead of being paid by every publish at the cap. */
 const DEDUPE_EVICTION_BATCH_DIVISOR = 20;
-/** The last locked listing's count, beside (never inside) `event-receipts`; see EventLog's #dedupeCensusAdmits. */
+/** The last locked listing's count, beside (never inside) `event-receipts`. */
 const DEDUPE_CENSUS_FILE = "dedupe-census.json";
 /** One locked listing admits new keys without another for at most this many reserved sequences. It is also
  * the most that can be admitted after a change no writer made (a restore) before the next real count. */
@@ -286,6 +286,8 @@ export class EventLog {
   readonly #dedupeReceiptTtlMs: number;
   readonly #maxDedupeReceipts: number;
   readonly #censusPath: string;
+  /** Highest reservation this store has read or written, including appends that left only an intent. */
+  #reservationHighWater = 0;
   /**
    * Line ends (sequence, offset) that recent read({ after }) scans passed, by rising sequence. A
    * read starts at the last one at or below its cursor. One remembered point was not enough:
@@ -881,33 +883,29 @@ export class EventLog {
    *   receipt backfill) is not seen until then: after such a change at most DEDUPE_CENSUS_CREDIT
    *   further keys are admitted uncounted.
    * - It holds within one boot and for a reservation high-water that does not go back. Another boot
-   *   (the counter and the census are not synced; receipts and intents are), an unreadable boot id and
-   *   a reservation at or below census.sequence make it unknown. A counter that cannot be read or
-   *   parsed is unknown too: that reservation takes the listing, withdraws the census and leaves none.
+   *   (the counter and the census are not synced; receipts and intents are), an unreadable boot id,
+   *   or a counter that is unreadable or below a known high-water makes the census unusable.
    * Unknown always means the locked listing, exactly as before.
    */
-  #dedupeCensusAdmits(sequence: number): boolean {
-    if (!dedupeCensusEnabled()) return false;
+  #readDedupeCensus(): { keys: number; sequence: number } | undefined {
     try {
       const boot = dedupeCensusBootId();
-      if (boot === undefined) return false;
+      if (boot === undefined) return undefined;
       const census = JSON.parse(fs.readFileSync(this.#censusPath, "utf8")) as
         { format?: unknown; boot?: unknown; keys?: unknown; sequence?: unknown };
       if (census?.format !== 1 || census.boot !== boot ||
           typeof census.keys !== "number" || !Number.isSafeInteger(census.keys) || census.keys < 0 ||
-          typeof census.sequence !== "number" || !Number.isSafeInteger(census.sequence) || census.sequence < 0) return false;
-      const reserved = sequence - census.sequence;
-      return reserved >= 1 && reserved <= DEDUPE_CENSUS_CREDIT && census.keys + reserved <= this.#maxDedupeReceipts;
-    } catch { return false; }
+          typeof census.sequence !== "number" || !Number.isSafeInteger(census.sequence) || census.sequence < 0) return undefined;
+      return { keys: census.keys, sequence: census.sequence };
+    } catch { return undefined; }
   }
 
-  /** Before a reservation made without a readable counter, and before a reboot promotion rewrites the
-   * counter: no census may count across either. Nothing has been reserved or appended yet; if the census
-   * cannot be removed, the append is refused. */
+  /** Before a reservation made with an unreadable or regressed counter, and before a reboot promotion
+   * rewrites the counter: no census may count across either. If it cannot be removed, refuse the append. */
   #withdrawDedupeCensus(): void {
     try { fs.rmSync(this.#censusPath, { force: true }); }
     catch (error) {
-      throw new MeshDedupeRecoveryError("Mesh sequence counter is unreadable and the dedupe census cannot be withdrawn", { cause: error });
+      throw new MeshDedupeRecoveryError("Mesh sequence counter is untrusted and the dedupe census cannot be withdrawn", { cause: error });
     }
   }
 
@@ -1072,10 +1070,19 @@ export class EventLog {
         const createdAt = Date.now();
         const eventData = stamp ? jsonClone(stamp(createdAt)) : fixedData;
         const counter = this.#readSequenceState();
-        const sequence = Math.max(counter.value, this.#readLastEventSequence()) + 1;
-        // Census credit counts reservations. A counter that could not be read may make this one repeat an
-        // earlier one (an intent above the last live line), so no census may outlive it.
-        if (!counter.known && dedupeCensusEnabled()) this.#withdrawDedupeCensus();
+        const lastLive = this.#readLastEventSequence();
+        const sequence = Math.max(counter.value, lastLive) + 1;
+        const censusEnabled = dedupeCensusEnabled();
+        const census = censusEnabled && counter.known ? this.#readDedupeCensus() : undefined;
+        // Compare the counter itself, not the next sequence: the live tail can hide a rollback,
+        // and a failed append can reserve a sequence beyond both the live tail and the census.
+        // Even an unkeyed append can mask the rollback by advancing the counter again.
+        const counterTrusted = counter.known && counter.value >=
+          Math.max(this.#reservationHighWater, lastLive, census?.sequence ?? 0);
+        if (censusEnabled && !counterTrusted) this.#withdrawDedupeCensus();
+        const reserved = counterTrusted && census ? sequence - census.sequence : 0;
+        const censusAdmits = census !== undefined && reserved >= 1 && reserved <= DEDUPE_CENSUS_CREDIT &&
+          census.keys + reserved <= this.#maxDedupeReceipts;
         publishNamespace = input.dedupeKey && !batch && archive?.meshRoot === this.root && archive.dir === prefixArchiveDir
           ? prefixScope?.forArchive(archive.dir, sequence) : undefined;
         const verification = encoded ? encoded.verification : verificationOf(eventData);
@@ -1107,8 +1114,8 @@ export class EventLog {
         // One slot per key, including unresolved intents. Admission must fail closed BEFORE
         // reserving a sequence or appending (failed compaction cannot grow pending files).
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
-        if (intentPath && !capacityHeadroom?.allowed && !(counter.known && this.#dedupeCensusAdmits(sequence)) &&
-            this.#pruneDedupeReceipts(1, counter.known) >= this.#maxDedupeReceipts) {
+        if (intentPath && !capacityHeadroom?.allowed && !censusAdmits &&
+            this.#pruneDedupeReceipts(1, counterTrusted) >= this.#maxDedupeReceipts) {
           throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
         }
         // Match and bound the wake set before touching the live/archive event. Overflow
@@ -1121,7 +1128,7 @@ export class EventLog {
         // ponytail: the archive's fdatasync (~15 ms on Dev1's NVMe) runs under the lock, so a
         // burst of 160 publishes held other writers up to 1.3 s at 5x the fleet rate. If the
         // lock's held share matters (#816), sync after unlocking so concurrent syncs share a commit.
-        atomicWrite(this.#counterPath, sequence);
+        this.#writeSequence(sequence);
         if (process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE) pauseAfterReserveForTest(process.env.PI_FABRIC_TEST_PAUSE_AFTER_RESERVE, sequence);
         let liveOffset = 0;
         try { liveOffset = fs.statSync(this.#eventsPath).size; }
@@ -1500,7 +1507,7 @@ export class EventLog {
         } finally {
           fs.closeSync(descriptor);
         }
-        atomicWrite(this.#counterPath, Math.max(this.#readSequence(), last.event.sequence));
+        this.#writeSequence(Math.max(this.#readSequence(), last.event.sequence));
       }
       archive.recovered(last, recovery.promote);
     }
@@ -1928,7 +1935,7 @@ export class EventLog {
   /** Under .lock: reserve capacity before append, or expire receipts during compaction.
    * One key consumes one slot even while both receipt and pending intent are present.
    * This full fallback listing is authoritative admission/retention state. Only the census it leaves
-   * (#dedupeCensusAdmits) or, where the census is not used, an off-lock names count validated against
+   * or, where the census is not used, an off-lock names count validated against
    * its reservation stamp skips capacity work; compaction always keeps this serialized scan, payload
    * reads and retirement with other writes.
    * Admission pressure evicts down to a low-water mark so the scan is amortized over many new keys;
@@ -2157,14 +2164,22 @@ export class EventLog {
 
   #readSequence(): number { return this.#readSequenceState().value; }
 
+  #writeSequence(sequence: number): void {
+    atomicWrite(this.#counterPath, sequence);
+    this.#reservationHighWater = Math.max(this.#reservationHighWater, sequence);
+  }
+
   /** The counter, and whether that is what the file says: a missing, unreadable or malformed counter reads
    * as zero, as it always has (the live log then sets the next sequence), but it is not known. */
   #readSequenceState(): { value: number; known: boolean } {
     try {
       const parsed: unknown = JSON.parse(fs.readFileSync(this.#counterPath, "utf8"));
-      return typeof parsed === "number" && Number.isSafeInteger(parsed) && parsed >= 0
-        ? { value: parsed, known: true } : { value: 0, known: false };
-    } catch { return { value: 0, known: false }; }
+      if (typeof parsed === "number" && Number.isSafeInteger(parsed) && parsed >= 0) {
+        this.#reservationHighWater = Math.max(this.#reservationHighWater, parsed);
+        return { value: parsed, known: true };
+      }
+    } catch { /* Fall back to the live log. */ }
+    return { value: 0, known: false };
   }
 
   #validateTopic(topic: string): void {

@@ -104,19 +104,6 @@ describe.skipIf(!supported)("dedupe census", () => {
       expect(observed.listings).toEqual([true]);
     });
 
-  it("a store with no counter yet lists for its first new key and leaves no census until the counter exists", async () => {
-    const store = createStore(10_001);
-    const observed = observe(store);
-    await store.publish(packet("first"));
-    expect(observed.listings).toEqual([true]);
-    expect(fs.existsSync(censusFile(store))).toBe(false);
-    await store.publish(packet("second"));
-    expect(observed.listings).toEqual([true, true]);
-    expect(census(store)).toMatchObject({ keys: 1, sequence: 1 });
-    await store.publish(packet("third"));
-    expect(observed.listings).toEqual([true, true]);
-  });
-
   it("is shared by every store on the root", async () => {
     const store = await born(10_001);
     const other = sibling(store, 10_001);
@@ -222,6 +209,39 @@ describe.skipIf(!supported)("dedupe census", () => {
     expect(observed.locked()).toBe(2);
     expect(pendingNames(store)).toBe(1);
     expect(keyCount(store)).toBe(3);
+  });
+
+  it("lists after a readable rollback inside the census window leaves a reservation uncounted", async () => {
+    const store = await born(6);
+    for (let sequence = 2; sequence <= 28; sequence++) await store.publish(packet());
+    const observed = observe(store);
+    for (const key of ["first", "second", "third"]) await store.publish(packet(key));
+    expect(census(store)).toMatchObject({ keys: 0, sequence: 28 });
+    expect(observed.listings).toEqual([true]);
+
+    // The live append fails after the counter and intent have been written at sequence 32.
+    const append = fs.appendFileSync;
+    const live = path.join(store.root, "events.jsonl");
+    const appendSpy = vi.spyOn(fs, "appendFileSync").mockImplementation((...args) => {
+      if (args[0] === live) throw Object.assign(new Error("live append failed"), { code: "EIO" });
+      return Reflect.apply(append, fs, args);
+    });
+    await expect(store.publish(packet("failed"))).rejects.toThrow("live append failed");
+    appendSpy.mockRestore();
+    const counter = path.join(store.root, "sequence");
+    expect(JSON.parse(fs.readFileSync(counter, "utf8"))).toBe(32);
+    expect(store.read().at(-1)?.sequence).toBe(31);
+    expect(pendingNames(store)).toBe(1);
+    expect(keyCount(store)).toBe(4);
+    expect(observed.listings).toEqual([true]);
+
+    // A counter-only rollback to 31 is still readable and inside the census window. The stale
+    // witness would budget four keys for sequence 32, but there are five including the new key.
+    fs.writeFileSync(counter, "31");
+    const next = await store.publish(packet("after-rollback"));
+    expect(keyCount(store)).toBe(5);
+    expect(pendingNames(store)).toBe(1);
+    expect(observed.listings, `sequence ${next.sequence}: census bound 4, key count 5`).toEqual([true, true]);
   });
 
   it.each(["EIO", "a malformed counter"] as const)(
@@ -336,16 +356,20 @@ describe.skipIf(!supported)("dedupe census", () => {
     expect(census(store)).toMatchObject({ format: 1, keys: 1, sequence: 2 });
   });
 
-  it("a reservation that does not rise above the census makes it unknown", async () => {
+  it("a rollback below the census forces a listing even if unkeyed appends advance the counter again", async () => {
     const store = await born(10_001);
     const observed = observe(store);
     await store.publish(packet("k1"));
     await store.publish(packet("k2"));
-    // A later listing left a census at sequence 5; the counter was then set back to 3 (a restored file).
+    // A later listing left a census at sequence 5; the counter was then set back to 3.
     fs.writeFileSync(censusFile(store), JSON.stringify({ ...census(store), keys: 2, sequence: 5 }));
-    expect((await store.publish(packet("k3"))).sequence).toBe(4);
-    expect(observed.locked()).toBe(2);
-    expect(census(store)).toMatchObject({ keys: 2, sequence: 3 });
+    const reopened = sibling(store, 10_001);
+    await reopened.publish(packet());
+    expect((await reopened.publish(packet())).sequence).toBe(5);
+    expect(observed.listings).toEqual([true]);
+    // If the old census survived, sequence 6 would now appear to fit without a listing.
+    await reopened.publish(packet("k3"));
+    expect(observed.listings).toEqual([true, true]);
   });
 
   it("without a readable boot id every new key lists under .lock: no census, and no off-lock grant either", async () => {
@@ -384,22 +408,4 @@ describe.skipIf(!supported)("dedupe census", () => {
     expect(observed.listings).toEqual([true]);
   });
 
-  it("an unkeyed publish never reads or writes the census", async () => {
-    const store = await born(10_001);
-    await store.publish(packet("first"));
-    const written = fs.readFileSync(censusFile(store), "utf8");
-    const read = fs.readFileSync;
-    const censusReads: string[] = [];
-    vi.spyOn(fs, "readFileSync").mockImplementation((...args) => {
-      if (args[0] === censusFile(store)) censusReads.push(String(args[0]));
-      return Reflect.apply(read, fs, args);
-    });
-    const rootBefore = names(store.root).sort();
-    await store.publish(packet());
-    await store.publishBatch([packet(), packet()]);
-    expect(censusReads).toEqual([]);
-    vi.mocked(fs.readFileSync).mockRestore();
-    expect(fs.readFileSync(censusFile(store), "utf8")).toBe(written);
-    expect(names(store.root).sort()).toEqual(rootBefore);
-  });
 });

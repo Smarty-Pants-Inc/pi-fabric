@@ -6,7 +6,7 @@ import { writeFileAtomic } from "../src/core/atomic-write.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { StoreBridgeSide } from "../src/mesh/bridge.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
-import { prepareReceiptNamespace, receiptDirectoryBarrier } from "../src/mesh/receipt-namespace.js";
+import { ctimeSettled, prepareReceiptNamespace, receiptDirectoryBarrier } from "../src/mesh/receipt-namespace.js";
 import * as receiptNamespace from "../src/mesh/receipt-namespace.js";
 
 // Independent before-code checks, #14179. Keep reason: data safety / real bridge-SQL boundary.
@@ -288,6 +288,54 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
     // link (both ends recent) is paid. Phase 1: begin()'s PENDING.json moved the archive root too.
     expect(sorted(indexDirs(measured, 0))).toEqual(sorted([f.leaf, indexRoot]));
     expect(sorted(indexDirs(measured, 1))).toEqual(sorted([f.leaf, indexRoot, f.archive]));
+  });
+
+  it("a whole-second ctime settles only after one second plus a tick, a nanosecond ctime after 200 ms", () => {
+    const second = 1_765_000_000_000_000_000n, readAt = second + 500_000_000n;
+    expect(ctimeSettled(readAt - 200_000_001n, readAt)).toBe(true);
+    expect(ctimeSettled(readAt - 199_999_999n, readAt)).toBe(false);
+    // ext2, ext3/ext4 with 128-byte inodes: a same-second change after the read keeps this value.
+    expect(ctimeSettled(second, second + 1_500_000_000n)).toBe(false);
+    expect(ctimeSettled(second, second + 2_000_000_000n)).toBe(false);
+    expect(ctimeSettled(second, second + 2_000_000_001n)).toBe(true);
+  });
+
+  it.each([
+    { age: "recent", ms: 250, owed: true },
+    { age: "old", ms: 2_500, owed: false },
+  ])("second-granular sequence-index ctime ($age): only one over 2 s old vouches for its links", async ({ ms, owed }) => {
+    const f = await fixture();
+    if (!linuxPrefixCapable(f.root)) return; // Only the eligible path has a ctime proof.
+    // Model a one-second-granular filesystem: sequence-index reports a whole-second ctime that a
+    // same-second change leaves equal. `recent` is 250 ms to 1.25 s old when read, which the
+    // nanosecond settle (200 ms) would accept; a same-inode shard move under the lock then hides.
+    const indexRoot = path.dirname(f.leaf), lstat = fs.lstatSync.bind(fs);
+    let frozen: bigint | undefined;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const stat = lstat(file, options as never) as fs.Stats | fs.BigIntStats | undefined;
+      if (options?.bigint && String(file) === indexRoot && stat) {
+        frozen ??= BigInt(Date.now() - ms) / 1_000n * 1_000_000_000n; // whole seconds, in ns
+        (stat as fs.BigIntStats).ctimeNs = frozen;
+      }
+      return stat;
+    }) as typeof fs.lstatSync);
+    const fence = f.store.withStateWriteFence.bind(f.store), before = fs.statSync(f.leaf);
+    let moved = false;
+    if (owed) vi.spyOn(f.store, "withStateWriteFence").mockImplementation(operation => {
+      if (!moved) {
+        moved = true; fs.renameSync(f.leaf, `${f.leaf}-away`); fs.renameSync(`${f.leaf}-away`, f.leaf);
+        expect(fs.statSync(f.leaf).ino).toBe(before.ino);
+      }
+      return fence(operation);
+    });
+    const measured = observe(f);
+    await retryExactlyOnce(f, `coarse-${ms}`);
+    expect(frozen! % 1_000_000_000n).toBe(0n); expect(moved).toBe(owed);
+    expect(Date.now() - Number(frozen! / 1_000_000n)).toBeGreaterThanOrEqual(ms);
+    // recent: the moved shard link is paid under the lock at both phases (phase 1 also owes the
+    // archive root, which begin() changed). old: a settled whole second still proves every link.
+    expect(sorted(indexDirs(measured, 0))).toEqual(sorted(owed ? [f.leaf, indexRoot] : [f.leaf]));
+    expect(sorted(indexDirs(measured, 1))).toEqual(sorted(owed ? [f.leaf, indexRoot, f.archive] : [f.leaf]));
   });
 
   it.each(["rollover", "overtaken"] as const)("shard %s under the lock keeps the original full suffix barrier", async kind => {

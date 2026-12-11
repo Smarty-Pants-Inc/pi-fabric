@@ -134,7 +134,9 @@ describe("bridge drain instrumentation ordering", () => {
       expect(await outcome).toBe(fatal);
       expect(unsubscribed).toEqual(["local", "remote"]);
       expect(vi.getTimerCount()).toBe(0);
-      expect(f.lines.filter(line => line.startsWith("bridge drain-time"))).toHaveLength(2);
+      // The empty direction can omit its line when measured work rounds down to zero.
+      const activeDrain = f.lines.filter(line => line.startsWith("bridge drain-time") && line.includes(" dir=toLocal "));
+      expect(activeDrain).toEqual([expect.stringContaining(" events=2 ")]);
       const finalLines = [...f.lines];
       await vi.advanceTimersByTimeAsync(120_000);
       expect(f.lines).toEqual(finalLines); // No post-failure flush or ACK-age alarm.

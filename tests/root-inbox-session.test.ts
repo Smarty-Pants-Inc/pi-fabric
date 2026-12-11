@@ -658,6 +658,73 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); mesh.closeState(); }
   }, 60_000);
 
+  it("commits a batch that ages into late delivery and then newer work during one tool-driven run", async () => {
+    const followUpFlushMs = 90_000;
+    const { session, faux, missedWork, meshRoot } = await start(100_000, false, {
+      persisted: true, config: { mesh: { followUpFlushMs } },
+    });
+    session.setAutoCompactionEnabled(false);
+    session.setAutoRetryEnabled(false);
+    const { MeshStore } = await import("../src/mesh/store.js");
+    const mesh = new MeshStore(meshRoot, 64 * 1024, 500);
+    const rootId = `session:${session.sessionManager.getSessionId()}`;
+    const key = "topology/inbox/" + createHash("sha256").update(rootId).digest("hex").slice(0, 32);
+    const snapshot = () => {
+      const cursor = mesh.get(key, { fresh: true })!.value as { after: number; pending?: { ids: string[]; through: number } };
+      const entries = SessionManager.open(session.sessionManager.getSessionFile()!).getEntries();
+      const receipts = entries.flatMap(entry => entry.type === "custom_message" && entry.customType === "pi-fabric-inbox"
+        ? (entry.details as { ids: string[] }).ids : []);
+      return { ...cursor, receipts };
+    };
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    const send = vi.spyOn(session, "sendCustomMessage"); // Observe the send options without replacing native delivery.
+    const old: string[] = [], newer: string[] = [];
+    let queued: ReturnType<typeof snapshot> | undefined, promoted: typeof queued, beforeStop: typeof queued;
+    let tools = 0, settled = 0, settledBeforeStop = -1;
+    const unsubscribe = session.subscribe(event => {
+      if (event.type === "tool_execution_end") tools++;
+      if (event.type === "agent_settled") settled++;
+    });
+    try {
+      const toolTurns = 12;
+      faux.setResponses(Array.from({ length: toolTurns + 8 }, (_, index) => () => {
+        const turn = index + 1;
+        if (turn === 1) for (const kind of ["blocked", "handoff", "done", "answer"]) {
+          // Initially fresh enough to queue as a followUp, and exempt from expiry once late.
+          old.push(missedWork(`older ${kind}`, undefined, 2 * 60 * 60_000 - 30_000, kind));
+        }
+        if (turn === 2) queued = snapshot();
+        if (turn === 3) for (const label of ["first", "second"]) newer.push(missedWork(`newer ${label}`, undefined, 0, "receipt"));
+        if (turn === 4 || turn === 7) skew += followUpFlushMs + 5_000;
+        if (turn === 6) promoted = snapshot();
+        if (turn === toolTurns + 1) { beforeStop = snapshot(); settledBeforeStop = settled; }
+        return turn <= toolTurns ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code: "return 1" }))
+          : fauxAssistantMessage("finished tool work");
+      }));
+      await session.prompt("keep working with tools");
+      expect(tools).toBe(toolTurns);
+      expect(settledBeforeStop).toBe(0);
+      expect(settled).toBe(1);
+      expect(queued?.pending?.ids).toEqual(old);
+      expect(queued?.receipts).toEqual([]);
+      expect(queued!.after).toBeLessThan(queued!.pending!.through);
+      expect({
+        pending: beforeStop?.pending?.ids.length ?? 0,
+        lateReceipts: beforeStop?.receipts.filter(id => old.includes(id)).length,
+        newerReceipts: beforeStop?.receipts.filter(id => newer.includes(id)).length,
+      }, "inbox at the first stop").toEqual({ pending: 0, lateReceipts: 4, newerReceipts: 2 });
+      expect(promoted?.after).toBeGreaterThanOrEqual(queued!.pending!.through);
+      expect([...(promoted?.receipts ?? [])].sort()).toEqual([...old].sort());
+      expect(beforeStop?.receipts).toEqual([...promoted!.receipts, ...newer]);
+      const lateSteers = send.mock.calls.flatMap(([message, delivery]) =>
+        message.customType === "pi-fabric-inbox" && String(message.content).includes("delivered late:") &&
+        delivery?.deliverAs === "steer" && delivery.triggerTurn === false ? (message.details as { ids: string[] }).ids : []);
+      expect(lateSteers.sort()).toEqual([...old].sort());
+    } finally { unsubscribe(); send.mockRestore(); clock.mockRestore(); mesh.closeState(); }
+  }, 60_000);
+
   // Both lanes due at one tool boundary keep send order: an agent followUp accepted before an
   // inbox event was published goes in first, and one published before it goes in after.
   it.each([true, false])("keeps send order across an agent followUp and inbox work due at one boundary (agent first: %s)", async (agentFirst) => {

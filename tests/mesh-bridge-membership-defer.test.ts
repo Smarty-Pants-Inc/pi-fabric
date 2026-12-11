@@ -231,17 +231,20 @@ describe("fixed1s retained membership safety wakes", () => {
   it("reports deduplicated membership-retained samples even without filter misses or cursor progress", async () => {
     const f = await retainedRun();
     await f.retain();
-    expect(f.logs.filter(line => line.startsWith("bridge miss:"))).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1_000);
     const reports = () => f.logs.filter(line => line.startsWith("bridge:"));
+    expect(reports()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(reports()).toHaveLength(1);
     expect(reports()[0]).toContain("0 events not addressed across");
-    expect(reports()[0]).toContain("suppressed miss samples 1");
-    await vi.advanceTimersByTimeAsync(60_000);
-    // Retries at +3, +7, +15 and +31 s dedupe; +61 s emits a fresh sample and the pending report.
+    // Retries at +1, +3, +7, +15 and +31 s count, but do not duplicate the sample.
+    expect(reports()[0]).toContain("misses: toLocal/membership-retained/sender-not-live=6");
+    expect(reports()[0]).toContain("suppressed miss samples 5");
+    expect(reports()[0]!.match(/event="fixed1s-retained-command"/g)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2_000); // +61 s starts a fresh window.
+    await f.bridge.stop();
     expect(reports()).toHaveLength(2);
-    expect(reports()[1]).toContain("suppressed miss samples 4");
-    expect(f.logs.filter(line => line.startsWith("bridge miss:"))).toHaveLength(2);
+    expect(reports()[1]).toContain("misses: toLocal/membership-retained/sender-not-live=1");
+    expect(reports()[1]).toContain("suppressed miss samples 0");
     expect(f.cursor().toLocal.after).toBe(0);
     expect(f.delivered).toEqual([]);
     expect(f.failure()).toBeUndefined();
@@ -279,6 +282,7 @@ describe("fixed1s retained membership safety wakes", () => {
     await new Promise<void>(resolve => setImmediate(resolve)); // the drain yields after its durable checkpoint
     expect(f.delivered).toHaveLength(1);
     expect(f.cursor().toLocal.after).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(f.logs.some(line => line.includes("safety wakes advancing retained boundaries 1"))).toBe(true);
     expect(f.failure()).toBeUndefined();
   });

@@ -198,9 +198,10 @@ Tail repair only removes incomplete appends. An abandoned sequence is not reused
 Normal new-key publish work is independent of event-history size. The ordinary
 fixed-size tail/sequence/archive-append metadata reads still happen. No
 `MeshStore.read`, `MeshArchive.readAfter`, or full live-log read is used to decide
-whether a new key has already published. New-key admission now enumerates the
-receipt/intent directory once under the lock to enforce hard capacity across
-writers; its work depends on the bounded dedupe population, not event history.
+whether a new key has already published. New-key admission enforces hard capacity
+across writers under the lock: from the census (below) when it is known,
+otherwise by enumerating the receipt/intent directory once; that listing's work
+depends on the bounded dedupe population, not event history.
 Below capacity it reads no receipt payloads. At capacity it reads/sorts only
 non-protected settled receipts for eviction, once per low-water batch. Actual compaction enumerates the
 directory to settle pending files; reboot recovery/archive catch-up/day sealing
@@ -272,6 +273,72 @@ Failed settlement blocks compaction/pruning, not protection. After settlement,
 those receipts are eligible for eviction and new keyed publications can resume.
 No maintenance timer or event-history lookup is added.
 
+### Census: admission without a listing
+
+Above the off-lock grant line (`count + keys + 10,000 >= maxDedupeReceipts`) every
+new key listed the whole receipt directory under the mesh lock, and below it most
+did too once writers ran concurrently; a store that lives at its cap paid that on
+every keyed publish (smarty-dev#23287). The locked listing now leaves a
+**census** in `dedupe-census.json` beside `event-receipts`:
+`{ format, boot, keys, sequence }`, its exact key count (after eviction) and the
+reservation high-water at that moment. An intent-aware publisher (this build,
+and d44b76c24 before it) reserves one sequence for each event it appends, before
+it writes that event's intent, and writes a receipt only for a key whose intent
+exists; so among such writers the keys now are at most `keys` plus the sequences
+reserved since. Under the lock a new key that is about to reserve
+sequence `s` is admitted without a listing while
+
+    1 <= s - sequence <= 256   and   keys + (s - sequence) <= maxDedupeReceipts
+
+- Otherwise the listing runs as before (and evicts, or refuses with
+  `MeshDedupeStoreFullError`), and leaves the next census. The check that a key's
+  receipt or intent is already present runs first and is unchanged: the census
+  only replaces the count.
+- A census is never updated between listings, only replaced by the next one. A
+  process death at any point leaves a whole older or newer file, and an older
+  census is still a true bound: evictions only lower the count. Unkeyed events
+  reserve sequences too, which makes the bound larger, never smaller.
+- One listing pays for at most 256 reserved sequences, the admission that listed
+  included, and for fewer when the count is within 256 of the cap; then the
+  listing counts again.
+  A store whose protected intents leave room for one key lists on every
+  admission, and a store full of protected intents on every refusal, as before.
+- The census is bound to the kernel's boot id (the counter and the census are
+  not synced; receipts and intents are). A reservation at or below its sequence
+  (a lost or restored counter) makes it unknown, and so does a boot id that
+  cannot be read: then every new key takes the locked listing.
+- A census needs a counter that was actually read. When the `sequence` counter is
+  missing, unreadable or malformed, the next sequence comes from the live log as
+  it always has, and may repeat a reservation whose intent is above the last live
+  line; so that event first withdraws the census (if it cannot, the append is
+  refused with `MeshDedupeRecoveryError`), a new key in it takes the listing, and
+  no census is left by that listing. A store's very first event has no counter
+  yet, so its first new key lists and the second one's listing leaves the census.
+  The reboot promotion of archived events, the only other writer of the counter,
+  withdraws the census first as well.
+
+The census cannot see keys that arrive without a reservation: receipts or intents
+copied into the directory by something other than a publisher (not a supported
+operation, see the rollout contract below), or a receipt that the pre-intent
+build of 2026-10-04 backfills for an old event. After such a change at most 256
+further keys are admitted before the next listing counts everything (255 when
+the admission that listed has already reserved its sequence), so publishers can
+take a store that such a copy filled at most 256 keys over its cap, until that
+listing evicts or refuses. The bound also assumes one boot and a reservation
+high-water that does not go back; a counter set back below the census is
+detected, one set back to a value still inside its credit is not.
+
+The census is used on Linux. There the off-lock grant is not used: admission is
+decided under the lock, by the census or by the listing, and no publish lists the
+directory off-lock first. On other platforms, and in a process with
+`PI_FABRIC_DEDUPE_CENSUS=0` (or `off`/`false`/`no`), admission is the grant and
+the locked listing exactly as before, with that grant's own blind spot: keys
+copied in between its off-lock names count and its lock hold are not counted for
+that hold. Such a writer leaves no census; if it is intent-aware, its keys are
+counted by their reservations. An ordinary unkeyed publish neither reads
+nor writes the census; byte-triggered compaction, keyed or not, runs the listing
+and so leaves one.
+
 **Expiry is maintenance-driven, not a wall-clock timer:** below capacity, a
 receipt remains authoritative until compaction removes it. At admission pressure,
 expiry/count eviction may remove it before byte-triggered compaction. Once
@@ -333,8 +400,9 @@ original inbox carrier again.
 ## Acceptance and evidence
 
 - New key: spy on `MeshArchive.readAfter`, `MeshStore.read`, the full live-log
-  read: zero history reads/scans. New-key admission performs one bounded
-  receipt/intent directory enumeration for capacity, not historical dedupe lookup.
+  read: zero history reads/scans. New-key admission performs at most one bounded
+  receipt/intent directory enumeration for capacity (none while the census proves
+  room), not historical dedupe lookup.
 - Crash after intent/before append: restart, abandon the reservation, publish
   one event, and repeat the retry; with and without the archive.
 - Crash after append/before receipt: restart, recover exactly the original id
@@ -375,6 +443,15 @@ original inbox carrier again.
   settlement plus compaction lets new keyed publication resume, with/without archive.
 - An intent and receipt for one protected key count once; admission evicts only
   non-protected settled receipts. Unkeyed publication still bypasses capacity.
+- Census (`tests/mesh-dedupe-census.test.ts`): one locked listing, then new keys
+  without it, with and without the archive, single and batch, across stores, and
+  never an off-lock listing; the listing returns at the bound and after 256
+  reserved sequences; a protected full store still throws and a present key is
+  still one event; a writer that leaves no census is counted by its reservations;
+  keys copied in without a reservation are counted by the next listing, after at
+  most the remaining credit; another boot, no boot id, another format, a torn
+  file, a counter set back, a counter that cannot be read and a failed census
+  write each force the listing.
 - Delay a no-archive finalizer at its live barrier; another store compacts,
   settles, and expires its receipt. Releasing the finalizer does not resurrect it
   or overwrite/remove a new intent that has since reused the same key.
@@ -390,5 +467,5 @@ nice -n 19 bun scripts/benchmark-mesh-dedupe.ts
 It seeds both live and archived history with 10,000 vs 200,000 events, interleaves
 25 measured new-key publishes per case, measures **owner publication to lock
 release** (not acquisition wait), and checks that metadata read work is identical
-and history reads are zero, with one bounded capacity enumeration per new key.
+and history reads are zero, with at most one bounded capacity enumeration per new key.
 Timing is evidence, not a flaky millisecond CI assertion.

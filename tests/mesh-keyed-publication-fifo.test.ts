@@ -98,7 +98,9 @@ const startWorker = (bundle: string, base: string, role: string, identity: strin
   const child = spawn(process.execPath, [bundle, role, path.join(base, "mesh"), identity,
     String(count), String(MAX_RECEIPTS)], {
     cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PI_CODING_AGENT_DIR: base, PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off" },
+    // Census off: this case counts one receipt listing per fresh publish (grant or locked fallback).
+    env: { ...process.env, PI_CODING_AGENT_DIR: base, PI_FABRIC_LOCK_STATS: "0", PI_FABRIC_MESH_CHECKPOINT_LOG: "off",
+      PI_FABRIC_DEDUPE_CENSUS: "0" },
   });
   const state = observeChild(child);
   children.push(state);

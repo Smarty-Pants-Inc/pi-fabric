@@ -139,6 +139,7 @@ describe("bounded active-session readers", () => {
       getLeafEntry: () => entries.at(-1),
       getEntry,
       getEntries,
+      getBranch: vi.fn(() => { throw new Error("host branch walk cannot guard against cycles"); }),
       getSessionId: () => "cyclic-session",
     };
     const cursor = new SessionEntryCursor();
@@ -156,10 +157,11 @@ describe("bounded active-session readers", () => {
     }
     expect(getEntry.mock.calls.length).toBeLessThanOrEqual(4);
     expect(getEntries).toHaveBeenCalledTimes(1);
+    expect(manager.getBranch).not.toHaveBeenCalled();
     expect(getSessionBranchFallbackCount()).toBe(before + 1);
   }, 2_000);
 
-  it("caches an incomplete full-read refusal until the active tip changes", () => {
+  it("caches a refusal when the host branch disagrees with the incomplete snapshot", () => {
     const state = managerFor(linked(plainRows(3)));
     const cursor = new SessionEntryCursor();
     state.replace(plainRows(2));
@@ -175,6 +177,7 @@ describe("bounded active-session readers", () => {
       expect(() => cursor.reset(state.manager)).toThrow("Full session read is missing an active ancestor");
     }
     expect(state.manager.getEntries).toHaveBeenCalledTimes(1);
+    expect(state.manager.getBranch).toHaveBeenCalledTimes(1);
     expect(getSessionBranchFallbackCount()).toBe(before + 1);
   });
 

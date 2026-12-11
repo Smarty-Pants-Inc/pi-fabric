@@ -62,6 +62,9 @@ async function fixture(layout: "sibling" | "inside" | "alias" = "sibling", warm 
     // Same topic: archive day/segment/bootstrap excluded from warm publication, not silently counted away.
     await store.publish({ topic: "fabric.control.command", from: sender, text: "seed" });
     expect(prepareReceiptNamespace(path.join(root, "event-receipts"))).toBeDefined();
+    // Directory ctimes only prove "unchanged" once settled (receipt-namespace CTIME_SETTLED_NS):
+    // measure the steady state of a warm archive, not the instant after its directories changed.
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
   const leaf = path.join(archive, "sequence-index", "0");
   return { base, common, root, branch, physical, archive, leaf, store, side, sequence: warm ? 2 : 1 };
@@ -174,7 +177,13 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
     if (gate === "darwin-simulated") { expect(gateCalls).toBe(1); expect(process.platform).toBe("linux"); }
     expect(transactions.size).toBe(0); expect(fs.existsSync(path.join(f.root, ".lock"))).toBe(false);
     const common = commonDirectory(f.leaf, f.root);
-    const expected = reduced ? chain(f.leaf, common) : chain(f.leaf);
+    // Eligible: the shard's parents (common..sequence-index) are paid off-lock before `.lock`; each
+    // locked index transition owes its fresh shard leaf plus only a parent whose link moved since.
+    const shardParents = chain(path.dirname(f.leaf), common);
+    const expected = reduced ? [f.leaf] : chain(f.leaf);
+    // Inside MeshRoot, .lock and the counter change the root and begin()'s PENDING.json the archive
+    // root before the address install: that link is unprovable by ctime and is freshly paid.
+    const owedAt = (phase: number) => reduced && layout === "inside" && phase === 1 ? [f.root] : [];
     const expectedLive = reduced ? [f.root] : chain(f.root);
     const held = measured.barriers.filter(b => b.held), files = held.filter(b => !b.directory && b.kind === "fsync");
     expect(files).toHaveLength(5); expect(held.filter(b => b.kind === "fdatasync")).toHaveLength(1);
@@ -200,16 +209,21 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
       expect(indexDirs(measured, phase)).toContain(directory); // Safety remains meaningful on baseline.
     }
     const offLock = measured.barriers.filter(b => b.directory && !b.held).map(b => b.file);
-    expect(offLock).toEqual(chain(path.join(f.root, "event-receipts")));
-    const expectedHeld = 2 * expected.length + expectedLive.length + 3;
+    expect(offLock).toEqual([...chain(path.join(f.root, "event-receipts")), ...(reduced ? [...shardParents] : [])]);
+    // Every borrowed shard link was paid before any index rename of this publish.
+    if (reduced) for (const directory of shardParents) {
+      const paid = measured.events.indexOf(`fsync:${directory}`, measured.events.indexOf(`fsync:${path.join(f.root, "event-receipts")}`) + 1);
+      expect(paid).toBeGreaterThanOrEqual(0); expect(paid).toBeLessThan(renames[0]!);
+    }
+    const expectedHeld = 2 * expected.length + owedAt(0).length + owedAt(1).length + expectedLive.length + 3;
     console.log("PREFIX_ACCOUNTING " + JSON.stringify({ layout, gate, host: process.platform, reduced, common, expectedIndex: expected,
-      fullIndex: chain(f.leaf), expectedHeld, baselineFormula: 3 * chain(f.leaf).length + chain(f.root).length + 3,
+      shardParents, fullIndex: chain(f.leaf), expectedHeld, baselineFormula: 3 * chain(f.leaf).length + chain(f.root).length + 3,
       actualHeld: held.filter(b => b.directory).length, actualIndex: [0, 1].map(p => indexDirs(measured, p)),
       live: liveDirs(measured), offLock, offLockCount: offLock.length, files: files.length,
       data: held.filter(b => b.kind === "fdatasync").length }));
     // Linux eligible: omit ONLY ancestors above common. Darwin/other denial:
     // both durable index chains AND the complete live chain. The advisory third rewrite is gone.
-    for (let phase = 0; phase < 2; phase++) expect(sorted(indexDirs(measured, phase))).toEqual(sorted(expected));
+    for (let phase = 0; phase < 2; phase++) expect(sorted(indexDirs(measured, phase))).toEqual(sorted([...expected, ...owedAt(phase)]));
     expect(liveDirs(measured)).toEqual(expectedLive);
     expect(held.filter(b => b.directory)).toHaveLength(expectedHeld);
   });
@@ -217,8 +231,83 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
   it.each([0, 1])("stable positive: all owed paths and live binding survive durable phase %s", async phase => {
     const f = await fixture(), measured = observe(f);
     await retryExactlyOnce(f, `stable-${phase}`);
-    for (const directory of chain(f.leaf, commonDirectory(f.leaf, f.root))) expect(indexDirs(measured, phase)).toContain(directory);
+    // The leaf is always fresh under the lock; each parent link is paid either off-lock before the
+    // first index rename (prepared shard) or under the lock at this phase (original barrier).
+    const firstRename = measured.events.findIndex(e => e.startsWith(`rename:${path.join(f.leaf, `${f.sequence}.json`)}`));
+    const offLock = measured.barriers.filter(b => b.directory && !b.held).map(b => b.file);
+    expect(indexDirs(measured, phase)).toContain(f.leaf);
+    for (const directory of chain(path.dirname(f.leaf), commonDirectory(f.leaf, f.root))) {
+      const before = measured.events.slice(0, firstRename).includes(`fsync:${directory}`) && offLock.includes(directory);
+      expect(before || indexDirs(measured, phase).includes(directory), directory).toBe(true);
+    }
     expect(liveDirs(measured)).toContain(f.root);
+  });
+
+  it.each(["ancestor", "archive", "index-root", "shard"] as const)(
+    "same-inode $0 ABA after off-lock shard preparation owes its parent under the lock; EIO refuses ACK", async move => {
+      const f = await fixture();
+      const target = move === "ancestor" ? f.branch : move === "archive" ? f.archive
+        : move === "index-root" ? path.dirname(f.leaf) : f.leaf;
+      const owed = path.dirname(target), before = fs.statSync(target);
+      // After this publish's off-lock preparation and `.lock`, before its first index rename.
+      const fence = f.store.withStateWriteFence.bind(f.store); let mutated = false, faults = 0;
+      vi.spyOn(f.store, "withStateWriteFence").mockImplementation(operation => {
+        if (!mutated) {
+          mutated = true; fs.renameSync(target, `${target}-away`); fs.renameSync(`${target}-away`, target);
+          expect(fs.statSync(target).ino).toBe(before.ino); // identity alone cannot see it.
+        }
+        return fence(operation);
+      });
+      const measured = observe(f, { sync: b => {
+        if (mutated && faults === 0 && b.directory && b.held && b.operation === "index" && b.file === owed) { faults++; throw eio(); }
+      } });
+      let acknowledged = false;
+      await expect(f.side.publish(command(`moved-${move}`), [sender.id]).then(r => { acknowledged = true; return r; }))
+        .rejects.toThrow("owed-fsync-EIO");
+      expect(mutated).toBe(true); expect(faults).toBe(1); expect(acknowledged).toBe(false);
+      expect(fs.existsSync(path.join(f.root, ".lock"))).toBe(false);
+      const prior = liveEvents(f).find(event => event.data?.commandId === `moved-${move}`);
+      expect(prior).toBeUndefined(); // The reservation's barrier refused before the intent, archive and live append.
+      vi.restoreAllMocks();
+      const retried = observe(f);
+      await retryExactlyOnce(f, `moved-${move}`);
+      expect(retried.barriers.some(b => b.directory && b.operation === "index" && b.held && b.file === f.leaf)).toBe(true);
+      console.log("SHARD_ABA " + JSON.stringify({ move, owed, faults, forwarded: measured.barriers.length }));
+    });
+
+  it("an unchanged but recently changed directory proves no link: its links are paid under the lock", async () => {
+    const f = await fixture();
+    if (!linuxPrefixCapable(f.root)) return; // Only the eligible path has a ctime proof to deny.
+    // sequence-index changed just before this publish: its ctime then stands still, but a
+    // same-tick second change could too, so it may not vouch for either of its links.
+    const indexRoot = path.dirname(f.leaf), scratchEntry = path.join(indexRoot, "recent");
+    fs.mkdirSync(scratchEntry); fs.rmdirSync(scratchEntry);
+    const measured = observe(f);
+    await retryExactlyOnce(f, "recent");
+    // Phase 0: archive root -> sequence-index still stands on the settled archive root; the shard
+    // link (both ends recent) is paid. Phase 1: begin()'s PENDING.json moved the archive root too.
+    expect(sorted(indexDirs(measured, 0))).toEqual(sorted([f.leaf, indexRoot]));
+    expect(sorted(indexDirs(measured, 1))).toEqual(sorted([f.leaf, indexRoot, f.archive]));
+  });
+
+  it.each(["rollover", "overtaken"] as const)("shard %s under the lock keeps the original full suffix barrier", async kind => {
+    const f = await fixture();
+    // rollover: HEAD already ends shard 0, so the expected shard 1 does not exist off-lock.
+    // overtaken: the prepared shard 0 is not the shard the locked counter selects.
+    if (kind === "rollover") {
+      fs.writeFileSync(path.join(f.root, "sequence"), "1022");
+      expect((await f.store.publish({ topic: "fabric.control.command", from: sender, text: "fill" })).sequence).toBe(1023);
+    } else fs.writeFileSync(path.join(f.root, "sequence"), "1023");
+    const next = { ...f, leaf: path.join(f.archive, "sequence-index", "1"), sequence: 1024 };
+    const measured = observe(next);
+    expect((await f.side.publish(command(kind), [sender.id])).sequence).toBe(1024);
+    const common = commonDirectory(next.leaf, f.root);
+    for (const phase of [0, 1]) for (const directory of chain(next.leaf, common)) {
+      expect(indexDirs(measured, phase), `${kind} phase ${phase}`).toContain(directory);
+    }
+    const offLock = measured.barriers.filter(b => b.directory && !b.held).map(b => b.file);
+    expect(offLock.includes(path.join(f.archive, "sequence-index"))).toBe(kind === "overtaken" && linuxPrefixCapable(f.root));
+    expect(new MeshArchive(f.archive, f.root).lookup(1024)).toEqual(liveEvents(f).at(-1));
   });
 
   it.each([0, 1].flatMap(phase => ["archive", "ancestor"].map(move => ({ phase, move }))))(

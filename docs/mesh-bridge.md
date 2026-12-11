@@ -273,10 +273,23 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   Persisted mirrors expire by lease TTL. The hub reaps a transport
   child after clean EOF grace (SIGTERM after 2 s, then SIGKILL 500 ms later if needed).
 - An allow-listed event that is not addressed across (its recipient is not on the other side) is
-  not forwarded. Each one is a debug line (`--log-level debug`), and the bridge logs at most one
-  count line a minute, `bridge: N events not addressed across (topics: ...; toRemote N, toLocal N (to
-  factory N))`, where `to factory` counts remote events addressed to `factory` that did not cross.
-  The line is event-driven: the next such drop or forward after the minute emits it; no timer runs.
+  not forwarded. Each filter miss is still a debug line (`--log-level debug`). At INFO, the bridge
+  combines 60 s of misses into a single `bridge: N events not addressed across` line with
+  counts by direction, stage and reason, up to five body-free samples, and the number of additional samples
+  suppressed. `to factory` still counts remote events addressed to `factory` that did not cross.
+  The bridge tracks up to 32 direction-and-topic entries for work-topic refusals. It reports
+  refusals beyond that limit as `work refusals for other topics`, with one count per direction
+  in the same summary or on its own line when there are no misses. Only a nonempty window arms
+  a flush; a clean stop reports any pending counts.
+- Drain and delivery-age telemetry skip idle windows and report changes or a reminder after 600 s
+  for unchanged active values. Presence INFO also reports changes or an unchanged reminder, using
+  renewal health. Increasing age alone does not trigger a line. Partial-sync, capture-deferred, and
+  tracked work-topic `not allowed` warnings report the first occurrence. Continued repeats get a
+  count every 600 s. A warning that occurred more than once also gets a final tally when the
+  episode ends or on clean shutdown. Work warnings end after 600 s of quiet. Partial-sync reminders
+  show the current drop count. A change in that count keeps the episode open until both mirrors
+  complete a full sync. A shutdown tally does not imply recovery.
+  This does not throttle alarm or link lifecycle lines.
 - A read page stays under 8 MiB of events, so it always fits one 16 MiB frame. An event that alone
   is over the budget is skipped and logged with its id and sequence, and the cursor moves on.
   Presence snapshots (both the replies and the mirror requests) hold whole hosts with their roots

@@ -634,7 +634,7 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       await vi.advanceTimersByTimeAsync(100);
       expect(f.changes).toEqual(["presence"]);
       expect(JSON.parse(frames().at(-1)!.content).native.participants[0].status).toBe("running");
-      expect(logs).toEqual([]);
+      expect(logs).toEqual(["bridge far: capture deferred: retry 100ms"]);
       // A fresh failure after success must again use the minimum 100 ms retry.
       m.proofs.mockReturnValue(false);
       observation.notify.get(f.root)!("presence");
@@ -646,10 +646,11 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("counts deferred captures in one minute diagnostic windows and emits no line without deferrals", async () => {
+  it("reports the first capture deferral, repeat count at ten minutes, and successful recovery", async () => {
     const f = await fixture();
     const logs: string[] = [];
     f.subscribe(line => logs.push(line));
+    const prove = f.store.stateUnchangedSince.bind(f.store);
     const m = measure(f);
     vi.useFakeTimers();
     try {
@@ -662,10 +663,14 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       m.proofs.mockReturnValue(false);
       await notifyAndScan();
       await vi.advanceTimersByTimeAsync(100); // retry is another deferred capture
-      expect(logs).toEqual([]);
-      vi.setSystemTime(Date.now() + 60_000);
-      await vi.advanceTimersByTimeAsync(200); // next retry closes the minute window
-      expect(logs).toEqual(["bridge far: capture deferred: 3 in last 60s (retry 400ms)"]);
+      expect(logs).toEqual(["bridge far: capture deferred: retry 100ms"]);
+      vi.setSystemTime(Date.now() + 600_000);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(logs[1]).toBe("bridge far: capture deferred; repeated 2 times since last report");
+      m.proofs.mockImplementation(prove);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(logs).toHaveLength(3);
+      expect(logs[2]).toBe("bridge far: capture deferred; ended after 3 occurrences (0 since last report)");
     } finally { vi.useRealTimers(); }
   });
 

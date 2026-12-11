@@ -41,7 +41,9 @@ const eventFor = (manager: SessionManager, first: string): SessionBeforeCompactE
 const harness = (manager: SessionManager) => {
   const requests: { messages: unknown; options: unknown; model: unknown }[] = [];
   const auth = vi.fn(async () => ({ ok: true, apiKey: "session-key", headers: { "x-session": "yes", "x-remove": null }, baseUrl: "http://session.invalid", env: { SESSION_FIXTURE: "1" } }));
-  const stream = vi.fn((model: unknown, context: { messages: unknown }, options: unknown) => {
+  // For a concrete model, ModelRuntime passes provider-neutral reasoning
+  // through to the provider's simple stream.
+  const streamSimple = vi.fn<ExtensionContext["modelRegistry"]["streamSimple"]>((model, context, options) => {
     requests.push({ messages: context.messages, options, model });
     const response = assistant(text("Ordinary native task summary; keep working on the implementation."));
     const result = createAssistantMessageEventStream();
@@ -51,12 +53,12 @@ const harness = (manager: SessionManager) => {
   });
   const notify = vi.fn();
   const context = {
-    sessionManager: manager, model: { id: "fixture", provider: "offline-kept-tail", api: "offline-kept-tail", baseUrl: "http://original.invalid", reasoning: false, maxTokens: 2048, contextWindow: 128_000 },
-    modelRegistry: { getApiKeyAndHeaders: auth, stream }, hasUI: false, ui: { notify }, thinkingLevel: "off",
+    sessionManager: manager, model: { id: "fixture", provider: "offline-kept-tail", api: "offline-kept-tail", baseUrl: "http://original.invalid", reasoning: true, maxTokens: 2048, contextWindow: 128_000 },
+    modelRegistry: { getApiKeyAndHeaders: auth, streamSimple }, hasUI: false, ui: { notify }, thinkingLevel: "high",
   } as unknown as ExtensionContext;
   const appendEntry = vi.fn((customType: string, data?: unknown) => { manager.appendCustomEntry(customType, data); });
   const pi = { appendEntry } as unknown as ExtensionAPI;
-  return { context, pi, requests, auth, stream, notify, appendEntry };
+  return { context, pi, requests, auth, streamSimple, notify, appendEntry };
 };
 const notice = (size: number, id: string) => `[tool reply of ${size} bytes from read omitted; raw entry ${id} kept in the session file]`;
 
@@ -68,7 +70,7 @@ describe("oversized projected kept-tail guard", () => {
     expect(bytes(exactContent(size))).toBe(size);
     expect(handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi)).toBeUndefined();
     expect(h.auth).not.toHaveBeenCalled();
-    expect(h.stream).not.toHaveBeenCalled();
+    expect(h.streamSimple).not.toHaveBeenCalled();
     expect(h.appendEntry).not.toHaveBeenCalled();
   });
 
@@ -99,7 +101,7 @@ describe("oversized projected kept-tail guard", () => {
       expect(prompt).not.toContain("Later work must remain verbatim");
       expect(prompt).not.toContain("RAW_METADATA");
       expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(16_000);
-      expect(h.requests[0]!.options).toMatchObject({ apiKey: "session-key", headers: { "x-session": "yes", "x-remove": null }, env: { SESSION_FIXTURE: "1" }, signal: event.signal, cacheRetention: "none" });
+      expect(h.requests[0]!.options).toMatchObject({ apiKey: "session-key", headers: { "x-session": "yes", "x-remove": null }, env: { SESSION_FIXTURE: "1" }, signal: event.signal, cacheRetention: "none", reasoning: "high" });
       expect(h.requests[0]!.model).toMatchObject({ baseUrl: "http://session.invalid" });
       expect(JSON.stringify(manager.getEntries())).toBe(beforeRaw);
       expect(JSON.stringify(event.preparation, (_key, value) => value instanceof Set ? [...value] : value)).toBe(beforePreparation);
@@ -112,7 +114,7 @@ describe("oversized projected kept-tail guard", () => {
     manager.appendContextEdit(giant, mode === "stub" ? { content: text("Already guarded by the existing context edit.") } : null);
     const h = harness(manager);
     expect(handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi)).toBeUndefined();
-    expect(h.stream).not.toHaveBeenCalled();
+    expect(h.streamSimple).not.toHaveBeenCalled();
     expect(JSON.stringify(manager.getEntry(giant))).toContain("raw giant ");
   });
 
@@ -184,7 +186,8 @@ describe("oversized projected kept-tail guard", () => {
       event.signal = operation.signal;
       h.auth.mockImplementation(async () => { operation.abort(); return { ok: true } as never; });
     }
-    if (failure === "summary" || failure === "summary-aborted") h.stream.mockImplementation(() => {
+    const summaryFailure = failure === "summary" || failure === "summary-aborted";
+    if (summaryFailure) h.streamSimple.mockImplementation(() => {
       const stream = createAssistantMessageEventStream();
       const stopReason = failure === "summary" ? "error" as const : "aborted" as const;
       const response = { ...assistant(text("Incomplete summary")), stopReason, errorMessage: "401 summary denied" };
@@ -195,7 +198,7 @@ describe("oversized projected kept-tail guard", () => {
     expect(result).toEqual({ cancel: true });
     expect(h.appendEntry).not.toHaveBeenCalled();
     expect(JSON.stringify(manager.getEntries())).toBe(before);
-    if (failure !== "summary" && failure !== "summary-aborted") expect(h.stream).not.toHaveBeenCalled();
+    expect(h.streamSimple).toHaveBeenCalledTimes(summaryFailure ? 1 : 0);
     expect(h.notify).toHaveBeenCalledWith(expect.stringContaining("Kept-tail compaction stopped"), "error");
   });
 

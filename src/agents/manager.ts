@@ -5494,13 +5494,13 @@ export class AgentManager {
       const statusFile = path.join(directory, "status.json");
       // Publish BEFORE dropping any full in-memory result. A failed save throws,
       // leaving the old index/result intact and the caller's archive unconsumed.
-      const saved = { ...result, ...runAttribution(result) };
-      writeJsonAtomic(statusFile, saved, { space: 2, durable: true });
+      // Republish the exact archive, including absent attribution on legacy runs.
+      writeJsonAtomic(statusFile, result, { space: 2, durable: true });
       // A restored archive is a new publication, not a replacement for any
       // original or restored generation still authenticated by another manager.
       const resultFile = path.join(directory, `manager-restored-result-${randomUUID()}.json`);
-      const fingerprint = writePrivateJsonAtomic(resultFile, saved);
-      this.#rememberPreviousRun(saved, resultFile, fingerprint);
+      const fingerprint = writePrivateJsonAtomic(resultFile, result);
+      this.#rememberPreviousRun(result, resultFile, fingerprint);
     }
   }
 

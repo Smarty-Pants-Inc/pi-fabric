@@ -79,12 +79,16 @@ describe("disk-backed previous-run index", () => {
     // A same-ID worker/foreign replacement is not a newer archive: the retained
     // manager publication must refuse it until the caller explicitly republishes
     // an in-memory archive through restorePreviousRuns.
-    const newer = { ...expected, text: "new exact disk result", value: { disk: "fresh\udfff" } };
+    const newer = {
+      ...expected, text: "new exact disk result", value: { disk: "fresh\udfff" },
+      parentSession: "caller-session", parentRun: "caller-run", workItem: "https://github.com/example/repo/issues/42",
+    };
     writeJsonAtomic(file, newer);
     expect(() => manager.status("old-run")).toThrow(/no saved terminal result/);
     await expect(manager.wait("old-run")).rejects.toThrow(/no saved terminal result/);
     manager.restorePreviousRuns([newer]);
     expect(fs.readdirSync(run).filter(name => name.startsWith("manager-restored-result-"))).toHaveLength(2);
+    expect(JSON.parse(fs.readFileSync(path.join(run, "status.json"), "utf8"))).toEqual(newer);
     expect(manager.status("old-run")).toEqual(newer);
     expect(await manager.wait("old-run")).toEqual(newer);
     expect(await manager.stop("old-run")).toEqual(newer);

@@ -1351,6 +1351,7 @@ export class StoreBridgeSide implements BridgeSide {
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       if (burst !== undefined) clearTimeout(burst);
       if (eventBurst !== undefined) clearImmediate(eventBurst);
+      deferredCapture.end("unsubscribe");
       close();
     };
   }
@@ -4133,8 +4134,12 @@ export class MeshBridge {
 
   #closeJournalDiagnostics(): void {
     this.#reportUnaddressed();
-    for (const { timer } of this.#refusedWork.values()) clearTimeout(timer);
+    for (const { warning, timer } of this.#refusedWork.values()) {
+      clearTimeout(timer);
+      warning.end("shutdown");
+    }
     this.#refusedWork.clear();
+    this.#partialPresence.end("shutdown");
   }
 
   async #reconcileSeen(budgetMs = this.options.startDeadlineMs ?? BRIDGE_START_DEADLINE_MS): Promise<void> {
@@ -4559,6 +4564,7 @@ export class MeshBridge {
     const remote = admitPresence(claimed, new Set(local.reserved), this.options.remoteName);
     if (this.#stopped) return;
     const relays = await this.options.local.relayPresence?.() ?? { hosts: [], participants: [] };
+    if (this.#stopped) return;
     const localRoots = { ...local, hosts: local.hosts.filter(({ record }) => !isNativeNonRootHost(record)) };
     const native = admitPresence(localRoots, new Set());
     const nativeNonRootHosts = local.hosts.filter(({ record }) => isNativeNonRootHost(record));
@@ -4613,7 +4619,7 @@ export class MeshBridge {
     // Propagate once to the CLI's existing permanent-error log; never continue routing from
     // refused presence. stop() must fence this link without withdrawing newer authority.
     if (failure) throw failure.reason;
-    if (!partial) this.#partialPresence.end();
+    if (!partial && !this.#stopped) this.#partialPresence.end();
     // Retain only scalar deadlines from the latest admitted, sampled natives. A mirror commit
     // can outlast these while the origin keeps renewing (#10068). Missing held membership then
     // means bridge-stale, not proof of a foreign sender. This map can only defer, NEVER admit.

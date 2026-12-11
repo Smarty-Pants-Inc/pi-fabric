@@ -134,6 +134,26 @@ describe("value-free presence drop diagnostics", () => {
     expect(f.local.holds(omitted.identity.id)).toBe(true);
   });
 
+  it("flushes an ongoing partial-presence warning when the bridge stops", async () => {
+    const f = link(), root = rootRecord();
+    await install(f.far, root);
+    await f.bridge.start();
+    const state = f.far.get(key("participants", root.identity.id))!;
+    writeParticipantFile(f.far.root, { key: state.key, version: 1,
+      updatedAt: state.updatedAt + 1, updatedBy: root.identity,
+      value: { ...root.participant, name: "conflicting-name", updatedAt: root.participant.updatedAt + 1 } });
+    const debug: string[] = [];
+    f.bridge.options.debug = line => debug.push(line);
+    for (let i = 0; i < 3; i++) await f.bridge.syncPresence();
+    expect(debug.filter(line => line.includes("partial=true dropped=1"))).toHaveLength(3);
+    const warning = "presence: 1 dropped records; this sync is partial, omissions held; reasons: conflicting-copy:topology/participants=1";
+    const warnings = () => f.logs.filter(line => line.startsWith("presence: "));
+    expect(warnings()).toEqual([warning]);
+
+    await f.bridge.stop();
+    expect(warnings()).toEqual([warning, `${warning}; ended after 3 occurrences (2 since last report); shutdown`]);
+  });
+
   it("reports raw participant/owner mismatches", async () => {
     const store = open(), root = rootRecord();
     await install(store, root);

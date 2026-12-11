@@ -677,6 +677,25 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("flushes pending capture deferrals when unsubscribing", async () => {
+    const f = await fixture();
+    const logs: string[] = [];
+    const unsubscribe = f.subscribe(line => logs.push(line));
+    const m = measure(f);
+    m.proofs.mockReturnValue(false);
+    vi.useFakeTimers();
+    try {
+      observation.notify.get(f.root)!("presence");
+      await vi.advanceTimersByTimeAsync(1_300); // Initial scan, then retries at 100 ms and 200 ms.
+      expect(m.fences).toHaveBeenCalledTimes(9);
+      expect(logs).toEqual(["bridge far: capture deferred: retry 100ms"]);
+      unsubscribe();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(logs).toEqual(["bridge far: capture deferred: retry 100ms",
+        "bridge far: capture deferred; ended after 3 occurrences (2 since last report); unsubscribe"]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(["hosts", "participants", "lease"] as const)("detects externally removed mirror %s and repairs real held authority", async removed => {
     const f = await fixture();
     f.subscribe();

@@ -16,7 +16,7 @@ import { ROOT_ID_PREFIX } from "../topology/root-inbox-shared.js";
 import { participantFilePresent, readParticipantFiles, withParticipantFileDirectoryCustody } from "../topology/participant-files.js";
 import { participantFromEntry } from "../topology/participant-directory.js";
 import { FABRIC_MESH_OUTAGE_ALARM_TOPIC, isMeshAlarmTarget, meshCursorGeneration, type MeshBatchOperation, type MeshBatchView, type MeshEvent, type MeshIdentity, type MeshPublishInput, type MeshStateEntry, type MeshStore } from "./store.js";
-import { markSqliteBridgeProcess } from "./sqlite-holds.js";
+import { BRIDGE_NOTIFICATION_FENCE_OPERATION, markSqliteBridgeProcess, type StateFenceCallback } from "./sqlite-holds.js";
 import { PresenceDropReasons, type PresenceDropCount } from "./presence-drop-reasons.js";
 import { CommitOutbox, type CommitOutboxEffect } from "./commit-outbox.js";
 import { assertBridgeStateBackend, isMeshRetryableBusy, isMeshStateBusy, isMeshStateWalCap } from "./state-backend.js";
@@ -1623,23 +1623,24 @@ export class StoreBridgeSide implements BridgeSide {
     const identityOf = (id: string): MeshIdentity | undefined => id === from.id ? from : undefined;
     return {
       signal: this.#ingressAbort.signal,
-      fence: <R>(commit: () => R): R => {
+      fence: <R>(commit: StateFenceCallback<R>): R => {
         let entered = false;
         try {
           for (let attempt = 0; ; attempt += 1) {
             this.#ingressAbort.signal.throwIfAborted();
             if (this.#staleAdmission) throw this.#staleAdmission;
             const observed = attempt < HELD_FENCE_ATTEMPTS - 1 ? this.#heldObservation(held, from) : undefined;
-            const outcome = this.store.withStateWriteFence(() => {
+            const outcome = this.store.withStateWriteFence((mark) => {
+              mark?.("owner-proof");
               if (observed !== undefined) {
                 if (!(observed.until > this.now() && this.store.stateUnchangedSince(observed.revision, HELD_STATE_PREFIXES) &&
                   this.#heldFiles(held, observed.leasesAll) === observed.files)) return HELD_FENCE_STALE;
                 for (const id of held) this.#proven.set(id, identityOf(id));
               }
               entered = true;
-              try { return { value: commit() }; }
+              try { return { value: commit(mark) }; }
               finally { this.#proven.clear(); }
-            }, { operation: "bridge-notification-fence", phase: "notification-fence" });
+            }, { operation: BRIDGE_NOTIFICATION_FENCE_OPERATION, phase: "notification-fence" });
             if (outcome !== HELD_FENCE_STALE) return outcome.value;
           }
         } catch (error) {

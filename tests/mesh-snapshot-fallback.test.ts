@@ -187,9 +187,19 @@ const seed = async (root: string, large = false): Promise<Store> => {
 // This confines the canonical-read barrier to the actual mirror's writeBatch.
 const invalidate = (store: Store, competitor: Awaited<ReturnType<typeof writer>>, command: Command = {},
   onInvalidation?: (attempt: number) => void) => {
-  const file = path.join(store.root, "state.json"), lock = path.join(store.root, ".lock");
+  const file = path.join(store.root, "state.json"), owner = path.join(store.root, ".lock", "owner");
   let active = false, attempts = 0, lockedReads = 0;
   const originalBatch = store.writeBatch.bind(store), read = fs.readFileSync;
+  const ownsLock = () => {
+    // An optimistic read can overlap the independent writer's lock. Only this
+    // process's custody makes it a fallback read; otherwise request the competing commit.
+    try { return read(owner, "utf8").split("\n")[1] === String(process.pid); }
+    catch (error) {
+      // A foreign holder may not have published its owner yet, or may have released it.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  };
   vi.spyOn(store, "writeBatch").mockImplementation(async input => {
     active = true;
     try { return await originalBatch(input); } finally { active = false; }
@@ -197,7 +207,7 @@ const invalidate = (store: Store, competitor: Awaited<ReturnType<typeof writer>>
   vi.spyOn(fs, "readFileSync").mockImplementation(((target: fs.PathOrFileDescriptor, ...args: unknown[]) => {
     const result = (read as (...args: unknown[]) => unknown)(target, ...args);
     if (active && String(target) === file) {
-      if (fs.existsSync(lock)) lockedReads++;
+      if (ownsLock()) lockedReads++;
       else {
         const before = fs.statSync(file, { bigint: true });
         const committed = competitor.request(command);

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ResidentHost } from "../src/residency/host.js";
 import { ResidencyClient } from "../src/residency/client.js";
-import { RESIDENT_HOST_FORMAT, residentRoot, type ResidentHostConfig } from "../src/residency/protocol.js";
+import { RESIDENT_HOST_FORMAT, residentResultPath, residentRoot, type ResidentHostConfig } from "../src/residency/protocol.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +21,9 @@ import type { FabricParticipantRecord } from "../src/topology/types.js";
 const SPAWNER = "session:aaaaaaaa-1111-4111-8111-111111111111";
 const ORG = "session:bbbbbbbb-2222-4222-8222-222222222222";
 const KATE = "session:cccccccc-3333-4333-8333-333333333333";
+const MAIN_ITEM = "https://github.com/example/project/issues/12";
+const OVERRIDE_ITEM = "https://github.com/example/project/pull/34";
+const SOURCE_WORKER = path.resolve("src/worker.ts");
 const closers: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of closers.splice(0).reverse()) await close();
@@ -70,7 +73,7 @@ const fixture = async () => {
     return { identity, directory, main, control };
   };
   const requester = await receiver(SPAWNER); await receiver(ORG); await receiver(KATE);
-  const spawn = async (targets: unknown[], options: { identityId?: string; actorId?: string; spawnerSessionId?: string; workerPath?: string } = {}) => {
+  const local = (options: { identityId?: string; spawnerSessionId?: string; workerPath?: string } = {}) => {
     const manager = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, deniedModels: [],
       maxDepth: 10, nice: 0, timeoutMs: 10_000 }, {
       workerPath: path.resolve(options.workerPath ?? "src/worker.ts"), piBinary: fakePi, runRoot: path.join(root, `runs-${Math.random()}`),
@@ -78,6 +81,13 @@ const fixture = async () => {
       identityId: options.identityId ?? SPAWNER, spawnerSessionId: options.spawnerSessionId ?? SPAWNER.slice(8),
     });
     closers.push(() => manager.close());
+    const provider = new AgentsProvider(manager, { identity: requester.identity } as any, {} as any,
+      requester.main, requester.directory, requester.control, {} as any);
+    const context = { cwd: root, extensionContext: { sessionManager: { getEntries: () => [], getSessionId: () => SPAWNER.slice(8) } }, update() {}, activity() {} } as any;
+    return { manager, provider, context };
+  };
+  const spawn = async (targets: unknown[], options: { identityId?: string; actorId?: string; spawnerSessionId?: string; workerPath?: string } = {}) => {
+    const { manager } = local(options);
     const handle = await manager.spawn({ task: JSON.stringify({ targets }), transport: "process", extensions: false,
       ...(options.actorId ? { actorId: options.actorId, actorName: "durable-review" } : {}) });
     const result = await manager.wait(handle.id);
@@ -86,10 +96,51 @@ const fixture = async () => {
     expect(report.error).toBeUndefined();
     return { report, id: handle.id };
   };
-  return { mesh, root, delivered, receiver, spawn, requester, fakePi };
+  return { mesh, root, delivered, receiver, spawn, local, requester, fakePi };
 };
 
 const targets = (id: string, prefix: string) => ["steer", "followUp", "tell"].map(action => ({ action, id, message: `${prefix}-${action}` }));
+
+describe("work-item attribution through the process worker", () => {
+  it("writes a Main launch default and propagates an explicit override to the next generation", async () => {
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", MAIN_ITEM);
+    const f = await fixture();
+    const { manager, provider, context } = f.local();
+    // Changing the environment after Main starts must not rebind its default.
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", "https://github.com/example/project/issues/99");
+    const task = JSON.stringify({ targets: [] });
+    const direct = await provider.invoke("spawn", { task, transport: "process", extensions: false }, context) as { id: string };
+    expect(await manager.wait(direct.id)).toMatchObject({ status: "completed", parentSession: SPAWNER.slice(8), parentRun: null, workItem: MAIN_ITEM });
+    expect(JSON.parse(fs.readFileSync(path.join(manager.runDirectory(direct.id)!, "status.json"), "utf8")))
+      .toMatchObject({ parentSession: SPAWNER.slice(8), parentRun: null, workItem: MAIN_ITEM });
+
+    const result = await provider.invoke("run", {
+      task: JSON.stringify({ targets: [], nestedWorker: SOURCE_WORKER }),
+      transport: "process", extensions: true, workItem: OVERRIDE_ITEM,
+      parentSession: "not-the-parent", parentRun: "not-the-run",
+    }, context) as { id: string; text: string; error?: string };
+    expect(result, result.error ?? result.text).toMatchObject({ status: "completed", parentSession: SPAWNER.slice(8), parentRun: null, workItem: OVERRIDE_ITEM });
+    const report = JSON.parse(result.text);
+    expect(report.error).toBeUndefined();
+    expect(report.lineage).toMatchObject({ version: 1, runId: result.id, workItem: OVERRIDE_ITEM });
+    expect(report.nested).toMatchObject({ parentSession: report.nativeSession, parentRun: result.id, workItem: OVERRIDE_ITEM });
+    expect(report.nested.id).not.toBe(result.id);
+  }, 45_000);
+
+  it("rejects noncanonical public input without starting a worker and writes null if nothing is bound", async () => {
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", undefined);
+    const f = await fixture();
+    const { manager, provider, context } = f.local();
+    const task = '{"targets":[]}';
+    for (const workItem of [null, 12, "#12", "http://github.com/example/project/issues/12", MAIN_ITEM + "\n", MAIN_ITEM + "?a=1", MAIN_ITEM + "/", "https://github.com/example/../issues/12", "https://github.com/example/project/issues/012", MAIN_ITEM + "1".repeat(200)]) {
+      await expect(provider.invoke("spawn", provider.prepareArguments("spawn", { task, workItem }), context)).rejects.toThrow("Invalid workItem");
+    }
+    expect(manager.list()).toEqual([]);
+    const result = await provider.invoke("run", { task, transport: "process", extensions: false }, context) as { id: string; text: string };
+    expect(result).toMatchObject({ status: "completed", parentSession: SPAWNER.slice(8), parentRun: null, workItem: null });
+    expect(JSON.parse(result.text).lineage).toMatchObject({ version: 1, workItem: null });
+  }, 25_000);
+});
 
 describe("spawn-bound task return address through real process transport (#2950)", () => {
   // Source is always tested; a fresh build additionally exercises the published worker.
@@ -257,6 +308,52 @@ describe.skipIf(process.platform === "win32")("durable public spawn return addre
     expect(f.delivered.filter(send => send.id === KATE || send.id === f.host.identity.id)).toHaveLength(0);
     expect(f.mesh.read({ topic: "fabric.control.command" }).filter(event => (event.data as any)?.targetId === KATE)).toHaveLength(0);
   }, 30_000);
+
+  it("keeps an inherited item on a resident retry and reads an old on-disk status", async () => {
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", MAIN_ITEM);
+    const f = await durableFixture();
+    const request = { task: '{"targets":[]}', residency: "durable", transport: "process", extensions: false, idempotencyKey: "attribution-retry" };
+    const handle = await f.provider.invoke("spawn", request, f.context) as { id: string };
+    const result = await f.client.waitAgent(handle.id);
+    expect(result).toMatchObject({ status: "completed", parentSession: SPAWNER.slice(8), parentRun: null, workItem: MAIN_ITEM });
+    expect(JSON.parse((result as { text: string }).text).main).toMatchObject({ id: SPAWNER, sessionId: SPAWNER.slice(8) });
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", OVERRIDE_ITEM);
+    const retry = await f.provider.invoke("spawn", request, f.context) as { id: string };
+    expect(retry).toMatchObject({ id: handle.id, workItem: MAIN_ITEM });
+    const savedResult = residentResultPath(f.config.residencyRoot, handle.id);
+    const { parentSession: _session, parentRun: _run, workItem: _item, ...legacy } = JSON.parse(fs.readFileSync(savedResult, "utf8"));
+    fs.writeFileSync(savedResult, JSON.stringify(legacy));
+    const old = f.client.statusAgent(handle.id);
+    expect(old).toMatchObject({ id: handle.id, status: "completed" });
+    for (const key of ["parentSession", "parentRun", "workItem"]) expect(old).not.toHaveProperty(key);
+  }, 30_000);
+
+  it("restores an actor's creation default and stamps its activation and spawned task", async () => {
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", MAIN_ITEM);
+    vi.stubEnv("FABRIC_TEST_ATTRIBUTION_WORKER", SOURCE_WORKER);
+    const f = await durableFixture();
+    const created = await f.provider.invoke("createActor", { name: "issue-worker", instructions: "Respond to requests.",
+      residency: "durable", transport: "process", policyClass: "example" }, f.context) as { id: string };
+    expect(created).toMatchObject({ policyClass: "example", workItem: MAIN_ITEM });
+    await f.host.close();
+    vi.stubEnv("PI_FABRIC_WORK_ITEM", OVERRIDE_ITEM);
+    const restored = new ResidentHost(f.config);
+    closers.push(() => restored.close());
+    await restored.start();
+    expect(restored.actors.status(created.id)).toMatchObject({ policyClass: "example", workItem: MAIN_ITEM });
+
+    const answer = await restored.actors.ask(created.id, "work-item-activation");
+    expect(answer).toMatchObject({ action: "message", runId: expect.any(String) });
+    const activation = restored.agents.status(answer.runId!);
+    expect(activation).toMatchObject({ status: "completed", parentSession: SPAWNER.slice(8), parentRun: null, workItem: MAIN_ITEM });
+    const statusFile = path.join(restored.agents.runDirectory(activation!.id)!, "status.json");
+    const record = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    expect(record).toMatchObject({ parentSession: SPAWNER.slice(8), parentRun: null, workItem: MAIN_ITEM });
+    const report = JSON.parse(record.text);
+    expect(report.error).toBeUndefined();
+    expect(report.env).not.toHaveProperty("spawnerSessionId");
+    expect(report.nested).toMatchObject({ parentSession: report.nativeSession, parentRun: activation!.id, workItem: MAIN_ITEM });
+  }, 45_000);
 
   it.each([false, true])("refuses absent and forged launch envelopes before commit or worker launch (cached retry: %s)", async cachedRetry => {
     const f = await durableFixture();

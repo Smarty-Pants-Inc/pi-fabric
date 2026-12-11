@@ -1,4 +1,5 @@
 import { Type, type Static } from "typebox";
+import { WORK_ITEM_MAX_LENGTH, WORK_ITEM_PATTERN } from "./work-item.js";
 
 /**
  * JSON Schemas for the file protocol between Fabric and a worker process
@@ -21,6 +22,9 @@ export const AgentRunRecordSchema = Type.Object(
     id: Type.String(),
     name: Type.String(),
     task: Type.String(),
+    parentSession: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    parentRun: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+    workItem: Type.Optional(Type.Union([Type.String({ maxLength: WORK_ITEM_MAX_LENGTH, pattern: WORK_ITEM_PATTERN }), Type.Null()])),
     promptSha256: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
     promptBytes: Type.Optional(Type.Integer({ minimum: 0 })),
     promptPath: Type.Optional(Type.String()),

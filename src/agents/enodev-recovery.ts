@@ -7,6 +7,7 @@ import { ownedStat, processAlive } from "../storage/scratch.js";
 import { UNRESOLVED_WORKER_FILE } from "../storage/retention.js";
 import { clearRunStopIntent, commitRunArchive, readRunStopIntent } from "./archive-custody.js";
 import type { AgentRunResult } from "./types.js";
+import { runAttribution } from "./work-item.js";
 
 /**
  * smarty-dev#8935 (R-stall #6829 follow-up). Before pi-fabric#849 a scoped worker whose empty scope systemd removed
@@ -167,7 +168,7 @@ export const recoverDurableActorStop = async (runRoot: string, actorId: string, 
     try { taskActor = JSON.parse(fs.readFileSync(path.join(directory, "task.txt"), "utf8")).actorId; } catch { /* not an actor task */ }
     const matches = (record: Record<string, unknown> | undefined): record is Record<string, unknown> =>
       record?.id === id && record.transport === "process" && record.actorId === actorId;
-    const fallback = { id, actorId, transport: "process", status: "running" };
+    const fallback = { id, actorId, transport: "process", status: "running", ...runAttribution() };
     const snapshot = intent.recoveryRecord;
     if (!matches(snapshot) && !matches(status) && taskActor !== actorId) continue;
     const currentRecord = (): Record<string, unknown> => {
@@ -187,6 +188,7 @@ export const recoverDurableActorStop = async (runRoot: string, actorId: string, 
     if (isTeardownIntent(recoveredIntent) && !hasSavedAnswer && record.status !== "completed") continue;
     // Restore the process record needed by the existing completion delivery/ack
     // path, without consuming or changing its immutable settlement receipt.
+    record = { ...record, ...runAttribution(record) };
     if (!latest) writeJsonAtomic(statusFile, record, { durable: true });
     // Completion wins even without ENODEV. Reuse the existing delivery/queue-ack
     // protocol below rather than overwriting the receipt or settling before delivery.
@@ -230,7 +232,7 @@ const inspect = (directory: string, actorId: string): EnodevRun | undefined => {
 /** Writes the terminal record, discharges the archive custody, and removes the marker LAST (so it runs once). */
 const settle = (directory: string, run: EnodevRun, terminal: Record<string, unknown>): AgentRunResult => {
   const stopIntent = readRunStopIntent(directory, run.record);
-  const result = { ...run.record, id: run.id, ...terminal, ...(stopIntent ? { stopIntent } : {}), ...uncleanReceipt(run.record),
+  const result = { ...run.record, ...runAttribution(run.record), id: run.id, ...terminal, ...(stopIntent ? { stopIntent } : {}), ...uncleanReceipt(run.record),
     finishedAt: typeof run.record.finishedAt === "number" ? run.record.finishedAt : Date.now() } as unknown as AgentRunResult;
   writeJsonAtomic(run.statusFile, result, { durable: true });
   try { commitRunArchive(directory, "settlement"); } catch { /* no awaiting archive: nothing to discharge */ }
@@ -310,7 +312,7 @@ export const goneEnodevOutcome = (directory: string, record: Record<string, unkn
     : stopIntent?.reason === "explicit" ? { status: "stopped", error: "Agent stopped" }
     : stopIntent?.reason === "deadline" ? { status: "timed_out", error: "Agent timed out" }
     : { status: "failed", settledLost: true, error: "lost: the worker exit was unconfirmed (ENODEV) and no answer was saved" };
-  return { ...record, id, ...terminal, ...uncleanReceipt(record), finishedAt: typeof record.finishedAt === "number" ? record.finishedAt : Date.now() } as unknown as AgentRunResult;
+  return { ...record, ...runAttribution(record), id, ...terminal, ...uncleanReceipt(record), finishedAt: typeof record.finishedAt === "number" ? record.finishedAt : Date.now() } as unknown as AgentRunResult;
 };
 
 /**
@@ -351,7 +353,7 @@ export const peekEnodevRun = (directory: string, actorId: string, activationId: 
   if (run.text === undefined && (!stopIntent || isTeardownIntent(stopIntent))) return undefined;
   const stopped = run.text === undefined && stopIntent?.reason === "explicit";
   const timedOut = run.text === undefined && stopIntent?.reason === "deadline";
-  return { ...run.record, id: run.id, status: stopped ? "stopped" : timedOut ? "timed_out" : "completed",
+  return { ...run.record, ...runAttribution(run.record), id: run.id, status: stopped ? "stopped" : timedOut ? "timed_out" : "completed",
     ...(run.text !== undefined ? { text: run.text } : {}),
     ...(stopped ? { error: "Agent stopped" } : timedOut ? { error: "Agent timed out" } : {}),
     ...uncleanReceipt(run.record), finishedAt: typeof run.record.finishedAt === "number" ? run.record.finishedAt : Date.now() } as unknown as AgentRunResult;

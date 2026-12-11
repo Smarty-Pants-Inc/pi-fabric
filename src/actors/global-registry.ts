@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { parseWorkItem, readWorkItem } from "../agents/work-item.js";
 import { parseAgentNice } from "../agents/priority.js";
 import { PARTICIPANT_NAME_PATTERN as ACTOR_NAME_PATTERN } from "../topology/participant-name.js";
 import fs from "node:fs";
@@ -214,6 +215,7 @@ export class GlobalActorRegistry {
     this.#refresh(true);
     const existing = resolveDefinition(this.#actors, idOrName);
     if (!existing) throw new Error(`Unknown global actor: ${idOrName}`);
+    const workItem = parseWorkItem(patch.workItem) ?? existing.workItem;
     const merged: FabricActorRequest = {
       name: patch.name ?? existing.name,
       instructions: patch.instructions ?? existing.instructions,
@@ -250,6 +252,7 @@ export class GlobalActorRegistry {
       ...(patch.thinking !== undefined ? { thinking: patch.thinking } : existing.thinking ? { thinking: existing.thinking } : {}),
       ...(patch.routeClass !== undefined ? { routeClass: patch.routeClass } : existing.routeClass ? { routeClass: existing.routeClass } : {}),
       ...(patch.policyClass !== undefined ? { policyClass: patch.policyClass } : existing.policyClass ? { policyClass: existing.policyClass } : {}),
+      ...(workItem ? { workItem } : {}),
       ...(typeof (patch.protected ?? existing.protected) === "boolean" ? { protected: patch.protected ?? existing.protected } : {}),
       ...(patch.tools !== undefined ? { tools: patch.tools } : existing.tools ? { tools: existing.tools } : {}),
       ...(patch.transport !== undefined ? { transport: patch.transport } : existing.transport ? { transport: existing.transport } : {}),
@@ -355,6 +358,7 @@ export class GlobalActorRegistry {
       ...(def.thinking ? { thinking: def.thinking } : {}),
       ...(def.routeClass ? { routeClass: def.routeClass } : {}),
       ...(typeof def.policyClass === "string" && def.policyClass ? { policyClass: def.policyClass } : {}),
+      ...(def.workItem ? { workItem: def.workItem } : {}),
       ...(typeof def.protected === "boolean" ? { protected: def.protected } : {}),
       ...(def.tools ? { tools: [...def.tools] } : {}),
       ...(def.transport ? { transport: def.transport } : {}),
@@ -438,6 +442,7 @@ export class GlobalActorRegistry {
     const batching = normalizeActorBatching(def);
     const activationFilter = def.activationFilter === undefined ? undefined : normalizeActorActivationFilter(def.activationFilter);
     const records = normalizeActorRecords(def.records);
+    const workItem = parseWorkItem(def.workItem);
     const requires = normalizeRequirements(def.requires);
     const validWhile = def.validWhile?.version === 1 &&
       typeof def.validWhile.source === "string" &&
@@ -465,6 +470,7 @@ export class GlobalActorRegistry {
       ...(thinking ? { thinking } : {}),
       ...(def.routeClass ? { routeClass: def.routeClass } : {}),
       ...(typeof def.policyClass === "string" && def.policyClass ? { policyClass: def.policyClass } : {}),
+      ...(workItem ? { workItem } : {}),
       ...(typeof def.protected === "boolean" ? { protected: def.protected } : {}),
       ...(tools ? { tools } : {}),
       ...(transport ? { transport } : {}),
@@ -609,6 +615,7 @@ export class GlobalActorRegistry {
         record.validWhile.source.length <= 16_000
         ? clone(record.validWhile)
         : undefined;
+      const workItem = readWorkItem(record.workItem);
       const def: GlobalActorDefinition = {
         id: record.id,
         name: record.name,
@@ -631,6 +638,7 @@ export class GlobalActorRegistry {
         ...(thinking ? { thinking } : {}),
         ...(record.routeClass !== undefined ? { routeClass: record.routeClass } : {}),
         ...(typeof record.policyClass === "string" && record.policyClass ? { policyClass: record.policyClass } : {}),
+        ...(workItem ? { workItem } : {}),
         ...(typeof record.protected === "boolean" ? { protected: record.protected } : {}),
         ...(tools ? { tools } : {}),
         ...(transport ? { transport } : {}),

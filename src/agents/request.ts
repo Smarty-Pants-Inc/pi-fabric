@@ -1,3 +1,4 @@
+import { parseWorkItem } from "./work-item.js";
 import type { AgentRunRequest } from "./types.js";
 import { normalizeAgentRequires } from "./input-validation.js";
 import { AgentInputError, normalizeAgentCapabilityTokens } from "../host-compatibility.js";
@@ -99,8 +100,10 @@ export const normalizeAgentRunRequest = (
   if (args.recursive === true && args.extensions === false) {
     throw new Error("Recursive Fabric requires extensions enabled; omit recursive or extensions: false");
   }
+  const workItem = parseWorkItem(args.workItem);
   return {
     task: String(args.task),
+    ...(workItem !== undefined ? { workItem } : {}),
     ...(args.complexity !== undefined ? { complexity: args.complexity as NonNullable<AgentRunRequest["complexity"]> } : {}),
     ...(args.profile !== undefined ? { profile: args.profile as NonNullable<AgentRunRequest["profile"]> } : {}),
     ...(args.branch !== undefined ? { branch: args.branch as string } : {}),

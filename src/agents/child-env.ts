@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { FabricMeshConfig } from "../config.js";
+import { readWorkItem, runAttribution } from "./work-item.js";
 import { alphaModeEnabled } from "../guards/alpha-mode.js";
 import { isInside, readWritePolicy, type FabricWritePolicy } from "./write-guard.js";
 
@@ -48,6 +49,8 @@ export interface FabricAgentLineage {
   rootSessionId: string;
   parentSessionId?: string;
   parentRunId?: string;
+  /** Effective accounting item; absent only in older envelopes. */
+  workItem?: string | null;
   runId: string;
   depth: number;
   childIndex: number;
@@ -67,6 +70,18 @@ export const readAgentLineage = (
     return undefined;
   }
 };
+
+/** A child must not accidentally inherit a Main's ambient launch variable. */
+export const readCallerWorkItem = (lineage = readAgentLineage()): string | null =>
+  lineage || process.env.PI_FABRIC_LINEAGE !== undefined || process.env.PI_FABRIC_PARENT_RUN || process.env.PI_FABRIC_ACTOR_ID
+    ? readWorkItem(lineage?.workItem)
+    : readWorkItem(process.env.PI_FABRIC_WORK_ITEM);
+
+export const lineageAttribution = (lineage?: FabricAgentLineage) => runAttribution({
+  parentSession: lineage?.parentSessionId || null,
+  parentRun: lineage?.parentRunId && lineage.parentRunId !== lineage.runId ? lineage.parentRunId : null,
+  workItem: lineage?.workItem ?? null,
+});
 
 export interface AgentWritePolicyRequest {
   /** Explicitly opt out of the task default; escapes inherited policy only in alpha. */

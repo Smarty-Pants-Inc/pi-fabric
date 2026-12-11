@@ -1,3 +1,5 @@
+import { readCallerWorkItem } from "../agents/child-env.js";
+import { parseWorkItem } from "../agents/work-item.js";
 import { snapshotTaskReturnAddress } from "../agents/task-return-address.js";
 import { diagnostics } from "../core/diagnostics.js";
 import { withFabricWakeAdmission, fabricWakeCause } from "../fabric-provenance.js";
@@ -208,6 +210,7 @@ export class ResidencyClient {
   readonly #responsesPath: string;
   readonly #agentsPath: string;
   readonly #inheritedToolAllowlist = readChildToolAllowlist();
+  readonly #callerWorkItem = readCallerWorkItem();
   readonly #spawnPolicy = snapshotTaskReturnAddress(undefined, undefined, undefined);
   readonly #deliveryPrefix: string;
   readonly #hostPath: string;
@@ -593,6 +596,7 @@ export class ResidencyClient {
 
   async createActor(request: FabricActorCreateRequest, signal?: AbortSignal, onDispatched?: () => void): Promise<FabricActorInfo> {
     const { idempotencyKey, ...creationRequest } = request;
+    const workItem = parseWorkItem(request.workItem) ?? this.#callerWorkItem;
     const runner = request.runner ?? this.options.config.agents.runner;
     const runnerModule = requireActorRunner(runner, "durable").residentModule;
     await this.ensureHost();
@@ -610,7 +614,7 @@ export class ResidencyClient {
       ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       requestId: randomUUID(),
       rootId: this.options.config.rootId,
-      request: { ...creationRequest, runner },
+      request: { ...creationRequest, runner, ...(workItem === null ? {} : { workItem }) },
       ...(runnerModule ? { runnerModule } : {}),
       ...(caller ? { caller } : {}),
       createdAt: Date.now(),
@@ -693,6 +697,7 @@ export class ResidencyClient {
     assertResidentTaskCaller(caller, self, this.options.config.rootId);
     // Explicit keys are checked against the loaded owner before dispatch.
     const { idempotencyKey, ...spawnRequest } = request;
+    const workItem = parseWorkItem(request.workItem) ?? this.#callerWorkItem;
     const resolvedRequest = spawnRequest.cwd === undefined
       ? spawnRequest
       : { ...spawnRequest, cwd: await awaitAgentCwd(this.options.config.cwd, spawnRequest.cwd, signal) };
@@ -718,7 +723,7 @@ export class ResidencyClient {
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
         requestId: randomUUID(),
         rootId: this.options.config.rootId,
-        request: { ...resolvedRequest, ...(tools ? { tools } : {}), residency: "durable" },
+        request: { ...resolvedRequest, ...(workItem === null ? {} : { workItem }), ...(tools ? { tools } : {}), residency: "durable" },
         caller,
         ...(runnerModule ? { runnerModule } : {}),
         createdAt: Date.now(),

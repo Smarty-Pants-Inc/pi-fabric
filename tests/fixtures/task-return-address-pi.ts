@@ -1,6 +1,11 @@
 // Bundled by the process regression into a native executable Pi RPC stand-in.
 // It invokes the real public provider and publishes through the real control plane.
 import readline from "node:readline";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AgentManager } from "../../src/agents/manager.js";
+import { DEFAULT_FABRIC_CONFIG } from "../../src/config.js";
 import { resolveFabricIdentity } from "../../src/main-agent-identity.js";
 import { MainAgentController } from "../../src/main-agent.js";
 import { MeshStore } from "../../src/mesh/store.js";
@@ -28,7 +33,9 @@ input.on("line", async line => {
   running = true;
   send({ type: "response", command: "prompt", success: true });
   send({ type: "agent_start" });
-  const request = JSON.parse(command.message);
+  const request = String(command.message).includes("work-item-activation")
+    ? { targets: [], nestedWorker: process.env.FABRIC_TEST_ATTRIBUTION_WORKER }
+    : JSON.parse(command.message);
   const sessionId = `child-${process.pid}`;
   const { identity, mainAgentId } = resolveFabricIdentity(sessionId);
   const mesh = new MeshStore(process.env.PI_FABRIC_MESH_ROOT!, 64 * 1024, 100);
@@ -48,6 +55,25 @@ input.on("line", async line => {
   try {
     await directory.start();
     control.start(() => ({ accepted: false }));
+    if (request.nestedWorker) {
+      // This fixture exercises native processes without borrowing the host's user bus.
+      delete process.env.XDG_RUNTIME_DIR;
+      delete process.env.DBUS_SESSION_BUS_ADDRESS;
+      const nested = new AgentManager(process.cwd(), { ...DEFAULT_FABRIC_CONFIG.agents, model: "", deniedModels: [],
+        maxDepth: 10, nice: 0, budgetUsd: 0, retainRuns: true }, {
+        workerPath: request.nestedWorker, piBinary: fileURLToPath(import.meta.url),
+        sessionId: () => sessionId, spawnerSessionId: sessionId,
+      });
+      try {
+        const child = await nested.spawn({ task: '{"targets":[]}', transport: "process", extensions: false });
+        const result = await nested.wait(child.id);
+        if (result.status !== "completed") throw new Error(result.error ?? result.status);
+        const record = JSON.parse(fs.readFileSync(path.join(nested.runDirectory(child.id)!, "status.json"), "utf8"));
+        outcome.nested = { id: child.id, parentSession: record.parentSession, parentRun: record.parentRun, workItem: record.workItem };
+      } finally { await nested.close(); }
+    }
+    if (process.env.PI_FABRIC_LINEAGE) outcome.lineage = JSON.parse(process.env.PI_FABRIC_LINEAGE);
+    outcome.nativeSession = sessionId;
     outcome.main = await provider.invoke("main", {}, context);
     outcome.spawner = await provider.invoke("spawner", {}, context);
     // The runtime must retain its binding even if ambient env changes after startup.

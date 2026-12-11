@@ -42,6 +42,8 @@ export interface ArgNormalizationSpec {
   // Declared property names whose nullish values are stripped before
   // validation. Derived from the descriptor schema when omitted.
   knownKeys?: readonly string[];
+  /** Preserve explicit null so validation can distinguish it from omission. */
+  preserveNull?: readonly string[];
 }
 
 export type ActionArgNormalizer = (
@@ -191,7 +193,10 @@ const deriveAction = (
       ? (inputSchema.properties as Record<string, unknown>)
       : undefined;
   const declared = new Set(Object.keys(properties ?? {}));
-  const nullable = new Set(Object.entries(properties ?? {}).filter(([, property]) => allowsNull(property)).map(([key]) => key));
+  const nullable = new Set([
+    ...Object.entries(properties ?? {}).filter(([, property]) => allowsNull(property)).map(([key]) => key),
+    ...(explicit?.preserveNull ?? []),
+  ]);
   const declaredForms = new Map<string, string>();
   const ambiguousForms = new Set<string>();
   for (const key of declared) {
@@ -347,7 +352,7 @@ export const normalizeActionArgs = (
     // The low-level path strips nullish values only for explicit knownKeys;
     // schema-derived declared/nullable keys come from actionArgNormalizer.
     declared: new Set(spec.knownKeys ?? []),
-    nullable: new Set(),
+    nullable: new Set(spec.preserveNull),
     declaredForms: new Map(),
     singulars: new Map(),
     numerics: new Set(spec.numerics ?? []),

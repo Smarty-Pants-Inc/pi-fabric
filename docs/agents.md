@@ -227,6 +227,23 @@ Native identity comes from Pi's live session manager, not a pre-launch session
 header: Pi can replace a header-only session's seeded ID during startup.
 No new store or configuration is required.
 
+### Work-item attribution
+
+Pass `workItem` to `agents.spawn`, `agents.run`, `agents.handoff`, or `agents.createActor`
+(`agents.create` is an alias) to associate the work with a GitHub issue or pull request.
+Use the exact `https://github.com/OWNER/REPO/issues/NUMBER` or
+`https://github.com/OWNER/REPO/pull/NUMBER` URL, at most 200 characters, without a
+query, fragment, or trailing slash. If omitted, a child inherits its caller's
+item. Set `PI_FABRIC_WORK_ITEM` when launching Main to give it a default. A live
+actor keeps the item resolved at creation for all its activations across restarts.
+
+Run records include `parentSession` (the immediate caller's native session),
+`parentRun` (that caller's Fabric run, if any), and `workItem`. For actor
+activations without a spawning run, `parentSession` identifies the owning session
+when known. New records use `null` for unknown or inapplicable values; older
+records can omit the fields. These fields do not change reply routing or access.
+Remote placement and sandbox runs record attribution in the launching host's
+status. Their remote bootstraps do not yet pass the item to descendants.
 
 ### Stalled Pi error recovery
 

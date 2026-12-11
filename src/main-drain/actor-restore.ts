@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parseWorkItem } from "../agents/work-item.js";
 import type { FabricActorRequest, FabricActorRunBinding } from "../actors/types.js";
 import type { MainDrainBindingRequest } from "./binding.js";
 import { readOwned, writeOnce } from "../seat-drain/run.js";
@@ -15,6 +16,8 @@ export interface DrainActorSpec { id: string; spec: Record<string, unknown>; sto
 export const actorRestoreRequest = (spec: Record<string, unknown>): FabricActorRequest => {
   const request: Record<string, unknown> = {};
   for (const key of CREATE_KEYS) if (spec[key] !== undefined) request[key] = structuredClone(spec[key]);
+  const workItem = parseWorkItem(spec.workItem === null ? undefined : spec.workItem);
+  if (workItem !== undefined) request.workItem = workItem;
   if (spec.requirements !== undefined) request.requires = structuredClone(spec.requirements);
   if (typeof request.name !== "string" || typeof request.instructions !== "string" || !request.instructions.trim() ||
     (request.residency !== undefined && request.residency !== "session")) throw new Error("ACTOR_SPEC_UNRESTORABLE");

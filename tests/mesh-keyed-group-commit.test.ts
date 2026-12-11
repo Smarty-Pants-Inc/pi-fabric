@@ -376,6 +376,65 @@ describe.skipIf(!linux)("keyed group commit", () => {
     store.closeState();
   }, 30_000);
 
+  it.skipIf(process.getuid?.() === 0)("an unreadable archive does not block a receipt replay; a new key still fails closed", async () => {
+    const { root, archiveDir, store, seed } = await setup();
+    const packet = (key: string) => ({ topic: "mesh.group", from, dedupeKey: key, text: key });
+    const oldest = await store.publish(packet("oldest")), other = await store.publish(packet("other"));
+    // Search permission removed from the archive directory: its HEAD.json cannot be read.
+    fs.chmodSync(archiveDir, 0o600);
+    let outcomes: ReturnType<typeof outcome>[];
+    try {
+      expect(() => fs.readFileSync(path.join(archiveDir, "HEAD.json"))).toThrow(expect.objectContaining({ code: "EACCES" }));
+      // Alone, then queued together in one hold.
+      const alone = [await settle(store.publish(packet("oldest"))), await settle(store.publish(packet("new")))];
+      const queued = await queuedBehindLock(root, () => ["oldest", "new", "other"].map(key => store.publish(packet(key))));
+      outcomes = [...alone, ...queued].map(outcome);
+    } finally { fs.chmodSync(archiveDir, 0o700); }
+    const refused = { code: "EACCES", message: expect.stringContaining(archiveDir) };
+    expect(outcomes).toEqual([identity(oldest), refused, identity(oldest), refused, identity(other)]);
+    expect(live(root)).toEqual([seed, oldest, other]);
+    expect(fs.existsSync(receiptPath(root, "new"))).toBe(false);
+    expect(fs.existsSync(receiptPath(root, "new", ".pending.json"))).toBe(false);
+    // Readable again: the new key commits next, exactly once.
+    const fresh = await store.publish(packet("new"));
+    expect(fresh.sequence).toBe(other.sequence + 1);
+    expect(await store.publish(packet("new"))).toEqual(fresh);
+    expect(live(root)).toEqual([seed, oldest, other, fresh]);
+    store.closeState();
+  }, 30_000);
+
+  it.skipIf(!capable)("a failed shard preparation never blocks a receipt replay; a fresh write queued behind it fails closed", async () => {
+    const { root, archiveDir, store, seed } = await setup();
+    const packet = (key: string) => ({ topic: "mesh.group", from, dedupeKey: key, text: key });
+    const first = await store.publish(packet("first")), second = await store.publish(packet("second"));
+    // EIO on the hold's off-lock fsync of `sequence-index` (the shard's parent): its preparation fails.
+    // Each fresh write's own preflight still reads the archive and succeeds.
+    const sequenceIndex = path.join(archiveDir, "sequence-index"), fsync = fs.fsyncSync.bind(fs);
+    let failing = true, injected = 0;
+    vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+      let target = "";
+      try { target = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* unknown */ }
+      if (failing && target === sequenceIndex) {
+        injected++;
+        throw Object.assign(new Error("EIO: injected shard preparation failure"), { code: "EIO" });
+      }
+      fsync(fd);
+    });
+    const queued = await queuedBehindLock(root, () => ["first", "fresh", "second"].map(key => store.publish(packet(key))));
+    failing = false;
+    expect(injected).toBeGreaterThanOrEqual(1);
+    expect(queued.map(outcome)).toEqual([identity(first), { code: "EIO", message: expect.stringContaining("injected") }, identity(second)]);
+    // Nothing of the fresh write was reserved or written.
+    expect(live(root)).toEqual([seed, first, second]);
+    expect(fs.existsSync(path.join(sequenceIndex, "0", `${second.sequence + 1}.json`))).toBe(false);
+    expect(fs.existsSync(receiptPath(root, "fresh", ".pending.json"))).toBe(false);
+    vi.restoreAllMocks();
+    const fresh = await store.publish(packet("fresh"));
+    expect(fresh.sequence).toBe(second.sequence + 1);
+    expect(live(root)).toEqual([seed, first, second, fresh]);
+    store.closeState();
+  }, 30_000);
+
   it("fenced publishes, and all publishes with PI_FABRIC_KEYED_GROUP_COMMIT=0, commit alone", async () => {
     const { root, store, seed } = await setup();
     const barriers = spyBarriers(root);

@@ -1440,6 +1440,11 @@ export class EventLog {
     }
   }
 
+  /** A publish whose receipt is visible: a single publish's off-lock preflight skips the archive for it. */
+  #receiptVisible(member: KeyedGroupMember): boolean {
+    return fs.existsSync(this.#dedupePath(member.input.dedupeKey!, ".json"));
+  }
+
   /** One hold, led by the queue's head. Off-lock, once for the group: the receipt namespace and the
    * ancestry of the shard the next sequence selects (a single publish prepares both per attempt). */
   async #leadGroup(): Promise<void> {
@@ -1452,8 +1457,14 @@ export class EventLog {
     };
     let preparation: ReturnType<typeof prepareKeyedPublishNamespace>;
     let prefixArchiveDir: string | undefined;
+    let replaysOnly = false;
+    try { preparation = prepareKeyedPublishNamespace(this.root); }
+    catch (error) {
+      // Fails closed as a single publish's preparation does: nothing is appended for the head.
+      settle(head, error);
+      return;
+    }
     try {
-      preparation = prepareKeyedPublishNamespace(this.root);
       const archive = preparation.prefixScope ? MeshArchive.fromRoot(this.root) : undefined;
       const sequence = archive?.head()?.sequence;
       if (archive && sequence !== undefined) {
@@ -1461,16 +1472,23 @@ export class EventLog {
         preparation.prefixScope!.prepareArchiveShard(archive.dir, sequence + 1);
       }
     } catch (error) {
-      // Fails closed as a single publish's preparation does: nothing is appended for the head.
-      settle(head, error);
-      return;
+      // The archive preparation serves writes. A single publish whose receipt is visible never reads
+      // the archive, so neither does a replay here: with a replay at the head, this hold answers the
+      // queued replays and admits no write (the first write leads a later hold, which prepares again
+      // and fails closed if that fails too). A write at the head fails closed now.
+      if (!this.#receiptVisible(head)) {
+        settle(head, error);
+        return;
+      }
+      replaysOnly = true;
+      prefixArchiveDir = undefined;
     }
     let taken: KeyedGroupMember[] = [];
     try {
       await this.#lock.withLock(() => {
         group.prefixScope = preparation.prefixScope;
         group.prefixArchiveDir = prefixArchiveDir;
-        try { taken = this.#commitGroup(queue, preparation.receiptNamespace); }
+        try { taken = this.#commitGroup(queue, preparation.receiptNamespace, replaysOnly); }
         finally { group.prefixScope = undefined; group.prefixArchiveDir = undefined; }
       }, undefined, "publish");
     } catch (error) {
@@ -1500,9 +1518,10 @@ export class EventLog {
    * at that point. A failed shared barrier fails the members that owed it. A failure in stage 3 makes
    * the later members retry: their planned offsets no longer hold and nothing of theirs was appended.
    * A replay's receipt is confirmed after release, unless an eviction in this hold confirms it first.
+   * `replaysOnly` (the archive preparation failed): admit queued receipt replays up to the first write.
    * Returns the members it took, each with an outcome.
    */
-  #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined): KeyedGroupMember[] {
+  #commitGroup(queue: KeyedGroupMember[], namespace: ReceiptNamespace | undefined, replaysOnly = false): KeyedGroupMember[] {
     const group = this.#group, members: KeyedGroupMember[] = [], keys = new Set<string>();
     const started = performance.now();
     const fail = (member: KeyedGroupMember, error: unknown): void => {
@@ -1540,6 +1559,7 @@ export class EventLog {
         const member = queue[0]!;
         // One commit per key in a hold: a second publish of the key must see the first one's receipt.
         if (keys.has(member.input.dedupeKey!)) break;
+        if (replaysOnly && !this.#receiptVisible(member)) break;
         queue.shift();
         keys.add(member.input.dedupeKey!);
         members.push(member);

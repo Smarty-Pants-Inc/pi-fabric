@@ -456,8 +456,13 @@ original inbox carrier again.
   still one event; a writer that leaves no census is counted by its reservations;
   keys copied in without a reservation are counted by the next listing, after at
   most the remaining credit; another boot, no boot id, another format, a torn
-  file, a counter set back, a counter that cannot be read and a failed census
-  write each force the listing.
+  file, an unreadable counter and a failed census write each force the listing.
+  The rollback guard checks a per-process reservation high-water: a process
+  that has seen a reservation above the counter forces the listing. A fresh
+  process can miss an out-of-protocol, counter-only rollback to the live tail
+  if the counter is still at or above the census's recorded high-water. It can
+  then admit up to the remaining census credit, taking the store at most 256
+  keys over the cap until its next listing.
 - Delay a no-archive finalizer at its live barrier; another store compacts,
   settles, and expires its receipt. Releasing the finalizer does not resurrect it
   or overwrite/remove a new intent that has since reused the same key.

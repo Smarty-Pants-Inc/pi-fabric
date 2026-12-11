@@ -145,7 +145,8 @@ describe("native root replacement publication (#5242)", () => {
     expect(published(replacement)).toMatchObject({ role: "area-lead", sessionId: replacement });
     expect(state.participantInfos({ kinds: ["root"] }).find(root => root.id === `session:${replacement}`))
       .toMatchObject({ role: "area-lead", id: `session:${replacement}` });
-    expect(() => resolveProjectAgent(state.participantInfos({ kinds: ["root"] }), projectOf(cwd))).toThrow("No live project agent");
+    expect(() => resolveProjectAgent(state.participantInfos({ kinds: ["root"] }), projectOf(cwd), { selfId: `session:${replacement}` }))
+      .toThrow("No live project agent");
     await state.shutdown("resume");
     await state.bootstrap(context(original));
     await state.ensure(context(original));

@@ -424,7 +424,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
   },
   {
     name: "projectAgent",
-    description: "Return this session's interactive project lead by normalized repository origin, using the lead id recorded at launch (SMARTY_LEAD_SESSION or .local/lead) to resolve ambiguity and moved lanes. Unrecorded bridge mirrors cannot claim leadership. Throws a named error when unresolved or ambiguous.",
+    description: "Return this session's interactive project lead: exactly the lead id recorded at launch (SMARTY_LEAD_SESSION or .local/lead). With none recorded, only the caller's own root answers, when it is this repository's project-agent; no other root is ever chosen by role, name or directory. Throws FABRIC_PROJECT_AGENT_UNRESOLVED otherwise.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     risk: "read",
   },

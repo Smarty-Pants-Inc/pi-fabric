@@ -1238,7 +1238,8 @@ export class AgentsProvider implements FabricProvider {
         const repository = repositoryOf(project);
         return resolveProjectAgent(roots, project, {
           ...(repository ? { repository } : {}),
-          ...(this.#projectLeadId ? { leadId: this.#projectLeadId } : {}),
+          // No recorded lead: only this caller's own root may answer, never one chosen by its label.
+          ...(this.#projectLeadId ? { leadId: this.#projectLeadId } : { selfId: this.participants.self().rootId }),
         });
       }
       case "subscribe": {

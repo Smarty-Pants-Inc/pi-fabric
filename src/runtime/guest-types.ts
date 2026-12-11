@@ -1188,7 +1188,7 @@ interface FabricAgentsApi {
   spawner(): Promise<{ id: string; kind: "main" | "agent" | "actor"; runId?: string }>;
   sessions(): Promise<FabricParticipantInfo[]>;
   peers(): Promise<FabricPeerInfo[]>;
-  /** Resolve by normalized repository origin and launch-recorded lead id; throws if unresolved or ambiguous. */
+  /** The exact launch-recorded lead, else the caller's own project-agent root; never elected by role. Throws if unresolved. */
   projectAgent(): Promise<FabricParticipantInfo>;
   subscribe(args: {
     from: string;

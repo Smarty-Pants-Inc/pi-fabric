@@ -6,6 +6,8 @@ export type BridgeChange = "events" | "presence" | "lease" | "verified-reconnect
 /** Directory watches survive atomic file replacement. The root watch also discovers/rebinds
  * lease and participant directories: watching their old inode alone loses a mkdir/rename.
  * Notifications are hints, not authority; the bridge still reads/fences canonical snapshots.
+ * A file event in a child directory costs no syscall: an atomic replace is four events, three of
+ * them on its staging name, and every watcher of every process on the host receives all of them.
  * There is deliberately no polling fallback on filesystems without working watches. */
 export const watchBridgeStore = (
   root: string,
@@ -54,8 +56,15 @@ export const watchBridgeStore = (
     if (current === undefined) return; // root watch catches its creation; snapshot catches its contents
     try {
       const watcher = open(directory, (file) => {
+        if (file !== null && file !== name) {
+          // Staging, lock and gate names have no consumer. A file event cannot move the directory.
+          if (file.endsWith(".json")) changed("presence");
+          return;
+        }
+        // The directory's own event (unnamed, or under its own name): it may have been replaced.
+        // The root watch reports the same rename, so this rebind is the second of two.
         bind(name);
-        if (file === null || file === name || file.endsWith(".json")) changed("presence");
+        changed("presence");
       });
       children.set(name, { identity: current, watcher });
     } catch (error) {

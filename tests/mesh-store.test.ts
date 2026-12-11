@@ -15,6 +15,7 @@ import {
   type MeshStateEntry,
   type MeshStoreOptions,
 } from "../src/mesh/store.js";
+import { expectSyncDurableOrRefused, meshSyncRefusedOnThisPlatform } from "./helpers/mesh-sync-platform.js";
 
 const roots: string[] = [];
 const identity: MeshIdentity = {
@@ -720,6 +721,137 @@ describe("MeshStore", () => {
       { sequence: 1, text: "one" },
       { sequence: 2, text: "two" },
     ]);
+  });
+
+  // A store with a larger maxEventBytes died mid-append: the cut line it left is longer than the
+  // window (maxEventBytes + 1) a smaller-limit store on the same root reads from the end.
+  const cutLongAppend = async (): Promise<{ root: string; live: string; complete: number }> => {
+    const writer = createStore();
+    for (let index = 1; index <= 20; index++) await writer.publish({ topic: "team.auth", from: identity, text: `small ${index}` });
+    const live = path.join(writer.root, "events.jsonl");
+    const complete = fs.statSync(live).size;
+    const append = fs.appendFileSync.bind(fs);
+    const crash = vi.spyOn(fs, "appendFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (file === live) {
+        append(file, String(rest[0]).slice(0, 8_000));
+        throw new Error("cut append");
+      }
+      return (append as (...args: unknown[]) => void)(file, ...rest);
+    }) as typeof fs.appendFileSync);
+    try {
+      await expect(writer.publish({ topic: "team.auth", from: identity, text: "x".repeat(16_000) })).rejects.toThrow("cut append");
+    } finally { crash.mockRestore(); }
+    expect(fs.statSync(live).size).toBe(complete + 8_000);
+    return { root: writer.root, live, complete };
+  };
+
+  it("repairs a cut append longer than its own event limit without dropping the committed log", async () => {
+    const { root, live } = await cutLongAppend();
+    const store = new MeshStore(root, 1024, 100);
+    const next = await store.publish({ topic: "team.auth", from: identity, text: "after the repair" });
+    const committed = [...Array.from({ length: 20 }, (_, index) => index + 1), 22];
+    expect(next.sequence).toBe(22);
+    expect(fs.readFileSync(live, "utf8").split("\n").filter(Boolean).map(line => (JSON.parse(line) as { sequence: number }).sequence)).toEqual(committed);
+    expect(store.read({ after: 0, limit: 100 }).map(event => event.sequence)).toEqual(committed);
+  });
+
+  it("reports the committed sequence behind a cut append longer than its own event limit", async () => {
+    const { root, live, complete } = await cutLongAppend();
+    await expectSyncDurableOrRefused(new MeshStore(root, 1024, 100).sync(), { through: 20 });
+    expect(fs.statSync(live).size).toBe(complete + 8_000);
+  });
+
+  // One readSync may return fewer bytes than asked. Only the read is injected: a read of the live
+  // log that asks for a whole window (the 1024-byte store's maxEventBytes + 1) gets its first byte
+  // alone. The file then goes on (`continues`), ends there (`ends`), or the read throws (`fails`).
+  const shortWindowReads = (live: string, then: "continues" | "ends" | "fails", at?: number) => {
+    const read = fs.readSync.bind(fs) as (...args: unknown[]) => number;
+    const inode = fs.statSync(live).ino;
+    const ended = new Set<number>();
+    let injected = 0;
+    const spy = vi.spyOn(fs, "readSync").mockImplementation(((...args: unknown[]) => {
+      const [descriptor, buffer, offset, length, position] = args as [number, Buffer, number, number, number];
+      if (fs.fstatSync(descriptor).ino !== inode) return read(...args);
+      if (ended.has(position)) return 0;
+      if (offset !== 0 || length !== 1025 || (at !== undefined && position !== at)) return read(...args);
+      injected++;
+      if (then === "fails") throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      if (then === "ends") ended.add(position + 1);
+      return read(descriptor, buffer, 0, 1, position);
+    }) as typeof fs.readSync);
+    return { injected: () => injected, restore: () => spy.mockRestore() };
+  };
+
+  it("reads every repair window in full when a read returns fewer bytes than asked", async () => {
+    const { root, live, complete } = await cutLongAppend();
+    const prefix = fs.readFileSync(live).subarray(0, complete);
+    const store = new MeshStore(root, 1024, 100);
+    const reads = shortWindowReads(live, "continues");
+    try {
+      await expectSyncDurableOrRefused(store.sync(), { through: 20 });
+      expect((await store.publish({ topic: "team.auth", from: identity, text: "after the repair" })).sequence).toBe(22);
+    } finally { reads.restore(); }
+    // The cut append spans seven whole windows and the eighth holds the last committed newline.
+    expect(reads.injected()).toBeGreaterThanOrEqual(8);
+    const after = fs.readFileSync(live);
+    expect(after.subarray(0, complete).equals(prefix)).toBe(true);
+    expect(after.toString("utf8").split("\n").filter(Boolean).map(line => (JSON.parse(line) as { sequence: number }).sequence))
+      .toEqual([...Array.from({ length: 20 }, (_, index) => index + 1), 22]);
+  });
+
+  it.each([
+    ["ends", "FABRIC_MESH_EVENT_LOG_SHORT_READ"],
+    ["fails", "EIO"],
+  ] as const)("cuts nothing and reports no sequence when a repair window read %s", async (then, code) => {
+    const { root, live, complete } = await cutLongAppend();
+    const torn = fs.readFileSync(live);
+    // The window that holds the last committed newline: only the backward scan reads there.
+    let boundary = torn.length;
+    while (boundary >= complete) boundary -= 1025;
+    const store = new MeshStore(root, 1024, 100);
+    const reads = shortWindowReads(live, then, boundary);
+    try {
+      await expect(store.publish({ topic: "team.auth", from: identity, text: "after the repair" })).rejects.toMatchObject({ code });
+      // The repair refuses to cut. The unlocked read has no answer when the file ends early; a read that throws is an error.
+      if (then === "ends") await expectSyncDurableOrRefused(store.sync(), { through: undefined });
+      else await expect(store.sync()).rejects.toMatchObject({ code: meshSyncRefusedOnThisPlatform() ? "FABRIC_MESH_EVENTS_NOT_DURABLE" : code });
+    } finally { reads.restore(); }
+    expect(reads.injected()).toBe(meshSyncRefusedOnThisPlatform() ? 1 : 2);
+    expect(fs.readFileSync(live).equals(torn)).toBe(true);
+  });
+
+  // sync() reads the log without the lock. Another store's repair may cut the torn suffix in place
+  // between this reader's size sample and its read. Nothing is injected into the read: the hook only
+  // times a real truncate of the real file, to the offset the repair cuts at.
+  it.skipIf(meshSyncRefusedOnThisPlatform())("reports an unknown sequence when the log shrinks under a sync, and the reader keeps its cursor", async () => {
+    const { root, live, complete } = await cutLongAppend();
+    const store = new MeshStore(root, 1024, 100);
+    const inode = fs.statSync(live).ino;
+    const fstat = fs.fstatSync.bind(fs) as (...args: unknown[]) => fs.Stats;
+    let cuts = 0;
+    const sample = vi.spyOn(fs, "fstatSync").mockImplementation(((...args: unknown[]) => {
+      const stat = fstat(...args);
+      if (stat.ino === inode && stat.size > complete) { cuts++; fs.truncateSync(live, complete); }
+      return stat;
+    }) as typeof fs.fstatSync);
+    // A reader that moves its cursor only to `through`, as the sync contract says.
+    let cursor = 0;
+    const wake = async (): Promise<number[]> => {
+      const { through } = await store.sync();
+      if (through === undefined) return [];
+      const delivered = store.read({ after: cursor, limit: 100 }).filter(event => event.sequence <= through).map(event => event.sequence);
+      cursor = through;
+      return delivered;
+    };
+    try {
+      expect(await wake()).toEqual([]);
+      expect(cuts).toBe(1);
+      expect(cursor).toBe(0);
+      expect(fs.statSync(live).size).toBe(complete);
+      expect(await wake()).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+      expect(cursor).toBe(20);
+    } finally { sample.mockRestore(); }
+    expect(cuts).toBe(1);
   });
 
   it("invalidates cached state when another store replaces the file", async () => {

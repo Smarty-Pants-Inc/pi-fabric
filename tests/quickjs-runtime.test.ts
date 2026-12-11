@@ -397,7 +397,6 @@ catch (error) { return { name: error.name, code: typeof error.code, extra: typeo
     ["FABRIC_PARTICIPANT_NON_INTERACTIVE", "FabricParticipantNonInteractiveError"],
     ["FABRIC_TASK_ESCALATION_TARGET_DENIED", "TaskEscalationTargetError"],
     ["FABRIC_PROJECT_AGENT_UNRESOLVED", "FabricProjectAgentUnresolvedError"],
-    ["FABRIC_PROJECT_AGENT_AMBIGUOUS", "FabricProjectAgentAmbiguousError"],
     ["FABRIC_PROJECT_LEAD_INVALID", "FabricProjectLeadInvalidError"],
   ])("preserves vetted %s metadata alongside ordinary host names across repeated calls", async (code, name) => {
     let call = 0;

@@ -60,8 +60,9 @@ export type IndexDirectoryBarrier = (directory: string, archiveDir: string, mesh
 export interface KeyedPublishPrefix {
   /** Off-lock, once per publish attempt: durably confirm the links from the common directory down to
    * the EXISTING sequence-index shard that `sequence` selects, so a locked index write into that
-   * same, provably unchanged shard owes only its fresh leaf fsync. A missing shard (rollover), a
-   * race or an ineligible arrangement records nothing: the locked writes keep the full barriers. */
+   * same, provably unchanged shard owes only its fresh leaf fsync. The common directory is not
+   * fsynced again when the receipt preparation's fsync of it provably still holds. A missing shard
+   * (rollover), a race or an ineligible arrangement records nothing: the locked writes keep the full barriers. */
   prepareArchiveShard: (archiveDir: string, sequence: number) => void;
   forArchive: (archiveDir: string, sequence: number) => {
     syncIndexDirectory: IndexDirectoryBarrier;
@@ -83,6 +84,21 @@ const shardOf = (archiveDir: string, sequence: number): string => path.join(arch
 const CTIME_SETTLED_NS = 200_000_000n, WHOLE_SECOND_CTIME_SETTLED_NS = 2_000_000_000n;
 export const ctimeSettled = (ctimeNs: bigint, readAtNs: bigint): boolean =>
   ctimeNs < readAtNs - (ctimeNs % 1_000_000_000n === 0n ? WHOLE_SECOND_CTIME_SETTLED_NS : CTIME_SETTLED_NS);
+type AncestorTime = { dev: bigint; ino: bigint; ctimeNs: bigint; settled: boolean };
+/** The wall clock, then the identity and change time of `directory` and every ancestor. Any failure
+ * yields nothing: no directory then skips a barrier. */
+const ancestorTimes = (directory: string): Map<string, AncestorTime> | undefined => {
+  const readAt = BigInt(Date.now()) * 1_000_000n;
+  const times = new Map<string, AncestorTime>();
+  try {
+    for (let current = directory; ; current = path.dirname(current)) {
+      const stat = fs.lstatSync(current, { bigint: true });
+      if (!stat.isDirectory()) return undefined;
+      times.set(current, { dev: stat.dev, ino: stat.ino, ctimeNs: stat.ctimeNs, settled: ctimeSettled(stat.ctimeNs, readAt) });
+      if (path.dirname(current) === current) return times;
+    }
+  } catch { return undefined; }
+};
 const below = (directory: string, ancestor: string): boolean => directory === ancestor || directory.startsWith(ancestor + path.sep);
 const sameDirectory = (left: IdentitySnapshot["directories"][number], right: IdentitySnapshot["directories"][number]): boolean =>
   left.directory === right.directory && left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
@@ -121,6 +137,11 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
   receiptNamespace: ReceiptNamespace | undefined; prefixScope?: KeyedPublishPrefix;
 } => {
   const directory = path.join(meshRoot, "event-receipts");
+  // Read BEFORE the receipt preparation fsyncs the mesh root and every ancestor: the wall clock, then
+  // each one's identity and change time. A later shard preparation whose common directory still has
+  // this identity and this settled time skips its own fsync of it: the receipt barrier, made after
+  // this read, already holds every entry it has now (see `confirm`).
+  const ancestry = process.platform === "linux" && canonical(meshRoot) ? ancestorTimes(meshRoot) : undefined;
   const receiptNamespace = prepareReceiptNamespace(directory);
   const result = { receiptNamespace };
   if (!receiptNamespace || process.platform !== "linux" || !canonical(meshRoot)) return result;
@@ -134,9 +155,10 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
   // another mount (e.g. a mounted scratch tree); their actual preparation already paid them.
   // `sync: "parents"` pays every visited directory except the endpoint (a shard's own entries are
   // always paid fresh after each locked rename, never borrowed).
-  const visit = (snapshot: IdentitySnapshot, first: number, mount?: Mount, sync: boolean | "parents" = false): Mount | undefined => {
+  // `covered`: the first directory's entries are already durable (the receipt barrier); visit, do not fsync it.
+  const visit = (snapshot: IdentitySnapshot, first: number, mount?: Mount, sync: boolean | "parents" = false, covered = false): Mount | undefined => {
     let expectedMount = mount;
-    const endpoint = snapshot.directories.at(-1);
+    const endpoint = snapshot.directories.at(-1), skip = covered ? snapshot.directories[first] : undefined;
     for (const expected of snapshot.directories.slice(first).reverse()) {
       const fd = fs.openSync(expected.directory, fs.constants.O_RDONLY);
       try {
@@ -145,7 +167,7 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
         const actualMount = openedMount(fd, opened.dev);
         if (!actualMount || (expectedMount && (actualMount.id !== expectedMount.id || actualMount.dev !== expectedMount.dev))) return undefined;
         expectedMount ??= actualMount;
-        if (sync === true || (sync === "parents" && expected !== endpoint)) fs.fsyncSync(fd);
+        if (expected !== skip && (sync === true || (sync === "parents" && expected !== endpoint))) fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
     }
     return expectedMount;
@@ -197,8 +219,14 @@ export const prepareKeyedPublishNamespace = (meshRoot: string): {
     const readAt = BigInt(Date.now()) * 1_000_000n;
     const times = parentsOnly ? changeTimes(before, common) : undefined;
     if (parentsOnly && !times) return undefined;
+    // The shard preparation and the receipt preparation share C. C's identity and settled time
+    // unchanged since `ancestry` was read (before the receipt barrier fsynced C) mean C has had no
+    // entry change since: that fsync holds them all, so this preparation does not fsync C again.
+    const shared = before.directories[common]!, early = ancestry?.get(shared.directory);
+    const covered = !!(times && early?.settled && early.ctimeNs === times[0] &&
+      early.dev === BigInt(shared.dev) && early.ino === BigInt(shared.ino));
     const mount = visit(currentPrepared, common);
-    if (!mount || !liveMatches(mount) || !visit(before, common, mount, parentsOnly ? "parents" : true)) return undefined;
+    if (!mount || !liveMatches(mount) || !visit(before, common, mount, parentsOnly ? "parents" : true, covered)) return undefined;
     const after = inspect(target, live?.receipt), afterPrepared = checkPrepared();
     if (!after || !afterPrepared || after.key !== before.key || !visit(after, common, mount) ||
         !visit(afterPrepared, common, mount) || !liveMatches(mount)) return undefined;

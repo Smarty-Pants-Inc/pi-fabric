@@ -89,6 +89,8 @@ describe.skipIf(process.platform === "win32")("keyed publish shard ancestry: SIG
       const at = (entry: string) => trace.trace.indexOf(entry);
       expect(at(`free-dir:${path.join(archiveDir, "sequence-index")}`)).toBeGreaterThanOrEqual(0);
       if (cut !== "preparing") expect(at(`free-dir:${archiveDir}`)).toBeGreaterThan(at(`free-dir:${path.join(archiveDir, "sequence-index")}`));
+      // The common directory (settled) is fsynced once before the lock: by the receipt preparation.
+      expect(trace.trace.filter(entry => entry === `free-dir:${base}`)).toHaveLength(1);
       if (cut === "before-live") {
         const firstRename = at(`rename:${index}`), secondRename = trace.trace.lastIndexOf(`rename:${index}`);
         const intentLeaf = trace.trace.indexOf(`held-dir:${path.join(root, "event-receipts")}`, firstRename);

@@ -50,7 +50,9 @@ fs.fsyncSync = fd => {
     indexRootPrepared = true;
     if (cut === "preparing") die(`preparing:${file}`); // First shard-parent barrier paid, the rest not yet.
   }
-  if (!lock && indexRootPrepared && file === common && cut === "prepared") die(`prepared:${file}`);
+  // The shard preparation's last fsync: the archive root (the common directory is the receipt
+  // preparation's, which the shard preparation does not repeat while it provably holds).
+  if (!lock && indexRootPrepared && file === archive.dir && cut === "prepared") die(`prepared:${file}`);
   if (lock && afterRename) {
     afterRename = false; // The first directory barrier after an index rename is its shard leaf.
     if (cut === `leaf-${renames}`) die(`leaf:${file}`);

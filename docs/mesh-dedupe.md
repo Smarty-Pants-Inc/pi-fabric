@@ -307,7 +307,7 @@ sequence `s` is admitted without a listing while
   not synced; receipts and intents are). A reservation at or below its sequence
   (a lost or restored counter) makes it unknown, and so does a boot id that
   cannot be read: then every new key takes the locked listing.
-- A census needs a counter that was actually read. When the `sequence` counter is
+- A census requires a successful counter read. When the `sequence` counter is
   missing, unreadable or malformed, the next sequence comes from the live log as
   it always has, and may repeat a reservation whose intent is above the last live
   line; so that event first withdraws the census (if it cannot, the append is

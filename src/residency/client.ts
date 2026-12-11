@@ -1614,6 +1614,17 @@ export class ResidencyClient {
           ? Number.parseInt(config.sessionId.replaceAll("-", "").slice(0, 12), 16) : 0) };
   }
 
+  async #retireConsumedCompletion(entry: Readonly<MeshStateEntry>): Promise<void> {
+    const { rootId, mainName, sessionId } = this.options.config;
+    await this.options.mesh.writeBatch({
+      identity: { id: rootId, name: mainName ?? "main", kind: "main", sessionId },
+      ops: [{ kind: "delete", key: entry.key, ifVersion: entry.version,
+        // Check under the same write fence as CAS: a peer may have retired it,
+        // but a live replacement must still cause a conflict and a rescan.
+        onConflict: (current) => current === undefined ? "skip" : "abort" }],
+    });
+  }
+
   /** Import authenticated legacy resident envelopes too: upgrading must not strand B72 work. */
   async #adoptCompletion(entry: Readonly<MeshStateEntry>): Promise<boolean> {
     const value = entry.value as Partial<ResidentDeliveryRecord> | undefined;
@@ -1624,7 +1635,7 @@ export class ResidencyClient {
     const id = value.agentCompletionId ?? value.from.id;
     if (id !== value.from.id) return false;
     if (completionConsumed(this.options.config.meshRoot, id)) {
-      await this.options.mesh.delete({ key: entry.key, ifVersion: entry.version });
+      await this.#retireConsumedCompletion(entry);
       return false;
     }
     const root = residentRoot(this.options.config.meshRoot, value.rootId);
@@ -1749,7 +1760,7 @@ export class ResidencyClient {
       const metadata = this.#metadata(completionId);
       if (metadata?.completionConsumedAt) this.#completions.acknowledge(completionId);
       if (metadata?.completionConsumedAt || completionConsumed(this.options.config.meshRoot, completionId)) {
-        await this.options.mesh.delete({ key: entry.key, ifVersion: entry.version });
+        await this.#retireConsumedCompletion(entry);
         return false;
       }
       // No result/notifications disabled is not a receipt. Keep the source pending, never drop it.

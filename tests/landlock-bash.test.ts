@@ -18,6 +18,29 @@ const roots: string[] = [];
 const registries: ActionRegistry[] = [];
 const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 const helper = path.resolve("dist/native/fabric-landlock");
+const nestedTrace = "pi-fabric-runs-fixture/nested-run/session.jsonl";
+const traceBytes = '{"type":"session","text":"nested trace"}\n';
+const expectArchivedTrace = (temp: string, before: fs.BigIntStats) => {
+  const archive = path.join(path.dirname(temp), ".pi-fabric-trace-archive");
+  const receipt = (fs.existsSync(archive) ? fs.readdirSync(archive) : [])
+    .map(name => JSON.parse(fs.readFileSync(path.join(archive, name, "custody.json"), "utf8")))
+    .find(row => row.source === temp);
+  const trace = path.join(receipt?.destination ?? temp, nestedTrace);
+  expect(fs.existsSync(trace), "the nested session trace must survive TMPDIR cleanup").toBe(true);
+  expect(fs.readFileSync(trace, "utf8")).toBe(traceBytes);
+  expect(receipt?.state).toBe("moved");
+  const held = fs.statSync(receipt.destination, { bigint: true });
+  expect([held.dev, held.ino]).toEqual([before.dev, before.ino]);
+  expect(fs.existsSync(temp)).toBe(false);
+  expect(fs.existsSync(`${temp}.custody`)).toBe(false);
+};
+
+const limitHolderScan = (...pids: number[]) => {
+  const readdir = fs.readdirSync;
+  return vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, ...args: unknown[]) =>
+    String(directory) === "/proc" ? [process.pid, ...pids].map(String)
+      : (readdir as (...input: unknown[]) => unknown)(directory, ...args)) as typeof fs.readdirSync);
+};
 
 const harness = (settings: LandlockSettings = { mode: "enforce", disabled: false },
   opt: { opaque?: boolean; managed?: boolean; blocked?: boolean; escapeEnv?: string; gate?: { entered: () => void; open: Promise<void> } } = {}) => {
@@ -315,16 +338,22 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     expect(h.audit()[0].writes).not.toContain(h.root);
   });
 
-  it("uses a generated private TMPDIR instead of shared /tmp", async () => {
+  it("archives nested run traces on close of a generated private TMPDIR", async () => {
     const h = harness();
     vi.stubEnv("TMPDIR", "/tmp");
     vi.spyOn(os, "tmpdir").mockReturnValue(h.root);
-    const result = await h.invoke({ command: 'printf %s "$TMPDIR"; printf ok > "$TMPDIR/new"' });
-    expect(result.output.startsWith(path.join(h.root, "pi-fabric-landlock-"))).toBe(true);
+    const result = await h.invoke({ command: `set -e; mkdir -p "$TMPDIR/${path.dirname(nestedTrace)}"; printf %s ${quote(traceBytes)} > "$TMPDIR/${nestedTrace}"; printf %s "$TMPDIR"` });
+    const temp = result.output;
+    expect(result.ok).toBe(true);
+    expect(temp.startsWith(path.join(h.root, "pi-fabric-landlock-"))).toBe(true);
     expect(h.audit()[0].writes).not.toContain("/tmp");
-    // Registry close removes only this generated private temp directory.
+    expect(fs.readFileSync(path.join(temp, nestedTrace), "utf8")).toBe(traceBytes);
+    const before = fs.statSync(temp, { bigint: true });
+    // The real child has exited. Limit the holder scan to this fixture rather
+    // than letting unrelated same-uid confined jobs veto release.
+    limitHolderScan();
     await h.registry.close();
-    expect(fs.existsSync(result.output)).toBe(false);
+    expectArchivedTrace(temp, before);
   });
 
   it("preserves hard timeouts and cancellation and confines background children", async () => {
@@ -406,7 +435,7 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     expect(JSON.parse(fs.readFileSync(`${confinement.tmpdir}.custody`, "utf8")).unconfirmed).toBe(true);
   });
 
-  it("S2 r4: the next session's bounded sweep removes only confirmed-quiescent retained temps", () => {
+  it("S2 r4: the next session's bounded sweep archives traces only from confirmed-quiescent retained temps", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-landlock-sweep-"));
     roots.push(root);
     vi.stubEnv("TMPDIR", "/tmp");
@@ -425,18 +454,20 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     // This synthetic old-ledger test owns just the fixture process inventory.
     // Unrelated same-uid no_new_privs jobs on a busy shared host intentionally
     // veto real cleanup; they must not turn this deterministic sweep probe flaky.
-    const readdir = fs.readdirSync;
-    vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, ...args: unknown[]) =>
-      String(directory) === "/proc" ? [String(process.pid), String(livePid)]
-        : (readdir as (...input: unknown[]) => unknown)(directory, ...args)) as typeof fs.readdirSync);
+    limitHolderScan(livePid);
     try {
       const done = retained("done00", {});
+      const trace = path.join(done, nestedTrace);
+      fs.mkdirSync(path.dirname(trace), { recursive: true });
+      fs.writeFileSync(trace, traceBytes);
+      const before = fs.statSync(done, { bigint: true });
       const unknown = retained("unk000", { unconfirmed: true });
       const owned = retained("own000", { hostStart: undefined }); // owner identity unknown
+      const replaced = retained("old000", { ino: "0" });
       const busy = retained("busy00", { groups: [Number(fs.readFileSync(`/proc/${livePid}/stat`, "utf8").split(") ")[1]!.split(" ")[2])] });
       new LandlockBashConfinement(root).close();
-      expect(fs.existsSync(done)).toBe(false); expect(fs.existsSync(`${done}.custody`)).toBe(false);
-      for (const kept of [unknown, owned, busy]) expect(fs.readFileSync(path.join(kept, "data"), "utf8")).toBe("x");
+      expectArchivedTrace(done, before);
+      for (const kept of [unknown, owned, replaced, busy]) expect(fs.readFileSync(path.join(kept, "data"), "utf8")).toBe("x");
     } finally { process.kill(livePid, "SIGKILL"); }
   });
 
@@ -472,6 +503,7 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     expect(generated).toBeDefined();
     const temp = path.join(h.root, generated!);
     fs.writeFileSync(path.join(temp, "sentinel"), "keep");
+    limitHolderScan(); // there is no child while launch preparation is blocked
     await h.registry.close(); // session/provider close inside the delayed-launch window
     expect(fs.readFileSync(path.join(temp, "sentinel"), "utf8")).toBe("keep");
     open(); // the late delegation is fenced after close; settlement releases custody
@@ -484,10 +516,11 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     vi.spyOn(os, "tmpdir").mockReturnValue(h.root);
     // Real local operations: the shell resolves while its setsid-less delayed child lives on.
     const started = performance.now();
-    const result = await h.invoke({ command: 'printf input > "$TMPDIR/input"; (sleep 1.5; cat "$TMPDIR/input" > "$TMPDIR/result"; sleep 1) </dev/null >/dev/null 2>&1 & printf "%s" "$TMPDIR"' });
+    const result = await h.invoke({ command: 'printf input > "$TMPDIR/input"; (sleep 1.5; cat "$TMPDIR/input" > "$TMPDIR/result"; sleep 1) </dev/null >/dev/null 2>&1 & printf %s "$!" > "$TMPDIR/holder.pid"; printf "%s" "$TMPDIR"' });
     expect(performance.now() - started).toBeLessThan(1400);
     const temp = result.output.trim();
     expect(path.dirname(temp)).toBe(h.root);
+    limitHolderScan(Number(fs.readFileSync(path.join(temp, "holder.pid"), "utf8")));
     await h.registry.close(); // provider/session close while the descendant is alive
     expect(fs.readFileSync(path.join(temp, "input"), "utf8")).toBe("input");
     await vi.waitFor(() => expect(fs.readFileSync(path.join(temp, "result"), "utf8")).toBe("input"), { timeout: 5000 });
@@ -502,9 +535,15 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     // Review trigger: no TMPDIR in env, cwd outside, no fd under the temp; the input is only
     // named in argv and opened after the shell returned and the provider closed.
     const launch = variant === "setsid" ? "setsid -f env -i" : "env -i";
-    const result = await h.invoke({ command: `d="$TMPDIR"; printf input > "$d/input"; cd /; ${launch} /bin/sh -c 'sleep 1.5; cat "$1" > "$2"; sleep 1' worker "$d/input" "$d/result" </dev/null >/dev/null 2>&1 & printf "%s" "$d"` });
+    const result = await h.invoke({ command: `d="$TMPDIR"; printf input > "$d/input"; cd /; ${launch} /bin/sh -c 'printf %s "$$" > "$3"; sleep 1.5; cat "$1" > "$2"; sleep 1' worker "$d/input" "$d/result" "$d/holder.pid" </dev/null >/dev/null 2>&1 & printf "%s" "$d"` });
     const temp = result.output.trim();
     expect(path.dirname(temp)).toBe(h.root);
+    const holder = await vi.waitFor(() => {
+      const pid = Number(fs.readFileSync(path.join(temp, "holder.pid"), "utf8"));
+      expect(pid).toBeGreaterThan(1);
+      return pid;
+    });
+    limitHolderScan(holder); // keep the real holder, including when it left the original process group
     await h.registry.close();
     expect(fs.readFileSync(path.join(temp, "input"), "utf8")).toBe("input");
     await vi.waitFor(() => expect(fs.readFileSync(path.join(temp, "result"), "utf8")).toBe("input"), { timeout: 5000 });
@@ -517,6 +556,7 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     vi.stubEnv("TMPDIR", "/tmp");
     vi.spyOn(os, "tmpdir").mockReturnValue(h.root);
     const temp = (await h.invoke({ command: 'printf "%s" "$TMPDIR"' })).output.trim();
+    const holders = limitHolderScan(process.ppid);
     const read = fs.readFileSync;
     const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
       if (typeof file === "string" && /^\/proc\/\d+\/status$/.test(file)) {
@@ -527,6 +567,8 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     await h.registry.close();
     expect(fs.existsSync(temp)).toBe(true); // incomplete visibility: retained
     spy.mockRestore();
+    holders.mockRestore();
+    limitHolderScan(); // only the test process remains in the fixture inventory
     await vi.waitFor(() => expect(fs.existsSync(temp)).toBe(false), { timeout: 5000 });
   });
 
@@ -562,22 +604,28 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     const crashes: unknown[] = [];
     const crash = (error: unknown): void => { crashes.push(error); };
     process.on("uncaughtException", crash);
-    let temp = "";
     try {
       const child = variant === "deferred" ? '(sleep 1) </dev/null >/dev/null 2>&1 & ' : "";
-      temp = (await h.invoke({ command: `mkdir "$TMPDIR/locked"; printf x > "$TMPDIR/locked/input"; chmod 500 "$TMPDIR/locked"; ${child}printf "%s" "$TMPDIR"` })).output.trim();
+      const temp = (await h.invoke({ command: `mkdir -p "$TMPDIR/${path.dirname(nestedTrace)}"; printf %s ${quote(traceBytes)} > "$TMPDIR/${nestedTrace}"; ${child}printf "%s" "$TMPDIR"` })).output.trim();
       expect(path.dirname(temp)).toBe(h.root);
+      expect(fs.readFileSync(path.join(temp, nestedTrace), "utf8")).toBe(traceBytes);
+      limitHolderScan(); // keep the real process-group check, ignore unrelated holders
+      const rename = fs.renameSync;
+      let refused = false;
+      vi.spyOn(fs, "renameSync").mockImplementation((source, dest) => {
+        if (source !== temp) return rename(source, dest);
+        refused = true;
+        throw Object.assign(new Error("archive rename refused"), { code: "EACCES" });
+      });
       await expect(h.registry.close()).resolves.toBeUndefined(); // old session/provider close
+      if (variant === "direct") expect(refused).toBe(true);
+      else await vi.waitFor(() => expect(refused).toBe(true), { timeout: 5000 });
       const next = harness(); // the replacement session
-      if (variant === "deferred") await new Promise(resolve => setTimeout(resolve, 3000)); // child exits; recheck runs
       expect((await next.invoke({ command: "printf alive" })).output).toContain("alive");
       expect(crashes).toEqual([]);
-      expect(fs.existsSync(path.join(temp, "locked/input"))).toBe(true); // safely retained
+      expect(fs.readFileSync(path.join(temp, nestedTrace), "utf8")).toBe(traceBytes);
       expect(fs.existsSync(`${temp}.custody`)).toBe(true); // retention evidence kept
-    } finally {
-      process.off("uncaughtException", crash);
-      if (temp) try { fs.chmodSync(path.join(temp, "locked"), 0o700); } catch { /* gone */ }
-    }
+    } finally { process.off("uncaughtException", crash); }
   }, 10_000);
 
   it("S5: a custody-ledger failure after spawn kills and reaps the started command", async () => {

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { windowsSecurityPowerShell } from "../storage/windows-powershell-command.js";
+import { windowsSecurityPowerShell } from "../storage/windows-powershell.js";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { syncDirectoryChain, writeJsonAtomic } from "../core/atomic-write.js";
@@ -355,19 +355,24 @@ const takeCleanupContainer = (batch: PreparedCleanupContainers, source: string, 
   return entry.container;
 };
 
-/** Whole-object rename when possible; a verified EXDEV shadow always defers cleanup. */
+/** Whole-object rename when possible; a verified EXDEV shadow always defers cleanup.
+ * When the caller has already checked custody of a directory, never adopt a different one. */
 export const retainCleanupRoot = (
   source: string, archive: string, id: string, reason = "agent cleanup whole-root custody", batch?: PreparedCleanupContainers,
+  expected?: Pick<fs.BigIntStats, "dev" | "ino" | "uid">,
 ): CleanupRootCustody | undefined => {
   const sourceKey = path.resolve(source), priorFailure = cleanupRootFailures.get(sourceKey);
   if (priorFailure) throw priorFailure;
-  const sourceStat = fs.lstatSync(source, { throwIfNoEntry: false });
+  const sourceStat = fs.lstatSync(source, { bigint: true, throwIfNoEntry: false });
+  const matchesExpected = (stat: fs.BigIntStats | undefined): boolean => !expected || !!stat?.isDirectory() &&
+    stat.dev === expected.dev && stat.ino === expected.ino && stat.uid === expected.uid;
+  if (!matchesExpected(sourceStat)) throw new Error(`Cleanup root changed since custody was checked: ${source}`);
   if (!sourceStat) return undefined;
   // Extract link bytes without resolving the referent (live, dangling or denied).
   const rootLink = sourceStat.isSymbolicLink() ? fs.readlinkSync(source, { encoding: "buffer" }) : undefined;
   const sameRoot = (file: string): boolean => {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    return !!stat && !stat.isSymbolicLink() && stat.dev === sourceStat.dev && stat.ino === sourceStat.ino;
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return !!stat && !stat.isSymbolicLink() && stat.dev === sourceStat.dev && stat.ino === sourceStat.ino && matchesExpected(stat);
   };
   if (isInside(path.resolve(source), path.resolve(archive))) {
     throw new Error(`Cleanup custody archive must be outside source: ${source} -> ${archive}`);
@@ -403,7 +408,7 @@ export const retainCleanupRoot = (
   if (rootLink) {
     // A dangling target may become live; never move even the link entry. Status
     // exists only AFTER the held-in-place receipt's real durability barriers.
-    const current = fs.lstatSync(source);
+    const current = fs.lstatSync(source, { bigint: true });
     if (!current.isSymbolicLink() || current.dev !== sourceStat.dev || current.ino !== sourceStat.ino ||
       !fs.readlinkSync(source, { encoding: "buffer" }).equals(rootLink)) throw new Error(`Cleanup root changed before symlink refusal: ${source}`);
     writeJsonAtomic(move.receipt, { ...prepared, time: Date.now(), state: "held-in-place", originalRetained: true }, receiptOptions);

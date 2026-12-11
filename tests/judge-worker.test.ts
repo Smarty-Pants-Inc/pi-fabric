@@ -64,6 +64,71 @@ describe.skipIf(!fs.existsSync("dist/worker.js"))("built judgment worker isolati
   });
 });
 describe("retained owned judgment receipts", () => {
+  const fixtureWorker = { piBinary: path.resolve("tests/fixtures/fake-pi-route.mjs"), workerPath: path.resolve("tests/fixtures/fake-worker.mjs") };
+
+  it("preserves the moved custody receipt and run trace after judge cleanup", async () => {
+    const close = AgentManager.prototype.close;
+    let archive!: string;
+    let runsPresentAtClose = true;
+    const archivedFiles = new Map<string, Buffer>();
+    vi.spyOn(AgentManager.prototype, "close").mockImplementation(async function (this: AgentManager, ...args) {
+      const owned = path.dirname(this.cwd);
+      ownedRoots.push(owned);
+      const runs = path.join(owned, "runs");
+      archive = `${runs}.trace-archive`;
+      await close.apply(this, args);
+      runsPresentAtClose = fs.existsSync(runs);
+      for (const entry of fs.readdirSync(archive)) {
+        const receipt = path.join(archive, entry, "custody.json");
+        const bytes = fs.readFileSync(receipt);
+        const move = JSON.parse(bytes.toString("utf8"));
+        if (move.reason !== "agent cleanup run directory") continue;
+        expect(move).toMatchObject({ state: "moved", source: path.join(runs, move.id) });
+        archivedFiles.set(receipt, bytes);
+        for (const name of ["status.json", "events.jsonl"]) {
+          const file = path.join(move.destination, name);
+          archivedFiles.set(file, fs.readFileSync(file));
+        }
+      }
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await runJudgmentAgent({ task: "trace custody probe", runner: "pi", transport: "process" },
+      { timeoutMs: 5000, maxTokens: 1000 }, new AbortController().signal, fixtureWorker);
+
+    expect(result.status).toBe("completed");
+    expect(runsPresentAtClose).toBe(false);
+    expect(archivedFiles.size).toBe(3);
+    expect(fs.existsSync(archive), "archive existed after manager close but disappeared during judge cleanup").toBe(true);
+    for (const [file, bytes] of archivedFiles) expect(fs.readFileSync(file)).toEqual(bytes);
+    expect(fs.existsSync(result.cwd)).toBe(false);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining(`[fabric-judge] Cleanup left ${path.dirname(archive)} in place`));
+  });
+
+  it.each([false, true])("cleans aborted workspace only if empty (file present: %s)", async filePresent => {
+    const close = AgentManager.prototype.close;
+    let owned!: string;
+    let file!: string;
+    vi.spyOn(AgentManager.prototype, "close").mockImplementation(async function (this: AgentManager, ...args) {
+      owned = path.dirname(this.cwd);
+      ownedRoots.push(owned);
+      file = path.join(this.cwd, "leftover.txt");
+      await close.apply(this, args);
+      if (filePresent) fs.writeFileSync(file, "leave intact");
+    });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const launch = vi.spyOn(ProcessTransport.prototype, "launch");
+    await expect(runJudgmentAgent({ task: "abort probe", runner: "pi", transport: "process" },
+      { timeoutMs: 5000, maxTokens: 1000 }, AbortSignal.abort(), fixtureWorker)).rejects.toThrow(/abort/i);
+    expect(launch).not.toHaveBeenCalled();
+    if (filePresent) {
+      expect(fs.readFileSync(file, "utf8")).toBe("leave intact");
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(`[fabric-judge] Cleanup left ${owned} in place`));
+    } else {
+      expect(fs.existsSync(owned)).toBe(false);
+      expect(warning).not.toHaveBeenCalled();
+    }
+  });
+
   it("preserves a persistently unsaved child outcome through close, fails closed, and permits recovery", async () => {
     let owner!: AgentManager;
     const spawn = AgentManager.prototype.spawn;

@@ -356,6 +356,40 @@ for action, expected in [(lambda: os.truncate(p+'/victim', 0), errno.EACCES), (l
     expectArchivedTrace(temp, before);
   });
 
+  it.each(["close", "orphan sweep"])("warns and keeps traces when archive creation is denied (%s)", trigger => {
+    const h = harness();
+    vi.stubEnv("TMPDIR", "/tmp");
+    vi.spyOn(os, "tmpdir").mockReturnValue(h.root);
+    limitHolderScan();
+    const confinement = new LandlockBashConfinement(h.cwd);
+    const temp = confinement.tmpdir;
+    const trace = path.join(temp, nestedTrace);
+    fs.mkdirSync(path.dirname(trace), { recursive: true });
+    fs.writeFileSync(trace, traceBytes);
+    const ledger = `${temp}.custody`;
+    if (trigger === "orphan sweep") {
+      const record = JSON.parse(fs.readFileSync(ledger, "utf8"));
+      fs.writeFileSync(ledger, JSON.stringify({ ...record, hostStart: -1 })); // simulate an ended owner
+    }
+    const custody = fs.readFileSync(ledger, "utf8");
+    const archive = path.join(h.root, ".pi-fabric-trace-archive");
+    const mkdir = fs.mkdirSync;
+    // Fail only archive creation, so the orphan sweep can still create its own TMPDIR.
+    const create = vi.spyOn(fs, "mkdirSync").mockImplementation((dir, options) => {
+      if (dir === archive) throw Object.assign(new Error("archive creation denied"), { code: "EACCES" });
+      return mkdir(dir, options);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    if (trigger === "close") confinement.close();
+    else new LandlockBashConfinement(h.cwd);
+
+    expect(create).toHaveBeenCalledWith(archive, expect.anything());
+    expect(fs.readFileSync(trace, "utf8")).toBe(traceBytes);
+    expect(fs.readFileSync(ledger, "utf8")).toBe(custody);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes(temp) && String(message).includes("EACCES"))).toHaveLength(1);
+  });
+
   it("preserves hard timeouts and cancellation and confines background children", async () => {
     const h = harness();
     await expect(h.invoke({ command: "sleep 8", timeout: 0.05 })).rejects.toThrow("timed out");

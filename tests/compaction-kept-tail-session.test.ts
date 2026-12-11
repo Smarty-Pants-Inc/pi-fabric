@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type AssistantMessage, type Provider, type ThinkingLevel } from "@earendil-works/pi-ai";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type SessionBeforeCompactEvent,
@@ -30,6 +30,7 @@ it.each([
   const serializedBytes = Buffer.byteLength(JSON.stringify(projectedContent), "utf8");
   const requestKinds: string[] = [];
   const summaryInputs: string[] = [];
+  const summaryReasoning: (ThinkingLevel | undefined)[] = [];
   const retryInputs: string[] = [];
   const reasons: string[] = [];
   const cuts: string[] = [];
@@ -55,10 +56,13 @@ it.each([
         prefixBeforeCompaction = await readFile(manager.getSessionFile()!);
       });
       register(pi, { getEngine: () => "pi" });
-      pi.registerProvider("offline-kept-tail-session", {
-        api: "offline-kept-tail-session", apiKey: "offline-session-key", baseUrl: "http://invalid.local",
-        models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8_000_000, maxTokens: 2048 }],
-        streamSimple(model, context) {
+      const provider: Provider = {
+        id: "offline-kept-tail-session", name: "Offline kept-tail fixture",
+        auth: { apiKey: { name: "Offline", check: async () => ({ type: "api_key", source: "fixture" }), resolve: async () => ({ auth: {} }) } },
+        getModels: () => [{ id: "fixture", name: "Fixture", provider: "offline-kept-tail-session", api: "offline-kept-tail-session", baseUrl: "http://invalid.local", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8_000_000, maxTokens: 2048 }],
+        // The API-specific path does not consume the provider-neutral reasoning option.
+        stream: (model, context) => provider.streamSimple(model, context),
+        streamSimple(model, context, options) {
           const request = JSON.stringify(context.messages);
           const isSummary = request.includes("context summarization assistant");
           const hasGiant = request.includes("X".repeat(100_000));
@@ -70,6 +74,7 @@ it.each([
           };
           if (isSummary) {
             summaryInputs.push(request);
+            summaryReasoning.push(options?.reasoning);
             // Deliberately do not echo a guard notice. The real native summary
             // is ordinary task content; production code must retain the notice.
             message.content = [{ type: "text", text: ordinarySummary }];
@@ -88,7 +93,8 @@ it.each([
           else stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
           stream.end(); return stream;
         },
-      });
+      };
+      pi.registerProvider(provider);
     }],
   });
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
@@ -99,6 +105,8 @@ it.each([
     ({ session } = await createAgentSession({ cwd, agentDir: cwd, settingsManager, modelRuntime, resourceLoader: loader, sessionManager: manager }));
     await session.bindExtensions({});
     await session.setModel(modelRuntime.getModel("offline-kept-tail-session", "fixture")!);
+    session.setThinkingLevel("high");
+    expect(session.thinkingLevel).toBe("high");
     await session.prompt("Run the fixture tool, then answer the ordinary task after recovery.");
     expect(requestKinds).toEqual(["tool-call", "provider-overflow", "native-summary", "retry-answer"]);
     expect(reasons).toEqual(["overflow"]);
@@ -114,6 +122,7 @@ it.each([
     expect(compact.summary).toContain(omission);
     expect(compact.usage).toEqual(usage);
     expect(summaryInputs).toHaveLength(1);
+    expect(summaryReasoning).toEqual(["high"]);
     expect(summaryInputs[0]).toContain(omission);
     expect(summaryInputs[0]).toContain("answer the ordinary task");
     expect(Buffer.byteLength(summaryInputs[0]!, "utf8")).toBeLessThan(16_000);

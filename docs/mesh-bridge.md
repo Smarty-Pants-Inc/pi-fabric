@@ -280,7 +280,7 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   Only a nonempty window arms a flush; a clean stop reports any pending counts.
 - Drain and delivery-age telemetry skip idle windows and report changes or a ten-minute reminder
   for unchanged active values. Presence INFO also reports changes or an unchanged reminder, using
-  renewal health rather than the advancing age alone. Partial-sync, capture-deferred, and
+  renewal health. Increasing age alone does not trigger a line. Partial-sync, capture-deferred, and
   repeated work-topic `not allowed` warnings report the first occurrence, repeat counts every ten
   minutes on continued activity, and the end of the episode (ten quiet minutes for work drops).
   Clean shutdown closes open warnings with their pending counts without implying recovery.

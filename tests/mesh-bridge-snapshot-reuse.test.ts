@@ -646,10 +646,10 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("reports the first capture deferral, repeat count at ten minutes, and successful recovery", async () => {
+  it.each(["quiet window", "unsubscribe"] as const)("reports first capture deferral, repeat count at 600 s, and tally on %s", async end => {
     const f = await fixture();
     const logs: string[] = [];
-    f.subscribe(line => logs.push(line));
+    const unsubscribe = f.subscribe(line => logs.push(line));
     const prove = f.store.stateUnchangedSince.bind(f.store);
     const m = measure(f);
     vi.useFakeTimers();
@@ -669,9 +669,59 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
       expect(logs[1]).toBe("bridge far: capture deferred; repeated 2 times since last report");
       m.proofs.mockImplementation(prove);
       await vi.advanceTimersByTimeAsync(400);
+      expect(logs).toHaveLength(2);
+      if (end === "quiet window") await vi.advanceTimersByTimeAsync(60_000);
+      else unsubscribe();
       expect(logs).toHaveLength(3);
-      expect(logs[2]).toBe("bridge far: capture deferred; ended after 3 occurrences (0 since last report)");
-    } finally { vi.useRealTimers(); }
+      expect(logs[2]).toBe("bridge far: capture deferred; ended after 3 occurrences (0 since last report)" +
+        (end === "unsubscribe" ? "; unsubscribe" : ""));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { unsubscribe(); vi.useRealTimers(); }
+  });
+
+  it("summarises 20 deferred captures even when every retry succeeds", async () => {
+    const f = await fixture();
+    const writer = await SqliteStateStore.open(f.root, 64 * 1024, 100);
+    cleanup.push(() => writer.close());
+    const logs: string[] = [];
+    const unsubscribe = f.subscribe(line => logs.push(line));
+    vi.useFakeTimers();
+    try {
+      const fence = f.store.withStateWriteFence.bind(f.store);
+      const writes: Array<Promise<unknown>> = [];
+      let churn = false, commits = 0;
+      // Real SQLite commits invalidate the observed revision just before validation.
+      // Stop churn before each retry so it can accept and notify the presence change.
+      const fences = vi.spyOn(f.store, "withStateWriteFence").mockImplementation(operation => {
+        if (churn) writes.push(writer.put({ key: key("participants", f.participant.id), identity: f.identity,
+          value: { ...f.participant, status: ++commits % 2 ? "running" : "idle" } }));
+        return fence(operation);
+      });
+      for (let i = 0; i < 20; i++) {
+        fences.mockClear();
+        churn = true;
+        observation.notify.get(f.root)!("presence");
+        await vi.advanceTimersByTimeAsync(1_000);
+        await Promise.all(writes.splice(0));
+        expect(fences.mock.results.map(result => result.value)).toEqual([false, false, false]);
+        churn = false;
+        await vi.advanceTimersByTimeAsync(100);
+        expect(fences.mock.results.map(result => result.value)).toEqual([false, false, false, true]);
+      }
+      expect(f.failures).toEqual([]);
+      expect(f.changes).toEqual(Array(20).fill("presence"));
+      expect(logs, "deferral lines before quiet").toHaveLength(1);
+      expect(logs[0]).toBe("bridge far: capture deferred: retry 100ms");
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(logs).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(logs).toEqual([
+        "bridge far: capture deferred: retry 100ms",
+        "bridge far: capture deferred; ended after 20 occurrences (19 since last report)",
+      ]);
+      expect(fences).toHaveBeenCalledTimes(4); // The journal timer never scans the store.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { unsubscribe(); vi.useRealTimers(); }
   });
 
   it.each(["hosts", "participants", "lease"] as const)("detects externally removed mirror %s and repairs real held authority", async removed => {

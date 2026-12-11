@@ -256,13 +256,20 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each(["sqlite", "file"] as const)("wakes for a lapsed relay only once a matching receipt is live (%s)", async backend => {
+  it.each(["sqlite", "file"] as const)("wakes for a lapsed relay only when a matching native renewal is live (%s)", async backend => {
     const f = await fixture(backend);
     const source = f.relay.hosts[0]!;
-    const prior = readHostLease(f.root, source.record.id)!;
-    const now = f.advance(16_000);
+    const resampledAt = f.advance(16_000);
     expect((await f.side.relayPresence()).hosts).toEqual([]);
     f.subscribe();
+    // Extending the projection of the same native lease does not become a renewal,
+    // even if the older observation had already expired at the last capture.
+    await f.upstream.renewMirroredLeases([{ ...source, observedAt: resampledAt }], resampledAt);
+    await f.fire();
+    expect((await f.side.relayPresence()).hosts).toMatchObject([{ record: { id: source.record.id } }]);
+    expect(f.changes).toEqual([]);
+    const prior = readHostLease(f.root, source.record.id)!;
+    const now = f.advance(16_000);
     // Later timestamps are not authority when the lease belongs to a different incarnation.
     writeHostLease(f.root, { ...prior, incarnationToken: "replaced-owner", expiresAt: now + 15_000,
       mirror: { remoteHost: "other", observedAt: now, sourceUpdatedAt: now, sourceObservedAt: now, sourceExpiresAt: now + 60_000 } });

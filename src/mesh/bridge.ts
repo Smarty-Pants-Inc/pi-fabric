@@ -1127,12 +1127,16 @@ export class StoreBridgeSide implements BridgeSide {
     };
     const relayReceipts = (candidates: readonly FabricHostRecord[], leases: ReadonlyMap<string, FabricHostLease>) => {
       const now = this.now();
-      const receipts = new Map<string, { observedAt: number; expiresAt: number }>();
+      const receipts = new Map<string, { sourceUpdatedAt: number; sourceExpiresAt: number; live: boolean }>();
       for (const host of candidates) {
         const mirror = hostMirrorLease(leases, host);
-        if (!mirror || mirroredLeaseStatus(mirror.remoteHost, mirror, now) !== "live") continue;
-        const expiresAt = hostLeaseExpiry(leases, host);
-        if (expiresAt > now) receipts.set(host.id, { observedAt: mirror.observedAt, expiresAt });
+        if (!mirror) continue;
+        // Identity and incarnation are matched to the host; changes to that row wake
+        // presence separately. Keep even lapsed samples for comparison: a relay flush
+        // re-samples its own peer, moving observation and translated expiry without
+        // changing the source lease. Counting those moves would wake the other link again.
+        receipts.set(host.id, { sourceUpdatedAt: mirror.sourceUpdatedAt, sourceExpiresAt: mirror.sourceExpiresAt,
+          live: mirroredLeaseStatus(mirror.remoteHost, mirror, now) === "live" && hostLeaseExpiry(leases, host) > now });
       }
       return receipts;
     };
@@ -1299,11 +1303,11 @@ export class StoreBridgeSide implements BridgeSide {
           changed(kind);
           if (kind === "presence") return;
         }
-        // Only a newly usable or renewed receipt requests an export. Expiry alone
-        // and this link's own mirror commits cannot create a lease wake.
+        // Export a new native lease from another link only with a live observation.
+        // Expiry, re-observation and this link's own mirror commits cannot create a lease wake.
         if (previous && next.relayLeases !== previous.relayLeases) for (const [id, lease] of next.relayLeases) {
           const held = previous.relayLeases.get(id);
-          if (held?.observedAt !== lease.observedAt || held.expiresAt !== lease.expiresAt) {
+          if (lease.live && (held?.sourceUpdatedAt !== lease.sourceUpdatedAt || held.sourceExpiresAt !== lease.sourceExpiresAt)) {
             changed("lease", true);
             break;
           }

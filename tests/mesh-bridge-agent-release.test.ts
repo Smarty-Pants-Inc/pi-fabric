@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { writeHostLease } from "../src/topology/host-leases.js";
+import { createCrashEvidenceDirectory } from "./helpers/crash-evidence.js";
 
 const project = path.resolve(import.meta.dirname, "..");
 const hubRelease = "a".repeat(40);
@@ -20,31 +21,17 @@ const mismatch = {
 };
 const unknownWarning = `remote agent release unknown (not reported); cannot compare with hub release ${hubRelease}`;
 
-function retainedEvidenceRoot(): string {
-  const cleanupRoot = fs.realpathSync(os.tmpdir());
-  const base = path.resolve(process.env.PI_TEST_BRIDGE_RELEASE_EVIDENCE ?? path.dirname(cleanupRoot));
-  const check = (dir: string) => {
-    if (dir === cleanupRoot || dir.startsWith(cleanupRoot + path.sep)) {
-      throw new Error("PI_TEST_BRIDGE_RELEASE_EVIDENCE must be outside the Vitest cleanup root");
-    }
-  };
-  check(base);
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  const realBase = fs.realpathSync(base);
-  check(realBase);
-  return fs.mkdtempSync(path.join(realBase, "bridge-release-evidence-"));
-}
-
 function retainMeshFiles(root: string, evidence: string): void {
-  // The event logs omit participant and lease transitions recorded in each peer's state journal.
-  const traces = ["hub", "agent"].flatMap(peer => [`${peer}/events.jsonl`, `${peer}/state.read-journal.jsonl`]);
-  for (const file of [...traces, "cursor.json", "cursor.json.status.json", "cursor.json.last-stall-reason"]) {
-    const source = path.join(root, file);
-    if (!fs.existsSync(source)) continue;
-    const dest = path.join(evidence, file);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    // Evidence outside the deletion guard must be create-only, never an overwrite.
-    fs.writeFileSync(dest, fs.readFileSync(source), { flag: "wx" });
+  // Keep both complete mesh trees and cursor files. Outside the deletion guard use create-only writes.
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const source = path.join(root, entry.name);
+    const dest = path.join(evidence, entry.name);
+    if (entry.isDirectory()) {
+      fs.mkdirSync(dest);
+      retainMeshFiles(source, dest);
+    } else if (entry.isFile()) {
+      fs.writeFileSync(dest, fs.readFileSync(source), { flag: "wx" });
+    }
   }
 }
 const key = (table: string, id: string) => `topology/${table}/${createHash("sha256").update(id).digest("hex")}`;
@@ -70,8 +57,7 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
   let scratch: string, evidence: string;
   const bin = (release: string) => path.join(scratch, "releases", release, "bin", "mesh-bridge");
   beforeAll(() => {
-    evidence = retainedEvidenceRoot();
-    console.info(`Bridge release evidence: ${evidence}`);
+    evidence = createCrashEvidenceDirectory("bridge-release", "PI_TEST_BRIDGE_RELEASE_EVIDENCE");
     scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mar-"));
     fs.symlinkSync(path.join(project, "node_modules"), path.join(scratch, "node_modules"));
     for (const release of [hubRelease, otherRelease, "unversioned", ...(legacyDist ? ["legacy"] : [])]) {
@@ -94,19 +80,24 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
       warning: unknownWarning, target: "legacy-spoke" }] : []),
   ])("forwards traffic and reports $scenario", async ({ install, agentRelease, comparison, warning, target }) => {
     const root = fs.mkdtempSync(path.join(scratch, "link-"));
-    const output = fs.mkdtempSync(path.join(evidence, `${target}-${comparison}-`));
+    const traces = fs.mkdtempSync(path.join(evidence, `${target}-${comparison}-`));
+    const runtime = path.join(root, "runtime");
+    fs.mkdirSync(runtime, { mode: 0o700 });
+    const open = (name: string) => new MeshStore(path.join(root, name), 256 * 1024, 500, { stateBackend: "file" });
+    const hub = open("hub"), agent = open("agent");
     try {
-      const runtime = path.join(root, "runtime");
-      fs.mkdirSync(runtime, { mode: 0o700 });
-      const open = (name: string) => new MeshStore(path.join(root, name), 256 * 1024, 500, { stateBackend: "file" });
-      const hub = open("hub"), agent = open("agent");
-      try {
-        const owner = await nativeRoot(hub, "owner");
-        const sender = await nativeRoot(agent, "sender");
-        const to = target === "hub" ? owner.id : sender.id;
-        const cursor = path.join(root, "cursor.json");
-        const env = { PATH: process.env.PATH, HOME: root, XDG_RUNTIME_DIR: runtime, TMPDIR: root, NODE_OPTIONS: process.env.NODE_OPTIONS,
-          PI_FABRIC_MESH_STATE_BACKEND: "file", PI_FABRIC_MESH_ALARM_TO: to };
+      const owner = await nativeRoot(hub, "owner");
+      const sender = await nativeRoot(agent, "sender");
+      const to = target === "hub" ? owner.id : sender.id;
+      const cursor = path.join(root, "cursor.json");
+      const env = { PATH: process.env.PATH, HOME: root, XDG_RUNTIME_DIR: runtime, TMPDIR: root, NODE_OPTIONS: process.env.NODE_OPTIONS,
+        PI_FABRIC_MESH_STATE_BACKEND: "file", PI_FABRIC_MESH_ALARM_TO: to };
+      const releaseAlarms = (mesh: MeshStore) => mesh.read({ topic: "ops.owner" }).filter(event => event.kind === "bridge.release.alarm");
+      // Restart the same link twice with its cursor and both meshes intact.
+      const starts = target === "hub" && comparison === "mismatch" ? 3 : 1;
+      for (let start = 1; start <= starts; start++) {
+        const output = path.join(traces, `start-${start}`);
+        fs.mkdirSync(output);
         const child = spawn(process.execPath, [bin(hubRelease), "run", "--mesh", hub.root, "--name", "hub", "--remote", "remote",
           "--cursor", cursor, "--", process.execPath, bin(install), "agent", "--mesh", agent.root, "--peer", "hub"],
         { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -134,14 +125,15 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
           const sent = await agent.publish({ topic, kind: "progress", from: sender, to: owner.id, text: "link works" });
           await vi.waitFor(() => {
             ready();
-            expect(hub.read({ topic })).toMatchObject([{ to: owner.id, text: "link works", verification: "bridge",
-              data: { bridge: { id: sent.id } } }]);
+            const received = hub.read({ topic });
+            expect(received).toHaveLength(start);
+            expect(received.at(-1)).toMatchObject({ to: owner.id, text: "link works", verification: "bridge",
+              data: { bridge: { id: sent.id } } });
           }, { timeout: 10_000 });
-          const releaseAlarms = (mesh: MeshStore) => mesh.read({ topic: "ops.owner" }).filter(event => event.kind === "bridge.release.alarm");
           const releaseAlarm = { from: alarmSender, to, text: warning, data: expectedStatus };
           if (warning) await vi.waitFor(() => {
             expect(stderr.split("\n").filter(line => line.startsWith("mesh-bridge: WARN "))).toEqual([`mesh-bridge: WARN hub <-> remote: ${warning}`]);
-            expect(releaseAlarms(hub)).toMatchObject([releaseAlarm]);
+            expect(releaseAlarms(hub)[0]).toMatchObject(releaseAlarm);
           }, { timeout: 2_000 });
           else {
             expect(stderr).not.toContain("mesh-bridge: WARN ");
@@ -174,13 +166,17 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
             expect(exit, stderr).toEqual({ code: 0, signal: null });
           } finally { clearTimeout(kill); }
           expect(stderr).not.toContain("TEST_DELETION_REPORT");
+          expect(stderr).not.toContain("could not publish bridge release alarm");
         }
-      } finally {
-        hub.closeState();
-        agent.closeState();
+      }
+      if (warning) {
+        expect(releaseAlarms(hub)).toHaveLength(1);
+        expect(releaseAlarms(hub)[0]!.dedupeKey).toBe(`bridge-release:hub:remote:${hubRelease}:${agentRelease ?? "unknown"}`);
       }
     } finally {
-      retainMeshFiles(root, output);
+      hub.closeState();
+      agent.closeState();
+      retainMeshFiles(root, traces);
     }
   }, 45_000);
 });

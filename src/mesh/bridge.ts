@@ -1826,27 +1826,30 @@ export class StoreBridgeSide implements BridgeSide {
   /** Refresh only already-installed direct root leases, never membership or incarnations.
    * A live watch may call this while a full mirror/drain is waiting. The existing per-host
    * custody, current-row checks and exact file-version CAS still own every lease write. */
-  renewMirroredLeases(hosts: readonly BridgeHost[], observedAt: number): Promise<void> {
+  renewMirroredLeases(hosts: readonly BridgeHost[], observedAt: number, stillCurrent: () => boolean = () => true): Promise<void> {
     const run = this.#leaseRenewal.then(async () => {
       if (this.#staleAdmission) throw this.#staleAdmission;
       if (this.#fenced || !Number.isFinite(observedAt) || observedAt > this.now()) return;
       for (const { record, expiresAt, observedAt: sourceObservedAt } of hosts) {
-        if (this.#fenced) return;
+        if (this.#fenced || !stillCurrent()) return;
         if (!isAdmissibleRecord("host", record) || remoteHostOf(record) !== undefined ||
           record.id !== record.rootId || record.identity.id !== record.id ||
           !Number.isFinite(sourceObservedAt) || !Number.isFinite(expiresAt) || expiresAt <= sourceObservedAt!) continue;
         const until = observedAt + Math.min(BRIDGE_LEASE_MS, expiresAt - sourceObservedAt!);
         if (until <= this.now() || this.now() - observedAt >= MIRROR_FRESH_MS) continue;
         await withHostLeaseFileCustody(this.store, hostLeasePath(this.store.root, record.id), () => {
-          if (this.#fenced || until <= this.now()) return;
+          if (this.#fenced || !stillCurrent() || until <= this.now()) return;
           const entry = this.store.get(keyFor(HOST_PREFIX, record.id), { fresh: true });
           const held = entry && mirrorLinkOf(entry.value) === this.peer ? hostOf(entry.key, entry.value) : undefined;
           // New/changed owners belong to full reconciliation, never this lease-only path.
           if (!held || held.remoteHost !== this.peer || held.bridgeVia !== undefined || entry!.updatedBy.id !== record.id ||
-            held.rootId !== record.rootId || !sameIdentity(held.identity, record.identity) ||
+            held.rootId !== record.rootId || held.startedAt !== record.startedAt || !sameIdentity(held.identity, record.identity) ||
             held.incarnationToken === undefined || held.incarnationToken !== record.incarnationToken ||
             participantFilePresent(this.store.root, keyFor(PARTICIPANT_PREFIX, record.id)) || this.#reservedNow().has(record.id)) return;
           const prior = readHostLeaseCurrent(this.store.root, record.id);
+          if (prior && prior.incarnationToken === record.incarnationToken && prior.mirror?.remoteHost === this.peer &&
+            (prior.mirror.sourceUpdatedAt > record.updatedAt ||
+              (prior.mirror.sourceUpdatedAt === record.updatedAt && prior.mirror.sourceExpiresAt > expiresAt))) return;
           this.#applyLease({ id: record.id, rootId: held.rootId, identityId: held.identity.id, ...incarnationOf(held),
             ...(held.bridgeSupersededTokens ? { bridgeSupersededTokens: held.bridgeSupersededTokens } : {}),
             ...(held.bridgeSupersededTokenSeen ? { bridgeSupersededTokenSeen: held.bridgeSupersededTokenSeen } : {}),
@@ -2866,7 +2869,7 @@ export const checkBridgePublish = (input: unknown): BridgePublish => {
 // ---------------------------------------------------------------------------------------------
 // Stdio transport: one JSON request or response per line.
 
-type RpcOp = "ping" | "hello" | "latestSequence" | "latestCursor" | "tail" | "read" | "presence" | "publish" | "publishReceipt" | "publishBatch" | "publishReceiptTimes" | "mirror" | "bridgedIds";
+type RpcOp = "ping" | "hello" | "latestSequence" | "latestCursor" | "tail" | "read" | "presence" | "ingressLeases" | "publish" | "publishReceipt" | "publishBatch" | "publishReceiptTimes" | "mirror" | "bridgedIds";
 
 export interface RpcRequest { id: number; op: RpcOp; args?: unknown }
 
@@ -2877,7 +2880,7 @@ const rpcKind = (request: RpcRequest): string => {
   const events = singleton ? [request.args] : batch && Array.isArray(request.args) ? request.args : [];
   if (events.length && events.every(event => isObject(event) && event.topic === "fabric.control.command")) return "control";
   if (events.length && events.every(event => isObject(event) && event.topic === "fabric.control.ack")) return "ack";
-  return request.op === "mirror" || request.op === "presence" ? request.op : events.length ? "publish" : "read";
+  return request.op === "mirror" || request.op === "presence" || request.op === "ingressLeases" ? request.op : events.length ? "publish" : "read";
 };
 
 export const bridgeRpcLines = (input: Readable, onLine: (line: string) => void, onEnd: (error?: Error) => void): void => {
@@ -2916,9 +2919,10 @@ export const serveBridgeAgent = (side: StoreBridgeSide, input: Readable, output:
   debug?: (message: string) => void, receiptTime: () => number = () => Date.now()): Promise<void> =>
   new Promise((resolve) => {
     // As with run()'s independent directions (#9751), serialize only related work.
-    // hello fences later topology snapshots; all reads/publications retain one FIFO.
-    const queues = { topology: Promise.resolve(), traffic: Promise.resolve() };
-    const pending = debug ? { topology: 0, traffic: 0 } : undefined;
+    // hello fences full topology snapshots. The read-only lease sample cannot mutate
+    // membership, and waits behind neither the mirror nor the event publication FIFO.
+    const queues = { topology: Promise.resolve(), traffic: Promise.resolve(), ingress: Promise.resolve() };
+    const pending = debug ? { topology: 0, traffic: 0, ingress: 0 } : undefined;
     let closed = false;
     let unsubscribe: (() => void) | undefined;
     const dispose = (): void => {
@@ -2963,7 +2967,8 @@ export const serveBridgeAgent = (side: StoreBridgeSide, input: Readable, output:
           reply({ id: null, ok: false, error: "Malformed bridge request" });
           return;
         }
-        const lane = request?.op === "hello" || request?.op === "presence" || request?.op === "mirror" ? "topology" : "traffic";
+        const lane = request?.op === "ingressLeases" ? "ingress" :
+          request?.op === "hello" || request?.op === "presence" || request?.op === "mirror" ? "topology" : "traffic";
         // Requests ahead in THIS lane, including its in-service request; unrelated work
         // must not inflate a traffic queue depth while a topology service is held.
         const queueDepth = pending ? pending[lane]++ : 0;
@@ -3013,7 +3018,8 @@ export const serveBridgeAgent = (side: StoreBridgeSide, input: Readable, output:
             if (debug) {
               const endedAt = performance.now();
               pending![lane]--;
-              const presence = request.op === "mirror" ? request.args : request.op === "presence" ? result : undefined;
+              const presence = request.op === "mirror" ? request.args :
+                request.op === "presence" || request.op === "ingressLeases" ? result : undefined;
               debug(`bridge rpc ${JSON.stringify({ id: request.id, op: request.op, kind: rpcKind(request), queueDepth,
                 queuedAt, startedAt, endedAt, queueMs: startedAt - queuedAt, runMs: endedAt - startedAt,
                 requestBytes: Buffer.byteLength(line, "utf8"),
@@ -3094,7 +3100,7 @@ const dispatch = async (side: StoreBridgeSide, request: RpcRequest, receivedAt: 
       version: isObject(request.args) && request.args.version === BRIDGE_PROTOCOL_VERSION
         ? BRIDGE_PROTOCOL_VERSION : LEGACY_BRIDGE_PROTOCOL_VERSION,
       tail: true, publishBatch: typeof side.publishBatch === "function", publishReceipts: true, changes: true, independentRpc: true,
-      partialPresence: true, nonRootHosts: true,
+      partialPresence: true, nonRootHosts: true, ingressLeases: true,
     };
     case "latestSequence": return side.latestSequence();
     case "latestCursor": return side.latestCursor();
@@ -3103,7 +3109,8 @@ const dispatch = async (side: StoreBridgeSide, request: RpcRequest, receivedAt: 
       return side.tail(after, offset);
     }
     case "read": return side.read(numberArg(request.args, "after"));
-    case "presence": return { ...boundPresence(await side.presence()).presence, reserved: [] };
+    case "presence":
+    case "ingressLeases": return { ...boundPresence(await side.presence()).presence, reserved: [] };
     case "publish": return side.publish(checkBridgePublish(request.args), [], true);
     case "publishReceipt": return side.publishWithReceipt(checkBridgePublish(request.args), [], true);
     case "publishBatch": {
@@ -3152,6 +3159,8 @@ export class RemoteBridgeSide implements BridgeSide {
   #changesReady: Promise<void> | undefined;
   readonly #subscribers = new Set<{ changed: (kind: BridgeChange) => void; failed: (error: Error) => void }>();
   watchdogPing?: NonNullable<BridgeSide["watchdogPing"]>;
+  /** Complete read-only topology witness; its caller may refresh files, not reconcile rows. */
+  ingressLeases?: () => Promise<BridgePresence>;
   publishBatch?: NonNullable<BridgeSide["publishBatch"]>;
   publishWithReceipt?: NonNullable<BridgeSide["publishWithReceipt"]>;
   publishBatchWithReceipt?: NonNullable<BridgeSide["publishBatchWithReceipt"]>;
@@ -3327,7 +3336,8 @@ export class RemoteBridgeSide implements BridgeSide {
 
   async hello(changes = false, presenceOnly = false): Promise<void> {
     const reply = await this.#call<{ version?: unknown; tail?: unknown; publishBatch?: unknown; publishReceipts?: unknown; changes?: unknown;
-      independentRpc?: unknown; partialPresence?: unknown; nonRootHosts?: unknown; responsivePing?: unknown; busyTail?: unknown }>("hello", {
+      independentRpc?: unknown; partialPresence?: unknown; nonRootHosts?: unknown; responsivePing?: unknown; busyTail?: unknown;
+      ingressLeases?: unknown }>("hello", {
       version: BRIDGE_PROTOCOL_VERSION, busyTail: true, ...(changes ? { changes: true } : {}),
     });
     if (reply?.version !== BRIDGE_PROTOCOL_VERSION && reply?.version !== LEGACY_BRIDGE_PROTOCOL_VERSION) {
@@ -3342,6 +3352,8 @@ export class RemoteBridgeSide implements BridgeSide {
     this.#supportsNonRootHosts = reply.nonRootHosts === true;
     // Both ordinary hello and automatic notification setup negotiate dispatch isolation.
     this.#independentRpc = reply.independentRpc === true;
+    if (this.#independentRpc && reply.ingressLeases === true) this.ingressLeases = () => this.#call("ingressLeases");
+    else delete this.ingressLeases;
     if (reply.responsivePing === true) this.watchdogPing = timeoutMs => this.#call("ping", undefined, { timeoutMs, fatalTimeout: false });
     else delete this.watchdogPing;
     // Notification setup must not silently switch a caller's chosen read/publication mode.
@@ -3783,11 +3795,39 @@ const newJournalWindow = () => ({ count: 0, toRemote: 0, toLocal: 0, factory: 0,
   topics: new Set<string>(), more: false, misses: new Map<string, number>(), otherWorkRefusals: { toRemote: 0, toLocal: 0 },
   samples: [] as Array<{ eventId: string; direction: Direction; stage: MissStage; detail: string }> });
 
+// Complete membership witness for a lease-only sample. Ignore liveness and quiet
+// participant counters, but retain non-root and participant structure in the comparison.
+// The store, not this witness, decides whether any particular file may be renewed.
+const ingressProjection = (presence: BridgeMirrorPresence) => {
+  if (presenceIsPartial(presence) || presence.dropped?.length ||
+    new Set(presence.hosts.map(({ record }) => record.id)).size !== presence.hosts.length ||
+    new Set(presence.participants.map(({ id }) => id)).size !== presence.participants.length) return undefined;
+  const hosts = presence.hosts.filter(({ record, observedAt, expiresAt }) => remoteHostOf(record) === undefined &&
+    record.id === record.rootId && record.id === record.identity.id && record.incarnationToken !== undefined &&
+    observedAt !== undefined && expiresAt > observedAt);
+  if (hosts.length === 0) return undefined;
+  return { topology: contentDigest({
+    hosts: presence.hosts.map(({ record }) => settled(record as unknown as Record<string, unknown>)).sort(),
+    participants: presence.participants.map(participantCopyDigest).sort(),
+  }), hosts };
+};
+
+type IngressProjection = NonNullable<ReturnType<typeof ingressProjection>>;
+const ingressSchedule = (sample: IngressProjection, observedAt: number, presenceVersion: number, leaseVersion: number, useDeadline = true) => {
+  const remaining = Math.min(...sample.hosts.map(host => Math.min(BRIDGE_LEASE_MS, host.expiresAt - host.observedAt!)));
+  return { ...sample, presenceVersion, leaseVersion, renewAt: observedAt + remaining / 2,
+    deadlineAt: useDeadline ? observedAt + remaining - Math.min(1_000, remaining / 2) : Infinity };
+};
+
 export class MeshBridge {
   #cursor: CursorFile | undefined;
   #seen = { toRemote: new Set<string>(), toLocal: new Set<string>() };
   #presenceAt = Number.NEGATIVE_INFINITY;
   #presenceSync: Promise<void> | undefined;
+  #ingress: ReturnType<typeof ingressSchedule> | undefined;
+  #ingressFlight: Promise<void> | undefined;
+  #ingressTimer: ReturnType<typeof setTimeout> | undefined;
+  #remoteLeaseVersion = 0;
   /** One trailing refresh obligation; a sample begun before its latest miss cannot clear it. */
   #unaddressedRefreshAt: number | undefined;
   #unaddressedRefreshMs = UNADDRESSED_REFRESH_MS;
@@ -4557,10 +4597,84 @@ export class MeshBridge {
       return this.#presenceSync;
     }
     const startedAt = this.options.debug ? performance.now() : 0;
+    if (this.options.debug) {
+      const dueAt = Math.min(this.#expiryAt, this.#nextLeaseFlush(), this.#unaddressedRefreshAt ?? Infinity);
+      this.options.debug(`presence stage op=full-start overdueMs=${Math.max(0, Date.now() - dueAt)} membershipPending=${this.#presenceVersion !== this.#syncedPresenceVersion}`);
+    }
     return this.#presenceSync = this.#syncPresence().finally(() => {
       this.#presenceSync = undefined;
+      this.#scheduleIngress(); // A timed-out mirror may still own its transport slot.
       this.options.debug?.(`presence sync: settled after ${performance.now() - startedAt} ms`);
     });
+  }
+
+  #clearIngressTimer(): void {
+    if (this.#ingressTimer !== undefined) clearTimeout(this.#ingressTimer);
+    this.#ingressTimer = undefined;
+  }
+
+  #scheduleIngress(): void {
+    this.#clearIngressTimer();
+    const { local, remote } = this.options;
+    const baseline = this.#ingress;
+    // Ordinary passes keep their existing cadence. Only a pending outbound mirror
+    // permits this extra read, and only after a complete inbound install.
+    if (!this.#notificationMode || this.#stopped || this.#staleAdmission || this.#ingressFlight ||
+      !baseline || baseline.presenceVersion !== this.#presenceVersion || !(local instanceof StoreBridgeSide) ||
+      !(remote instanceof RemoteBridgeSide) || !remote.ingressLeases || !remote.pendingMirrorTraffic) return;
+    const due = Math.min(baseline.deadlineAt, baseline.leaseVersion !== this.#remoteLeaseVersion ? baseline.renewAt : Infinity);
+    if (!Number.isFinite(due)) return;
+    this.#ingressTimer = setTimeout(() => {
+      this.#ingressTimer = undefined;
+      if (this.#stopped || this.#staleAdmission || this.#ingress !== baseline || baseline.presenceVersion !== this.#presenceVersion ||
+        !remote.pendingMirrorTraffic || !remote.ingressLeases) return;
+      this.options.debug?.(`presence stage op=ingress dueLagMs=${Math.max(0, Date.now() - due)}`);
+      const sampleIngress = remote.ingressLeases;
+      const leaseVersion = this.#remoteLeaseVersion;
+      const observedAt = Date.now(); // Before sending; a late read or commit cannot extend the sample.
+      const stillCurrent = () => this.#notificationMode && !this.#stopped && !this.#staleAdmission &&
+        this.#ingress === baseline && baseline.presenceVersion === this.#presenceVersion;
+      this.#ingressFlight = (async () => {
+        const claimed = await sampleIngress();
+        this.options.debug?.(`presence stage op=ingress-reply elapsedMs=${Date.now() - observedAt}`);
+        if (!stillCurrent()) return;
+        const next = ingressProjection(admitPresence(claimed, new Set(), this.options.remoteName));
+        const prior = new Map(baseline.hosts.map(host => [host.record.id, host]));
+        if (!next || next.topology !== baseline.topology || next.hosts.length !== prior.size || next.hosts.some(host => {
+          const held = prior.get(host.record.id);
+          return !held || host.record.updatedAt < held.record.updatedAt || host.expiresAt < held.expiresAt;
+        })) {
+          // No membership decision here. Latch a full reconciliation after outbound settles.
+          this.#deferIngress(baseline);
+          return;
+        }
+        const advancing = next.hosts.filter(host => {
+          const held = prior.get(host.record.id)!;
+          return host.record.updatedAt > held.record.updatedAt || host.expiresAt > held.expiresAt ||
+            host.expiresAt - host.observedAt! > BRIDGE_LEASE_MS;
+        });
+        if (advancing.length) await local.renewMirroredLeases(advancing, observedAt, stillCurrent);
+        this.options.debug?.(`presence stage op=ingress-install elapsedMs=${Date.now() - observedAt}`);
+        if (stillCurrent()) {
+          // An unchanged, uncapped source buys no extra time. Wait for a new hint or
+          // full reconciliation instead of resampling its last seconds in a loop.
+          this.#ingress = ingressSchedule(next, observedAt, baseline.presenceVersion, leaseVersion, advancing.length > 0);
+          if (advancing.length) this.#wakeSyncedMembership();
+        }
+      })().catch(() => this.#deferIngress(baseline)).finally(() => {
+        this.#ingressFlight = undefined;
+        this.#scheduleIngress();
+      });
+    }, Math.max(0, due - Date.now()));
+  }
+
+  #deferIngress(baseline: ReturnType<typeof ingressSchedule>): void {
+    if (this.#stopped || this.#ingress !== baseline || baseline.presenceVersion !== this.#presenceVersion) return;
+    this.options.debug?.("presence stage op=ingress-defer");
+    this.#ingress = undefined;
+    this.#presenceVersion++;
+    this.#changesPending = true;
+    this.#wake?.();
   }
 
   /** A pass already in flight may have sampled before this membership miss.
@@ -4604,12 +4718,18 @@ export class MeshBridge {
     const presenceVersion = this.#presenceVersion;
     const leaseVersion = this.#leaseVersion;
     const relayLeaseVersion = this.#relayLeaseVersion;
+    const remoteLeaseVersion = this.#remoteLeaseVersion;
     const localPresence = this.options.local.presence();
     // StoreBridgeSide.presence() scans synchronously before returning its promise. That
     // hub work precedes the remote request; do not charge it to the inbound sample's
     // 15 s lease. Still anchor BEFORE the RPC, never after its reply or mirror commit.
     const inboundObservedAt = Date.now();
-    const [local, claimed] = await Promise.all([localPresence, this.options.remote.presence()]);
+    const [local, claimed] = await Promise.all([localPresence, this.options.remote.presence().then(result => {
+      this.options.debug?.(`presence stage op=presence-reply elapsedMs=${Date.now() - inboundObservedAt}`);
+      return result;
+    })]);
+    this.#ingress = undefined;
+    this.#clearIngressTimer();
     const claimedValue: unknown = claimed;
     const claimedHosts = isObject(claimedValue) && Array.isArray(claimedValue.hosts)
       ? claimedValue.hosts.filter((host): host is BridgeHost => isObject(host)) : [];
@@ -4659,8 +4779,26 @@ export class MeshBridge {
     if (partial) this.#partialPresence.note(`presence: ${droppedCount} dropped records; this sync is partial, omissions held${outbound.dropped
       ? ` (${outbound.dropped} hosts pass the frame budget)` : ""}; reasons: ${reasons.summary() || "none"}`, { key: "partial-presence" });
     this.options.debug?.(`presence sync: inbound ${remote.hosts.length} hosts/${remote.participants.length} participants; outbound ${outbound.presence.hosts.length} hosts/${outbound.presence.participants.length} participants; partial=${partial} dropped=${droppedCount}`);
-    // Both settle before a failure is reported, so no local write outlives this pass.
-    const results = await Promise.allSettled([this.options.remote.mirror(outboundPresence), this.options.local.mirror(inboundPresence, inboundObservedAt)]);
+    // Both settle before a failure is reported, so no local topology write outlives
+    // this pass. Once inbound installation completes, its witness can schedule a
+    // separate lease-only read without waiting for the outbound ACK.
+    const outboundAt = Date.now();
+    const sending = this.options.remote.mirror(outboundPresence).then(() => {
+      this.options.debug?.(`presence stage op=mirror-ack elapsedMs=${Date.now() - outboundAt}`);
+    });
+    const installing = this.options.local.mirror(inboundPresence, inboundObservedAt).then(() => {
+      this.options.debug?.(`presence stage op=inbound-install elapsedMs=${Date.now() - inboundObservedAt}`);
+      if (!partial && !this.#stopped && presenceVersion === this.#presenceVersion &&
+        this.options.remote instanceof RemoteBridgeSide && this.options.remote.ingressLeases &&
+        this.options.remote.pendingMirrorTraffic && this.options.local instanceof StoreBridgeSide) {
+        const sample = ingressProjection(remote);
+        if (sample) {
+          this.#ingress = ingressSchedule(sample, inboundObservedAt, presenceVersion, remoteLeaseVersion);
+          this.#scheduleIngress();
+        }
+      }
+    });
+    const results = await Promise.allSettled([sending, installing]);
     // A transient failure must not hide a simultaneous permanent/transport failure.
     const failures = results.filter((result) => result.status === "rejected");
     const stale = failures.find(result => result.reason instanceof BridgeStaleIncarnationError);
@@ -4705,9 +4843,15 @@ export class MeshBridge {
       ...expiries.map(expiry => expiry - syncedAt)) / 2;
     this.#expiryAt = Math.min(Infinity, ...expiries,
       ...(expiries.some(expiry => expiry > syncedAt + BRIDGE_LEASE_MS) ? [syncedAt + BRIDGE_LEASE_MS - 1_000] : []));
-    // A completed mirror invalidates pending membership observations immediately, even when
-    // no new event arrives. It releases the boundary, but is not itself a real wake: keep the
-    // missed-notification safety backoff and do not bypass an existing direction backoff.
+    this.#wakeSyncedMembership();
+    // Report after the mirror ACK as well as a skipped first legacy partial: this exposes recovery
+    // immediately even for callers that use syncPresence() without the long-running loop.
+    if (legacyRemote && (hadLegacyNoBaseline || legacyRemote.legacyNoBaselineCycles > 0)) this.#reportPresenceInfo();
+  }
+
+  #wakeSyncedMembership(): void {
+    // A mirror install invalidates pending membership observations even when no new
+    // event arrives. This is not a real wake and does not bypass direction backoff.
     for (const direction of ["toRemote", "toLocal"] as const) {
       if (this.#membershipRetryAt[direction] === undefined) continue;
       delete this.#membershipRetryAt[direction];
@@ -4715,9 +4859,6 @@ export class MeshBridge {
       if (this.#directionWakeReason[direction] !== "real") this.#directionWakeReason[direction] = "sync";
       if (!this.#directionBackoff[direction]) this.#directionWake[direction]?.("sync");
     }
-    // Report after the mirror ACK as well as a skipped first legacy partial: this exposes recovery
-    // immediately even for callers that use syncPresence() without the long-running loop.
-    if (legacyRemote && (hadLegacyNoBaseline || legacyRemote.legacyNoBaselineCycles > 0)) this.#reportPresenceInfo();
   }
 
   /** Only an expired sampled projection makes these membership failures inconclusive. */
@@ -5822,6 +5963,10 @@ export class MeshBridge {
         } else {
           const firstPending = this.#leaseVersion === this.#syncedLeaseVersion;
           this.#leaseVersion++;
+          if (sourceDirection === "toLocal") {
+            this.#remoteLeaseVersion++;
+            this.#scheduleIngress();
+          }
           // Native heartbeats still use half of the sampled authority, including short
           // source leases, and let retained routed work refresh immediately.
           if (firstPending && !backingOff) this.#wake?.();
@@ -5838,6 +5983,7 @@ export class MeshBridge {
       }
       if (kind === "presence" || kind === "verified-reconnect") {
         this.#presenceVersion++;
+        this.#clearIngressTimer();
         // A late mirror ACK already emits presence in RemoteBridgeSide. Do not leave it
         // waiting behind the degraded-mirror backoff (up to 30 s). WAL/lock backoff is intact.
         if (mirrorBackingOff) backingOff = false;
@@ -5964,6 +6110,7 @@ export class MeshBridge {
       for (const direction of ["toRemote", "toLocal"] as const) this.#directionWake[direction]?.();
       for (const unsubscribe of unsubscribers) unsubscribe();
       this.#notificationMode = false;
+      this.#clearIngressTimer();
       this.#closeJournalDiagnostics();
       this.#deliveryAge.close();
       await this.#watchdogTask?.catch(() => undefined);
@@ -5998,6 +6145,7 @@ export class MeshBridge {
       } finally { if (timer !== undefined) clearTimeout(timer); }
     };
     this.#stopped = true;
+    this.#clearIngressTimer();
     if (this.#discardCheckpointTimer !== undefined) clearTimeout(this.#discardCheckpointTimer);
     this.#discardCheckpointTimer = undefined;
     this.#ready = false;
@@ -6011,6 +6159,7 @@ export class MeshBridge {
     if (this.options.remote.closeGracefully) this.options.remote.closeGracefully(stopError);
     else this.options.remote.close?.(stopError);
     await within(this.#running);
+    if (this.#ingressFlight) await within(this.#ingressFlight);
     if (this.#watchdogTask) await within(this.#watchdogTask);
     await within(this.#directions);
     await within(Promise.allSettled([...this.#relayDeliveries]));

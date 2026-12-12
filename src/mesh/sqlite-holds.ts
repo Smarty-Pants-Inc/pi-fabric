@@ -11,10 +11,13 @@ const MAX_LINE_BYTES = 32 * 1024;
 export type SqliteBatchHoldTag = "outbox:fence" | "outbox:recover" | "outbox:retire" | "shadow:mirror";
 
 export const BRIDGE_NOTIFICATION_FENCE_OPERATION = "bridge-notification-fence";
+const KEYED_GROUP_COMMIT_OPERATION = "keyed-group-commit";
 const FENCE_PHASES = ["owner-proof", "append-admit", "event-prepare", "receipt-capacity", "resident-wake",
   "sequence-reserve", "absent-index", "receipt-intent", "outbox-intent", "archive-prepare",
   "archive-segment-sync", "archive-index", "archive-new-segment-dirs", "live-append", "archive-cutback",
-  "outbox-schedule", "archive-finalize", "archive-calendar", "archive-seal"] as const;
+  "outbox-schedule", "archive-finalize", "archive-calendar", "archive-seal",
+  "group-admit", "group-anchor-dir-sync", "group-live-offset", "group-intent-dir-sync", "group-live-sync",
+  "group-receipt", "group-receipt-dir-sync", "group-intent-unlink", "group-unlink-dir-sync", "group-compact"] as const;
 type FencePhase = typeof FENCE_PHASES[number];
 // Separate, fixed slots so neither dynamic SQL signatures nor application phases can evict each other.
 const TOTAL_PHASES = MAX_PHASES + FENCE_PHASES.length;
@@ -194,7 +197,27 @@ export const sqliteHoldContext = (db: SqliteConnection, tag: string, waitStarted
  */
 export function withSqliteFencePhases<T>(db: SqliteConnection, operation: StateFenceCallback<T>): T {
   const recorder = recorders.get(db);
-  if (!recorder?.active) return operation();
+  return recorder?.active ? withFencePhases(recorder, operation) : operation();
+}
+
+/** Same bounded phase recorder and deferred sink as the notification fence, but this custody is
+ * only the mesh `.lock`. Wrap its synchronous work, never open a SQLite transaction for metrics.
+ * `close` ends the sample; a group has individual publication outcomes, not a single COMMIT. */
+export function createKeyedGroupHoldTiming(root: string): <T>(waitStarted: number, operation: StateFenceCallback<T>) => T {
+  const threshold = thresholdOf();
+  if (threshold === 0) return (_waitStarted, operation) => operation();
+  const now = () => performance.now();
+  const recorder = new HoldRecorder(root, KEYED_GROUP_COMMIT_OPERATION, threshold, now, appendSqliteHold);
+  return (waitStarted, operation) => {
+    recorder.begin(now(), waitStarted);
+    try { return withFencePhases(recorder, operation); }
+    finally {
+      try { recorder.end("close", now()); } catch { /* diagnostics only */ }
+    }
+  };
+}
+
+function withFencePhases<T>(recorder: HoldRecorder, operation: StateFenceCallback<T>): T {
   let previous: FencePhase | undefined;
   let started = 0;
   const mark = (next?: FencePhase): void => {
@@ -288,7 +311,7 @@ class HoldRecorder {
     const tag = this.tag;
     this.tag = this.defaultTag;
     this.waitStarted = Number.NaN;
-    const threshold = tag === BRIDGE_NOTIFICATION_FENCE_OPERATION
+    const threshold = tag === BRIDGE_NOTIFICATION_FENCE_OPERATION || tag === KEYED_GROUP_COMMIT_OPERATION
       ? Math.max(DEFAULT_SQLITE_HOLD_MS, this.threshold) : this.threshold;
     if (holdMs <= threshold) return;
     // Per-hold output construction and I/O stay below this threshold guard.

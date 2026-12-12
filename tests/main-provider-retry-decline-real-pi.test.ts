@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { MainAgentController } from "../src/main-agent.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 const gate = () => {
   let resolve!: () => void;
@@ -38,7 +39,7 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
     const failures: Array<{ aborted: boolean }> = [];
     const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
     try {
-      const manager = SessionManager.create(root, path.join(root, "sessions"));
+      const manager = SessionManager.create(root, createKeptTraceDirectory("main-retry-decline"));
       const faux = fauxProvider();
       const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
       modelRuntime.registerNativeProvider(faux.provider);
@@ -145,7 +146,7 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
   const failures: Array<{ aborted: boolean; errorMessage?: string }> = [];
   const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
   const inputs: string[] = [];
-  const manager = SessionManager.create(root, path.join(root, "sessions"));
+  const manager = SessionManager.create(root, createKeptTraceDirectory("main-retry-unseen"));
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);

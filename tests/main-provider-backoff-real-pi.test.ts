@@ -16,6 +16,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { FOLLOW_UP_LIMITS, MainAgentController } from "../src/main-agent.js";
 import { registerMainProviderRecovery } from "../src/main-provider-recovery.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 const from = { id: "session:peer", name: "peer", kind: "main" as const };
 const gate = () => {
@@ -42,7 +43,7 @@ type JournalItem = { id: string; handed?: boolean };
 const setup = async (flushMs: number, nativeRetries?: number) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-backoff-real-pi-"));
   const journal = path.join(root, "followups.json");
-  const manager = SessionManager.create(root, path.join(root, "sessions"));
+  const manager = SessionManager.create(root, createKeptTraceDirectory("main-backoff-real-pi"));
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
@@ -194,7 +195,7 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
     const useWallClock = wallClock && !rateLimit;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-connection-real-pi-"));
     const agentDir = path.join(root, "agent");
-    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const manager = SessionManager.create(root, createKeptTraceDirectory("main-connection-real-pi"));
     const request = gate(), failed = gate(), recovered = gate();
     const errors: string[] = [];
     const handoffs: Array<{ at: number; ids: string[] }> = [];

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { MeshStore } from "../src/mesh/store.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 // smarty-dev#8742 / PR #841: the real path. A real Pi process in RPC mode loads the BUILT Fabric
 // (dist/index.js) and talks to a local stub anthropic-messages provider; no mocks of Pi or Fabric.
@@ -99,7 +100,7 @@ const run = async (mode: Mode) => {
     env: { PI_CODING_AGENT_DIR: agentDir, PI_FABRIC_AGENT_DIR: path.join(root, "exports"), PI_FABRIC_MESH_ROOT: meshRoot,
       PI_FABRIC_PROJECT_ROOT: project, PI_FABRIC_RUN_ROOT: path.join(root, "runs"), HERDR_PANE_ID: "", HERDR_SOCKET_PATH: "", PI_OFFLINE: "1" },
     args: ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--approve",
-      "--no-builtin-tools", "--thinking", "off", "--session-dir", path.join(root, "sessions"),
+      "--no-builtin-tools", "--thinking", "off", "--session-dir", createKeptTraceDirectory(`fabric-8742-${mode}`),
       ...(mode === "pi-no-retry" ? ["-e", noRetryFixture] : []), "-e", entry] });
   const events: RpcEvent[] = [];
   client.onEvent(event => { events.push(event as RpcEvent); });

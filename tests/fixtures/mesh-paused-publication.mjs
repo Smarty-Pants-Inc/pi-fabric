@@ -25,7 +25,7 @@ const pause = (resume) => {
   while (!fs.existsSync(go) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   if (!fs.existsSync(go)) throw new Error("Timed out awaiting owned fixture resume");
   const owner = fs.readFileSync(ownerPath, "utf8");
-  const inode = fs.statSync(lock).ino;
+  const inode = fs.statSync(lock, { bigint: true }).ino;
   if (phase === "rename") {
     const now = Date.now.bind(Date);
     Date.now = () => now() + 30_001; // the resumed waiter's deadline has elapsed
@@ -35,7 +35,7 @@ const pause = (resume) => {
   finally {
     // Windows keeps the opened owner canonical: resuming publishes its own receipt,
     // not a successor overwrite. The parent separately verifies live exclusion.
-    const changed = (!windowsOpened && fs.readFileSync(ownerPath, "utf8") !== owner) || fs.statSync(lock).ino !== inode || ran;
+    const changed = (!windowsOpened && fs.readFileSync(ownerPath, "utf8") !== owner) || fs.statSync(lock, { bigint: true }).ino !== inode || ran;
     write(resumed, "");
     if (changed) throw new Error("Paused writer overwrote or entered a live successor");
   }
@@ -63,8 +63,8 @@ const store = new MeshStore(root, 65536, 100, { lockTimeoutMs: 5000, ...(lockPro
 const result = await store.exclusive(() => {
   ran = true;
   if (windowsOpened) {
-    const directory = fs.lstatSync(lock);
-    write(entered, JSON.stringify({ owner: fs.readFileSync(ownerPath, "utf8"), dev: directory.dev, ino: directory.ino }));
+    const directory = fs.lstatSync(lock, { bigint: true });
+    write(entered, JSON.stringify({ owner: fs.readFileSync(ownerPath, "utf8"), dev: String(directory.dev), ino: String(directory.ino) }));
     const deadline = Date.now() + 10_000;
     while (!fs.existsSync(release) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     if (!fs.existsSync(release)) throw new Error("Timed out awaiting owned fixture release");

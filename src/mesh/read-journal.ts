@@ -150,8 +150,8 @@ export const journalBase = (state: JournalState, file: string, stamp: string | u
  * lock right after its append): every record for a later generation lies at or past it. */
 export const journalCursorOf = (root: string): JournalCursor | undefined => {
   try {
-    const stat = fs.statSync(journalPath(root));
-    return { inode: `${stat.dev}:${stat.ino}`, offset: stat.size };
+    const stat = fs.statSync(journalPath(root), { bigint: true });
+    return { inode: `${stat.dev}:${stat.ino}`, offset: Number(stat.size) };
   } catch (error) {
     // Absent: any journal created later holds only later records ("" follows it from 0).
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? { inode: "", offset: 0 } : undefined;
@@ -314,16 +314,17 @@ export const replayStateJournal = (root: string, base: JournalState, generation:
   try {
     if (!uuid(base.readGeneration) || base.readGeneration === generation || !canonicalHash) return undefined;
     fd = fs.openSync(journalPath(root), "r");
-    const stat = fs.fstatSync(fd);
+    const stat = fs.fstatSync(fd, { bigint: true });
     const inode = `${stat.dev}:${stat.ino}`;
-    if (stat.size > MAX_JOURNAL_BYTES) return undefined;
+    if (stat.size > BigInt(MAX_JOURNAL_BYTES)) return undefined;
+    const size = Number(stat.size);
     // Follow by offset from an anchored base (a canonical full read, this writer's commit or an
     // earlier verified replay): only appended bytes are read and each record's link is checked.
     // A rotated/absent cursor replays from the start and re-verifies the canonical payload once.
-    const followed = cursor !== undefined && (cursor.inode === inode ? cursor.offset <= stat.size : cursor.inode === "");
+    const followed = cursor !== undefined && (cursor.inode === inode ? cursor.offset <= size : cursor.inode === "");
     const offset = followed && cursor.inode === inode ? cursor.offset : 0;
-    if (offset === stat.size) return undefined; // nothing appended: the canonical read decides
-    const buffer = Buffer.allocUnsafe(stat.size - offset);
+    if (offset === size) return undefined; // nothing appended: the canonical read decides
+    const buffer = Buffer.allocUnsafe(size - offset);
     if (fs.readSync(fd, buffer, 0, buffer.length, offset) !== buffer.length) return undefined;
     const text = buffer.toString("utf8");
     if (!text.endsWith("\n")) return undefined;
@@ -387,8 +388,8 @@ export const replayStateJournal = (root: string, base: JournalState, generation:
     const checked = verify || !followed;
     if (checked && !verifyStateJournalEndpoint(root, endpoint)) return undefined;
     // The descriptor must still contain exactly the captured prefix (no in-place truncation).
-    const after = fs.fstatSync(fd);
-    if (after.ino !== stat.ino || after.size < stat.size) return undefined;
+    const after = fs.fstatSync(fd, { bigint: true });
+    if (after.dev !== stat.dev || after.ino !== stat.ino || after.size < stat.size) return undefined;
     // The captured journal can include a later writer's record. Advance only through the
     // endpoint actually replayed, so the next read cannot skip that unconsumed UTF-8 tail.
     return { state, cursor: { inode, offset: offset + consumed }, ...(checked ? {} : { pending: endpoint }) };

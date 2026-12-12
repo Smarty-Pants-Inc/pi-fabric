@@ -241,7 +241,7 @@ process.stdin.on("end", () => {
   // exceptional raw log beyond the byte-work limit only in this scenario.
   if (fixture.scenario === "pathological") fs.truncateSync(logFile, fixture.byteBound + 1);
   const bytes = fs.readFileSync(logFile);
-  fs.writeFileSync(fixture.receiptFile, JSON.stringify({ ino: fs.statSync(logFile).ino, bytes: bytes.length,
+  fs.writeFileSync(fixture.receiptFile, JSON.stringify({ ino: String(fs.statSync(logFile, { bigint: true }).ino), bytes: bytes.length,
     sha256: createHash("sha256").update(bytes).digest("hex") }));
   process.exit(0);
 });
@@ -269,12 +269,12 @@ process.stdin.on("end", () => {
         expect(clockReceipt.restored).toBe(true);
       }
       const file = path.join(runRoot, result.id, "events.jsonl");
-      const receipt = JSON.parse(fs.readFileSync(receiptFile, "utf8")) as { ino: number; bytes: number; sha256: string };
+      const receipt = JSON.parse(fs.readFileSync(receiptFile, "utf8")) as { ino: string; bytes: number; sha256: string };
       const bytes = fs.readFileSync(file);
       if (scenario === "pathological") {
         expect(result.compactionSkipped).toContain("MAX_TERMINAL_LOG_BYTES");
         expect(manager.listForUi()[0]?.compactionSkipped).toBe(result.compactionSkipped);
-        expect(fs.statSync(file).ino).toBe(receipt.ino);
+        expect(fs.statSync(file, { bigint: true }).ino).toBe(BigInt(receipt.ino));
         expect(receipt.bytes).toBe(MAX_TERMINAL_LOG_BYTES + 1);
         const originalPrefix = bytes.subarray(0, receipt.bytes);
         expect(originalPrefix.byteLength).toBe(receipt.bytes);
@@ -308,7 +308,7 @@ process.stdin.on("end", () => {
         expect(result.compactionSkipped).toBeUndefined();
         // Metadata-only raw ends have no body to compact. Each guarded result
         // remains once, with no canonical duplicate or generation to replace.
-        expect(fs.statSync(file).ino).toBe(receipt.ino);
+        expect(fs.statSync(file, { bigint: true }).ino).toBe(BigInt(receipt.ino));
         const originalPrefix = bytes.subarray(0, receipt.bytes);
         expect(originalPrefix.byteLength).toBe(receipt.bytes);
         expect(createHash("sha256").update(originalPrefix).digest("hex")).toBe(receipt.sha256);

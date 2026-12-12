@@ -35,7 +35,8 @@ const receipt = (root: string, key: string, suffix = ".json") =>
 const held = (root: string) => fs.existsSync(path.join(root, ".lock"));
 const sameFile = (fd: number, file: string): boolean => {
   try {
-    const opened = fs.fstatSync(fd), named = fs.statSync(file);
+    // NTFS file IDs exceed Number.MAX_SAFE_INTEGER; rounded IDs can alias unrelated receipts.
+    const opened = fs.fstatSync(fd, { bigint: true }), named = fs.statSync(file, { bigint: true });
     return opened.isFile() && opened.dev === named.dev && opened.ino === named.ino;
   } catch { return false; }
 };

@@ -222,7 +222,7 @@ const clearDeadCustodyLock = async (lock: string, readOwner: () => string | unde
   delete note.verdict; delete note.namespace; delete note.token; // describes the CURRENT holder only
   let pin: { unchanged(): boolean; close(): void } | undefined;
   try {
-    const stat = fs.lstatSync(lock);
+    const stat = fs.lstatSync(lock, { bigint: true });
     if (!stat.isDirectory()) return false;
     const owner = readOwner();
     const fields = owner?.split("\n") ?? [];
@@ -231,19 +231,19 @@ const clearDeadCustodyLock = async (lock: string, readOwner: () => string | unde
     if (hostQualified && (!pidText?.trim() || !Number.isSafeInteger(pid) || pid <= 0)) {
       // A concurrent release/replacement is not a corrupt receipt. Alarm only the same
       // canonical lock we actually observed, just as recovery fences the same inode/bytes.
-      const current = fs.lstatSync(lock);
+      const current = fs.lstatSync(lock, { bigint: true });
       if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino || readOwner() !== owner) return false;
       // Publication installs a complete owner, but releaseFenceLock unlinks (pinned) or
       // renames (unpinned) owner BEFORE canonical rmdir. Missing/empty owners get the
       // release grace; nonempty malformed PID bytes still refuse at once.
       // Use the rechecked mtime: the initial stat may predate the release's owner removal.
       if (owner === undefined || owner === "") {
-        if (Date.now() - current.mtimeMs <= CUSTODY_LOCK_STALE_MS) return false;
+        if (Date.now() - Number(current.mtimeNs) / 1e6 <= CUSTODY_LOCK_STALE_MS) return false;
         // Seal BEFORE rename: an empty .dead target could be replaced by a paused recoverer
         // detaching a live successor. wx never overwrites a successor's complete owner, and
         // release never removes this new empty owner. Both ownerless forms use the same fence.
         if (owner === undefined) fs.writeFileSync(path.join(lock, "owner"), "", { flag: "wx", mode: 0o600 });
-        const sealed = fs.lstatSync(lock);
+        const sealed = fs.lstatSync(lock, { bigint: true });
         if (!sealed.isDirectory() || sealed.dev !== stat.dev || sealed.ino !== stat.ino || readOwner() !== "") return false;
         fs.renameSync(lock, `${lock}.dead.${createHash("sha256").update(`${stat.dev}:${stat.ino}:`).digest("hex")}`);
         return true;
@@ -295,7 +295,7 @@ const clearDeadCustodyLock = async (lock: string, readOwner: () => string | unde
       // ESRCH on THIS machine plus old namespace/owner metadata, never expiry of a LIVE
       // holder. Do not compare incarnations or infer a reboot from missing evidence.
       const ownerStat = fs.lstatSync(path.join(lock, "owner"));
-      if (!ownerStat.isFile() || Date.now() - Math.max(stat.mtimeMs, ownerStat.mtimeMs) <= CUSTODY_LOCK_STALE_MS ||
+      if (!ownerStat.isFile() || Date.now() - Math.max(Number(stat.mtimeNs) / 1e6, ownerStat.mtimeMs) <= CUSTODY_LOCK_STALE_MS ||
         processAlive(pid)) return false;
     } else if (!previousBoot && processAlive(pid)) {
       // A live or unprobeable (EPERM) PID: recovered only when its native incarnation, read now, differs from the record's.
@@ -306,7 +306,7 @@ const clearDeadCustodyLock = async (lock: string, readOwner: () => string | unde
         : remaining > 0 ? await processIncarnation(pid, remaining).catch(() => undefined) : undefined;
       if (!actual || actual === recordedStart) return false;
     }
-    const current = fs.lstatSync(lock);
+    const current = fs.lstatSync(lock, { bigint: true });
     if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino || readOwner() !== owner) return false;
     // pi-fabric#923 round 5: the root checked as host-local must still be the root this path names, right now.
     if (pin && !pin.unchanged()) { note.verdict = "unproven"; note.namespace = recordNamespace ?? ""; note.token = token!; return false; }

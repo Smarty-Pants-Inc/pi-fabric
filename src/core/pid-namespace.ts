@@ -181,7 +181,8 @@ export const pinRoot = (root: string): RootPin => {
     local,
     unchanged: () => {
       try {
-        const held = fs.fstatSync(fd), named = fs.lstatSync(root, { throwIfNoEntry: false });
+        // Windows file IDs can exceed 2^53: Number stats can mistake a replacement for the pinned root.
+        const held = fs.fstatSync(fd, { bigint: true }), named = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
         return named !== undefined && named.isDirectory() && named.dev === held.dev && named.ino === held.ino;
       } catch { return false; }
     },

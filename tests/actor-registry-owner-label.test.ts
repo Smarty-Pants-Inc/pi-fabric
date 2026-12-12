@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActorRegistryStore } from "../src/actors/registry-store.js";
+import { wideFileIdentities } from "./helpers/wide-file-identities.js";
 
 // #4664: product removal is always recorded and emulated by a private rename.
 // No product rm/unlink/rmdir implementation is called, even for fixture paths.
@@ -75,6 +76,23 @@ afterEach(() => {
 });
 
 describe("actor registry owner attribution", () => {
+  it("retains distinct exact recovery fences when Number file IDs alias", async () => {
+    wideFileIdentities();
+    const f = setup();
+    const bytes = "dead-owner\n123456\n1\n";
+    vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("dead"), { code: "ESRCH" }); });
+    const fences: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      installOwner(f.lockPath, bytes);
+      const before = fs.lstatSync(f.lockPath, { bigint: true });
+      const fence = `${f.lockPath}.dead.${createHash("sha256").update(`${before.dev}:${before.ino}:${bytes}`).digest("hex")}`;
+      await expect(f.store.withLock(() => "acquired", 0, "wide-recovery")).resolves.toBe("acquired");
+      expect(fs.readFileSync(path.join(fence, "owner"), "utf8")).toBe(bytes);
+      expect(fs.lstatSync(fence, { bigint: true }).ino).toBe(before.ino);
+      fences.push(fence);
+    }
+    expect(new Set(fences).size).toBe(2);
+  });
   it("appends field5 without changing identity slots or the existing single owner write", async () => {
     const f = setup();
     const writes = ownerWrites();
@@ -228,7 +246,7 @@ describe("actor registry owner attribution", () => {
     const f = setup();
     const bytes = `previous\n123456\n${Date.now() - 30_001}\n${scenario.tail}`;
     installOwner(f.lockPath, bytes);
-    const before = fs.lstatSync(f.lockPath);
+    const before = fs.lstatSync(f.lockPath, { bigint: true });
     vi.spyOn(process, "kill").mockImplementation(() => {
       if (!scenario.alive || scenario.denied) throw Object.assign(new Error("probe"), { code: scenario.denied ? "EPERM" : "ESRCH" });
       return true;
@@ -250,7 +268,7 @@ describe("actor registry owner attribution", () => {
       const digest = createHash("sha256").update(`${before.dev}:${before.ino}:${bytes}`).digest("hex");
       const fence = `${f.lockPath}.dead.${digest}`;
       expect(fs.readFileSync(path.join(fence, "owner"), "utf8")).toBe(bytes);
-      expect(fs.lstatSync(fence).ino).toBe(before.ino);
+      expect(fs.lstatSync(fence, { bigint: true }).ino).toBe(before.ino);
       expect(f.removals).toEqual([f.lockPath]); // release only; recovery retains the old fence
     } else {
       await expect(f.store.withLock(operation, 0, "waiter")).rejects.toThrow("Timed out waiting for the Fabric actor registry lock");
@@ -258,7 +276,7 @@ describe("actor registry owner attribution", () => {
       expect(writes).toEqual([]);
       expect(f.removals).toEqual([]);
       expect(fs.readFileSync(f.ownerPath, "utf8")).toBe(bytes);
-      expect(fs.lstatSync(f.lockPath).ino).toBe(before.ino);
+      expect(fs.lstatSync(f.lockPath, { bigint: true }).ino).toBe(before.ino);
       if (scenario.tail === "" || scenario.tail === "\n0\n" || scenario.tail === "4241") {
         expect(f.procReads).not.toContain("/proc/123456/stat");
       }

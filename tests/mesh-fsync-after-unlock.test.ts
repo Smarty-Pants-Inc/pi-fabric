@@ -24,7 +24,8 @@ const receipt = (root: string, key: string, suffix = ".json") =>
   path.join(root, "event-receipts", createHash("sha256").update(key).digest("hex") + suffix);
 const sameFile = (fd: number, file: string): boolean => {
   try {
-    const opened = fs.fstatSync(fd), named = fs.statSync(file);
+    // Compare exact NTFS file IDs, not rounded Number stats that alias other files.
+    const opened = fs.fstatSync(fd, { bigint: true }), named = fs.statSync(file, { bigint: true });
     return opened.isFile() && opened.dev === named.dev && opened.ino === named.ino;
   } catch { return false; }
 };
@@ -507,7 +508,7 @@ describe("off-lock live barriers and locked receipt CAS (smarty-dev#6477 E1)", (
     const { packet, intentPath, committed } = await strandIntent(mesh, `intent-swap-before-unlink-${identical}`);
     const receiptPath = receipt(mesh.root, packet.dedupeKey);
     fs.writeFileSync(receiptPath, JSON.stringify(committed));
-    const originalIdentity = fs.lstatSync(intentPath);
+    const originalIdentity = fs.lstatSync(intentPath, { bigint: true });
     const intentBefore = fs.readFileSync(intentPath, "utf8");
     const foreignText = identical ? intentBefore : JSON.stringify({ ...JSON.parse(intentBefore), eventId: "foreign-intent" });
     const close = fs.closeSync.bind(fs);
@@ -531,7 +532,7 @@ describe("off-lock live barriers and locked receipt CAS (smarty-dev#6477 E1)", (
     expect(changed).toBe(true);
     expect(removedReplacement).toBe(false);
     expect(fs.readFileSync(intentPath, "utf8")).toBe(foreignText);
-    const retained = fs.lstatSync(intentPath);
+    const retained = fs.lstatSync(intentPath, { bigint: true });
     expect([retained.dev, retained.ino]).not.toEqual([originalIdentity.dev, originalIdentity.ino]);
     expect(JSON.parse(fs.readFileSync(receiptPath, "utf8"))).toEqual(committed);
     expect(mesh.read()).toEqual([committed]);

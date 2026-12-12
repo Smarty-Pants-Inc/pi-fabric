@@ -593,9 +593,11 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     expect(receipt.triggered).toBe(false);
     expect(receipt.reason).toBe("provider-backoff until 2026-10-11T08:01:00.000Z");
     expect(h.main.providerDeadState).toBeUndefined();
+    h.settleError();
     vi.advanceTimersByTime(60_000);
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]!.options.triggerTurn).toBe(true);
+    h.emit("agent_start", {});
     h.emit("turn_end", errorTurn("503 upstream connect error"));
     const second = h.main.deliverAgent({ from: from("b"), message: "again", delivery: "followUp" });
     expect(second.reason).toBe("provider-backoff until 2026-10-11T08:03:00.000Z");

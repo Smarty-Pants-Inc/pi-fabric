@@ -683,6 +683,7 @@ export class ResidentHost {
       return `${resolved.provider}/${resolved.id}`;
     };
     this.agents = new AgentManager(config.cwd, config.agents, {
+      inheritCallerWorkItem: false,
       workerPath: config.workerPath,
       fabricExtensionPath: config.fabricExtensionPath,
       piBinary: config.piBinary,
@@ -2952,6 +2953,7 @@ export class ResidentHost {
           command.request.forkSeed ||
           command.request.sessionFile ||
           command.request.actorId ||
+          command.request.actorOwnerSessionId !== undefined ||
           command.request.actorName ||
           command.request.meshRoot ||
           command.request.runnerSessionId ||
@@ -2962,10 +2964,15 @@ export class ResidentHost {
         if (command.runnerModule) await loadRunnerModule(command.runnerModule);
         // No executor fallback: revalidate the captured caller before the mutation fence.
         const caller = command.caller;
-        const returnAddress = assertResidentTaskCaller(caller,
-          caller && this.participants.get(caller.id, Date.now(), { fresh: true }), this.config.rootId);
+        const participant = caller && this.participants.get(caller.id, Date.now(), { fresh: true });
+        const returnAddress = assertResidentTaskCaller(caller, participant, this.config.rootId);
+        const parent = {
+          parentSession: participant?.sessionId ?? null,
+          parentRun: participant?.kind === "agent" ? participant.id : participant?.kind === "actor" ? participant.actorRun?.id ?? null : null,
+        };
         routerHandedOff = true;
-        const handle = await this.agents.spawn({ ...command.request, residency: "durable" }, undefined, undefined, commit, undefined, undefined, undefined, returnAddress, routerAdmission);
+        const handle = await this.agents.spawn({ ...command.request, residency: "durable" }, undefined, undefined, commit,
+          undefined, undefined, undefined, returnAddress, routerAdmission, undefined, parent);
         // spawn already validated the forwarded scope; record what the child received.
         const scope = launchScope(command.request.scope, command.request.inheritedScope);
         const runDirectory = this.agents.runDirectory(handle.id);

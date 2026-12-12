@@ -79,6 +79,8 @@ import type {
   FabricActorValidWhileSource,
 } from "./types.js";
 import { isFabricThinking, type FabricThinking } from "../thinking.js";
+import { readCallerWorkItem } from "../agents/child-env.js";
+import { parseWorkItem, readWorkItem } from "../agents/work-item.js";
 import { parseAgentNice } from "../agents/priority.js";
 import { resolveActorDeliveryPolicy } from "./delivery-policy.js";
 import { evaluateActorValidWhile, validateActorValidWhile } from "./predicate.js";
@@ -271,6 +273,7 @@ interface ManagedActor extends FabricActorBatching {
   routeClass?: "status-groom";
   /** Row of the host's model-policy class table for every activation. */
   policyClass?: string;
+  workItem?: string | null;
   protected?: boolean;
   tools?: string[];
   transport?: FabricAgentTransport;
@@ -1003,6 +1006,7 @@ export class ActorManager {
   #deadRoots: DeadRootCache | undefined;
   readonly #claimResidency: FabricParticipantResidency | undefined;
   readonly #rootId: string;
+  readonly #callerWorkItem = readCallerWorkItem();
   readonly #project: string | undefined;
   readonly #role: string | undefined;
   readonly #meshMonitor: ActorMeshMonitor;
@@ -1796,8 +1800,10 @@ export class ActorManager {
    */
   async create(
     request: FabricActorRequest,
-    { asRegistryOwner = false, beforeCommit, beforeMaterialize, checkActive, onCommit, supervisorOwner = this.identity, routerAdmission }: {
+    { asRegistryOwner = false, inheritWorkItem, beforeCommit, beforeMaterialize, checkActive, onCommit, supervisorOwner = this.identity, routerAdmission }: {
       asRegistryOwner?: boolean;
+      /** Forwarded or restored requests already carry the original item, if assigned. */
+      inheritWorkItem?: false;
       /** Native-only authenticated attribution, independent of supervisor/launch authority. */
       routerAdmission?: SpawnRouterAdmission;
       /** Host-only: verified resident creator, never request fields. */
@@ -1821,6 +1827,7 @@ export class ActorManager {
     let routerStartSettled = typeof routerDecisionId !== "string" || routerDecisionId.length === 0;
     let reservedName: string | undefined;
     try {
+    const workItem = parseWorkItem(request.workItem) ?? (!asRegistryOwner && inheritWorkItem !== false ? this.#callerWorkItem : null);
     this.#assertReleaseAdmission();
     this.#refreshOwnership();
     const registryOwnerCreate = asRegistryOwner && request.residency === "durable";
@@ -1973,6 +1980,7 @@ export class ActorManager {
       ...(request.thinking ? { thinking: request.thinking } : {}),
       ...(request.routeClass ? { routeClass: request.routeClass } : {}),
       ...(request.policyClass ? { policyClass: request.policyClass } : {}),
+      workItem,
       ...(typeof request.protected === "boolean" ? { protected: request.protected } : {}),
       ...(request.tools ? { tools: [...new Set(request.tools)] } : {}),
       ...(request.transport ? { transport: request.transport } : {}),
@@ -3593,6 +3601,7 @@ export class ActorManager {
       ...(actor.thinking ? { thinking: actor.thinking } : {}),
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
       ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
+      ...(actor.workItem ? { workItem: actor.workItem } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.tools ? { tools: [...actor.tools] } : {}),
       ...(actor.transport ? { transport: actor.transport } : {}),
@@ -7599,6 +7608,8 @@ export class ActorManager {
       ...(roleStamp ? { roleStamp } : {}),
     });
     if (!actorSelf) throw new Error(`Cannot prepare an invalid activation identity for Fabric actor ${actor.id}`);
+    const ownerSessionId = actor.rootId.startsWith("session:") ? actor.rootId.slice(8)
+      : actor.rootId === this.#rootId ? this.sessionId : undefined;
     return {
       ...(provenance ? { provenance } : {}),
       // smarty-dev#8935: a restored activation may already have run to completion before a restart.
@@ -7618,6 +7629,8 @@ export class ActorManager {
       actorSelf,
       ...(actor.routeClass !== undefined ? { routeClass: actor.routeClass } : {}),
       ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
+      ...(actor.workItem ? { workItem: actor.workItem } : {}),
+      ...(ownerSessionId ? { actorOwnerSessionId: ownerSessionId } : {}),
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.principalScope ? { inheritedScope: actor.principalScope } : {}),
       ...(capabilityRequirements
@@ -10005,6 +10018,7 @@ export class ActorManager {
       },
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
       ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
+      workItem: actor.workItem ?? null,
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(actor.tools ? { tools: actor.tools } : {}),
       ...(actor.transport ? { transport: actor.transport } : {}),
@@ -10615,6 +10629,7 @@ export class ActorManager {
         } } : {}),
         ...(typeof record.routeClass === "string" ? { routeClass: record.routeClass as "status-groom" } : {}),
         ...(typeof record.policyClass === "string" && record.policyClass ? { policyClass: record.policyClass } : {}),
+        workItem: readWorkItem(record.workItem),
         ...(typeof record.protected === "boolean" ? { protected: record.protected } : {}),
         ...(Array.isArray(record.tools)
           ? { tools: record.tools.filter((tool): tool is string => typeof tool === "string") }
@@ -11810,6 +11825,7 @@ export class ActorManager {
       residency: actor.residency,
       ...(actor.routeClass ? { routeClass: actor.routeClass } : {}),
       ...(actor.policyClass ? { policyClass: actor.policyClass } : {}),
+      workItem: actor.workItem ?? null,
       ...(typeof actor.protected === "boolean" ? { protected: actor.protected } : {}),
       ...(effective.model ? { model: effective.model } : {}),
       ...(effective.modelReason !== undefined ? { modelReason: effective.modelReason } : {}),

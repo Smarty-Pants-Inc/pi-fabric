@@ -40,7 +40,7 @@ export interface MainDrainActors {
   drainWorker(id: string): { runId: string; pid: number; startTime: string | undefined } | null | undefined;
   stop(id: string, beforeCommit: ((id: string) => void) | undefined, wait: boolean, path: "actors.stop", options: { explicit: true }): Promise<unknown>;
   drainSpec?(id: string): Record<string, unknown>;
-  create?(request: FabricActorRequest): Promise<{ id: string }>;
+  create?(request: FabricActorRequest, options?: { inheritWorkItem?: false }): Promise<{ id: string }>;
   setModel?(id: string, model: string | undefined, scope: "session", beforeCommit: undefined, modelReason?: string): Promise<unknown>;
   setThinking?(id: string, thinking: FabricThinking | undefined, scope: "session"): Promise<unknown>;
 }
@@ -348,7 +348,7 @@ export class MainDrainControl {
           const original = rows.find(row => row.id === entry.id);
           if (!original || original.status !== "stopped" || (request.phase !== "drain-restore" &&
             !(await this.#workerGone(entry.id, Date.now())))) throw new Error("ACTOR_STOP_UNPROVEN");
-          const created = await actors.create(actorRestoreRequest(entry.spec));
+          const created = await actors.create(actorRestoreRequest(entry.spec), { inheritWorkItem: false });
           active = actors.listOwned().find(row => row.id === created.id && row.rootId === this.host.rootId && row.status !== "stopped");
           if (!active) throw new Error("ACTOR_CREATE_UNPROVEN");
         }

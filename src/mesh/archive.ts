@@ -6,6 +6,7 @@ import path from "node:path";
 import { MeshSnapshotRetriesExhaustedError, writeFileAtomic } from "../core/atomic-write.js";
 import type { MeshEvent } from "./store.js";
 import type { IndexDirectoryBarrier } from "./receipt-namespace.js";
+import type { MarkFencePhase } from "./sqlite-holds.js";
 
 /**
  * The durable fleet log (smarty-dev#754, Paul's decision 2): every event of a mesh root as plain
@@ -340,7 +341,8 @@ export class MeshArchive {
    * Archives a publish's event before it goes live: records where it goes, writes the whole
    * line and syncs it. On any failure it cuts the line back out and throws.
    */
-  begin(entry: MeshArchiveEntry, syncIndexDirectory?: IndexDirectoryBarrier): MeshArchivePending {
+  begin(entry: MeshArchiveEntry, syncIndexDirectory?: IndexDirectoryBarrier, mark?: MarkFencePhase): MeshArchivePending {
+    mark?.("archive-prepare");
     this.#requireRoot();
     const relative = this.#fileFor(entry.event, this.#headDay());
     const absolute = path.join(this.dir, relative);
@@ -364,16 +366,18 @@ export class MeshArchive {
       // The ONE durable barrier of an ordinary publish (smarty-dev#8305): the event's archive
       // bytes are on disk before it can go live. HEAD, PENDING, the digest checkpoint and an
       // unkeyed index are advisory metadata: losing them cannot erase the segment's event.
+      mark?.("archive-segment-sync");
       fs.fdatasyncSync(descriptor);
+      mark?.("archive-index");
       // A keyed index replaces a durable `absent` reservation: it is an intent-recovery fence
       // and stays durable, after the bytes it names. Nothing resolves an unkeyed index.
       this.#writeIndex(entry.event.sequence, { sequence: entry.event.sequence, id: entry.event.id, file: relative, offset: pending.size, length: bytes.length, ...(entry.event.dedupeKey ? { committed: false } : {}) }, entry.event.dedupeKey !== undefined, syncIndexDirectory);
       // Rare: a new segment's (and day's) name must be durable before its event goes live.
-      if (fresh) this.#syncDays(relative);
+      if (fresh) { mark?.("archive-new-segment-dirs"); this.#syncDays(relative); }
     } catch (error) {
       if (descriptor !== undefined) fs.closeSync(descriptor);
       descriptor = undefined;
-      if (pending) this.#cutBack(pending);
+      if (pending) { mark?.("archive-cutback"); this.#cutBack(pending); }
       throw error;
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
@@ -382,7 +386,8 @@ export class MeshArchive {
   }
 
   /** The event is live: it is committed. Moves the head and seals any closed day. */
-  commit(pending: MeshArchivePending, sealClosedDays = true): void {
+  commit(pending: MeshArchivePending, sealClosedDays = true, mark?: MarkFencePhase): void {
+    mark?.("archive-finalize");
     // Advisory checkpoint of bytes begin() already synced: plain. A lost or stale one is a
     // valid prefix (rebuilt in slices); every truncation path saves its checkpoint durably.
     if (pending.digestAfter) this.#saveDigest(pending.file, pending.digestAfter, fs.statSync(path.join(this.dir, pending.file)), false);
@@ -400,7 +405,7 @@ export class MeshArchive {
     // namespace ops to every archived publish, and a refused marker would need new commit semantics.
     fs.rmSync(path.join(this.dir, "PENDING.json"), { force: true });
     this.#writeHead({ sequence: pending.sequence, id: pending.id, file: pending.file });
-    if (sealClosedDays) this.#sealClosedDays(pending.file);
+    if (sealClosedDays) this.#sealClosedDays(pending.file, mark);
   }
 
   /** A direct live anchor (or a synced reboot promotion) proves publication, not just append. */
@@ -1215,7 +1220,8 @@ export class MeshArchive {
 
   // Every day before the current one is closed. Sealed days form a prefix, because days are
   // sealed oldest first, so the scan back stops at the first sealed day.
-  #sealClosedDays(currentFile: string): void {
+  #sealClosedDays(currentFile: string, mark?: MarkFencePhase): void {
+    mark?.("archive-calendar");
     const current = currentFile.split("/").slice(0, 3).join("/");
     const unsealed: string[] = [];
     for (const day of this.#days().reverse()) {
@@ -1224,6 +1230,7 @@ export class MeshArchive {
       unsealed.unshift(day);
     }
     const budget = { bytes: ARCHIVE_DIGEST_SLICE_BYTES };
+    if (unsealed.length) mark?.("archive-seal");
     for (const day of unsealed) {
       if (!this.#seal(day, budget)) break; // Preserve the sealed-prefix invariant.
     }

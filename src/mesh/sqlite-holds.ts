@@ -9,6 +9,21 @@ const MAX_LINE_BYTES = 32 * 1024;
 
 /** Fixed caller classes only: never identities, paths, SQL text or bound values. */
 export type SqliteBatchHoldTag = "outbox:fence" | "outbox:recover" | "outbox:retire" | "shadow:mirror";
+
+export const BRIDGE_NOTIFICATION_FENCE_OPERATION = "bridge-notification-fence";
+const KEYED_GROUP_COMMIT_OPERATION = "keyed-group-commit";
+const FENCE_PHASES = ["owner-proof", "append-admit", "event-prepare", "receipt-capacity", "resident-wake",
+  "sequence-reserve", "absent-index", "receipt-intent", "outbox-intent", "archive-prepare",
+  "archive-segment-sync", "archive-index", "archive-new-segment-dirs", "live-append", "archive-cutback",
+  "outbox-schedule", "archive-finalize", "archive-calendar", "archive-seal",
+  "group-admit", "group-anchor-dir-sync", "group-live-offset", "group-intent-dir-sync", "group-live-sync",
+  "group-receipt", "group-receipt-dir-sync", "group-intent-unlink", "group-unlink-dir-sync", "group-compact"] as const;
+type FencePhase = typeof FENCE_PHASES[number];
+// Separate, fixed slots so neither dynamic SQL signatures nor application phases can evict each other.
+const TOTAL_PHASES = MAX_PHASES + FENCE_PHASES.length;
+/** End the previous application phase and start this one. Fixed labels, never payload fields. */
+export type MarkFencePhase = (phase: FencePhase) => void;
+export type StateFenceCallback<T> = (mark?: MarkFencePhase) => T;
 export interface SqliteHoldPhase { tag: string; count: number; totalMs: number; changes: number; errors: number }
 export interface SqliteHoldLine {
   v: 1;
@@ -176,6 +191,48 @@ export const sqliteHoldContext = (db: SqliteConnection, tag: string, waitStarted
   if (recorder) { recorder.tag = tag; recorder.waitStarted = waitStarted; }
 };
 
+/** Only called by a notification fence after BEGIN. Reuse the recorder's threshold, size/rotation
+ * cap and deferred writer. app:* wall-time phases partition the callback and may contain SQL
+ * already measured in statement phases; they are not additive with those statement timings.
+ */
+export function withSqliteFencePhases<T>(db: SqliteConnection, operation: StateFenceCallback<T>): T {
+  const recorder = recorders.get(db);
+  return recorder?.active ? withFencePhases(recorder, operation) : operation();
+}
+
+/** Same bounded phase recorder and deferred sink as the notification fence, but this custody is
+ * only the mesh `.lock`. Wrap its synchronous work, never open a SQLite transaction for metrics.
+ * `close` ends the sample; a group has individual publication outcomes, not a single COMMIT. */
+export function createKeyedGroupHoldTiming(root: string): <T>(waitStarted: number, operation: StateFenceCallback<T>) => T {
+  const threshold = thresholdOf();
+  if (threshold === 0) return (_waitStarted, operation) => operation();
+  const now = () => performance.now();
+  const recorder = new HoldRecorder(root, KEYED_GROUP_COMMIT_OPERATION, threshold, now, appendSqliteHold);
+  return (waitStarted, operation) => {
+    recorder.begin(now(), waitStarted);
+    try { return withFencePhases(recorder, operation); }
+    finally {
+      try { recorder.end("close", now()); } catch { /* diagnostics only */ }
+    }
+  };
+}
+
+function withFencePhases<T>(recorder: HoldRecorder, operation: StateFenceCallback<T>): T {
+  let previous: FencePhase | undefined;
+  let started = 0;
+  const mark = (next?: FencePhase): void => {
+    try {
+      if (!recorder.active) return;
+      const now = recorder.now();
+      if (previous !== undefined) recorder.noteApp(previous, now - started);
+      previous = next;
+      started = now;
+    } catch { /* Diagnostics must not change admission or publication. */ }
+  };
+  try { return operation(mark); }
+  finally { mark(); }
+}
+
 class HoldRecorder {
   active = false;
   tag: string;
@@ -185,9 +242,10 @@ class HoldRecorder {
   commitMs = 0;
   rollbackMs = 0;
   private epoch = 0;
-  private readonly seen = new Float64Array(MAX_PHASES);
-  private readonly counts = new Float64Array(MAX_PHASES);
-  private readonly totals = new Float64Array(MAX_PHASES);
+  private appEpoch = 0;
+  private readonly seen = new Float64Array(TOTAL_PHASES);
+  private readonly counts = new Float64Array(TOTAL_PHASES);
+  private readonly totals = new Float64Array(TOTAL_PHASES);
   private readonly changes = new Float64Array(MAX_PHASES);
   private readonly errors = new Float64Array(MAX_PHASES);
   private readonly tags = ["other"];
@@ -233,19 +291,42 @@ class HoldRecorder {
     this.changes[id]! += changes;
     if (error) this.errors[id]!++;
   }
+  noteApp(phase: FencePhase, elapsed: number): void {
+    const index = FENCE_PHASES.indexOf(phase);
+    if (index < 0) return;
+    const id = MAX_PHASES + index;
+    this.appEpoch = this.epoch;
+    if (this.seen[id] === this.epoch) {
+      this.counts[id]!++;
+      this.totals[id]! += elapsed;
+    } else {
+      this.seen[id] = this.epoch;
+      this.counts[id] = 1;
+      this.totals[id] = elapsed;
+    }
+  }
   end(outcome: SqliteHoldLine["outcome"], at: number): void {
     const holdMs = at - this.acquired;
     this.active = false;
     const tag = this.tag;
     this.tag = this.defaultTag;
     this.waitStarted = Number.NaN;
-    if (holdMs <= this.threshold) return;
-    // The only per-hold object/array construction and I/O is below this threshold guard.
+    const threshold = tag === BRIDGE_NOTIFICATION_FENCE_OPERATION || tag === KEYED_GROUP_COMMIT_OPERATION
+      ? Math.max(DEFAULT_SQLITE_HOLD_MS, this.threshold) : this.threshold;
+    if (holdMs <= threshold) return;
+    // Per-hold output construction and I/O stay below this threshold guard.
     try {
       const phases: SqliteHoldPhase[] = [];
       for (let id = 0; id < this.tags.length; id++) {
         if (this.seen[id] === this.epoch) phases.push({ tag: this.tags[id]!, count: this.counts[id]!,
           totalMs: this.totals[id]!, changes: this.changes[id]!, errors: this.errors[id]! });
+      }
+      if (this.appEpoch === this.epoch) {
+        for (let i = 0; i < FENCE_PHASES.length; i++) {
+          const id = MAX_PHASES + i;
+          if (this.seen[id] === this.epoch) phases.push({ tag: "app:" + FENCE_PHASES[i]!, count: this.counts[id]!,
+            totalMs: this.totals[id]!, changes: 0, errors: 0 });
+        }
       }
       const line: SqliteHoldLine = { v: 1, at: new Date().toISOString(), tag, pid: process.pid,
         release: "unknown", bridge: bridgeProcess, waitMs: this.waitMs, holdMs,

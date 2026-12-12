@@ -97,6 +97,61 @@ const fixture = async (archived = false) => {
     : side.publish(events[0]!, [sender.id]).then(result => [result]);
   return { root, hub, far, side, bridge, sender, event, publish, archiveDir };
 };
+it("attributes a slow held ingress archive sync and emits only after the mesh lock is free", async () => {
+  // Even when other tags use a lower threshold, the notification probe has a 2s floor.
+  vi.stubEnv("PI_FABRIC_SQLITE_HOLD_MS", "0.000001");
+  try {
+    const f = await fixture(true);
+    const archive = new MeshArchive(f.archiveDir, f.root);
+    const metrics = path.join(f.root, "metrics", "sqlite-holds.jsonl");
+    const text = () => fs.existsSync(metrics) ? fs.readFileSync(metrics, "utf8") : "";
+    const observations: boolean[] = [];
+    const write = fs.writeSync.bind(fs);
+    vi.spyOn(fs, "writeSync").mockImplementation((...args: Parameters<typeof fs.writeSync>) => {
+      const data = args[1];
+      if (Buffer.isBuffer(data) && data.includes('"tag":"bridge-notification-fence"')) {
+        observations.push(fs.existsSync(path.join(f.root, ".lock")));
+      }
+      return Reflect.apply(write, fs, args) as number;
+    });
+    await f.publish([f.event("control-phase-event")], false);
+    expect(text()).not.toContain('"tag":"bridge-notification-fence"');
+    let stalls = 0;
+    const clock = new Int32Array(new SharedArrayBuffer(4));
+    const sync = fs.fdatasyncSync.bind(fs);
+    vi.spyOn(fs, "fdatasyncSync").mockImplementation(fd => {
+      // Delay only the segment named in the real pending marker, then run the real syscall.
+      const pending = archive.pending();
+      if (pending && sameFile(fd, path.join(f.archiveDir, pending.file))) {
+        stalls++;
+        Atomics.wait(clock, 0, 0, 2100);
+      }
+      sync(fd);
+    });
+    await f.publish([f.event("slow-phase-event")], false);
+    expect(stalls).toBe(1);
+    const events = liveEvents(f.root).filter(event => event.topic === "fabric.control.ack");
+    expect(events.map(event => event.text)).toEqual(["control-phase-event", "slow-phase-event"]);
+    for (const event of events) {
+      expect(archive.lookup(event.sequence)).toEqual(event);
+      expect(event.dedupeKey).toBeTruthy();
+      expect(JSON.parse(fs.readFileSync(receiptPath(f.root, event.dedupeKey!), "utf8"))).toEqual(event);
+      expect(fs.existsSync(receiptPath(f.root, event.dedupeKey!, ".pending.json"))).toBe(false);
+    }
+    const rows = text().trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
+      .filter(row => row.tag === "bridge-notification-fence");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: "rollback", commitMs: 0, phases: expect.arrayContaining([
+      expect.objectContaining({ tag: "app:owner-proof", count: 1 }),
+      expect.objectContaining({ tag: "app:archive-segment-sync", count: 1 }),
+      expect.objectContaining({ tag: "app:archive-calendar", count: 1 }),
+    ]) });
+    expect(rows[0].phases.find((p: { tag: string }) => p.tag === "app:archive-segment-sync").totalMs).toBeGreaterThanOrEqual(2100);
+    expect(text()).not.toMatch(/control-phase-event|slow-phase-event/);
+    expect(observations).toEqual([false]);
+  } finally { vi.unstubAllEnvs(); }
+}, 15_000);
+
 // A separate real MeshLock owns .lock across an explicitly bounded test gate. The
 // product under test still uses only synchronous sections. No owner files are forged.
 const canonicalHolder = (root: string) => {

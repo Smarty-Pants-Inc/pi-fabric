@@ -577,7 +577,7 @@ export class MainAgentController implements FabricMainAgentTarget {
   #providerFailures = 0;
   #providerRetryAt = 0;
   #providerRateLimited = false;
-  #providerFromCompaction = false;
+  #providerConnectionHold = false;
   // One early peer wake per failure streak, not one retry per arrived message.
   #providerPeerWakeUsed = false;
   // Deduplicate the two settlement notifications. A failed turn previews the backoff
@@ -862,6 +862,8 @@ export class MainAgentController implements FabricMainAgentTarget {
     };
     // Retry required owner authority at the next delivery, even without a durable delivery id.
     this.#retryPendingHalt();
+    // Dispose can invalidate the context before any wake timer notices. Journal only, as during reload.
+    if (!this.#reloading) this.#contextRetired();
     // Only a launch-bound project/org Main's new peer control envelope gets one run; halt stays latched.
     // Replays return above; producer/backlog delivery and sender diagnostics grant no wake.
     const peerSteerWake = this.#halted && this.peerSteerResume && !this.#peerSteerInFlight && request.delivery === "steer" && request.triggerTurn !== false &&
@@ -870,7 +872,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       admittedCauses?.length === 1 && admittedCauses[0]!.cause === "steer" &&
       admittedCauses[0]!.topic === "fabric.control.command" &&
       admittedCauses[0]!.from.id === sender.id && admittedCauses[0]!.from.kind === "main" &&
-      !this.#reloading && this.#bindingsLive && this.#context !== undefined && extensionContextLive(this.#context) &&
+      !this.#reloading && this.#bindingsLive && this.#context !== undefined &&
       this.#context.isIdle() && (this.#context as { isSettling?: () => boolean }).isSettling?.() === false &&
       !this.#context.signal?.aborted && !promptPending(this.#context) && !this.#haltIndexUnknown &&
       !this.#providerHeld() && !this.#providerAttemptInFlight;
@@ -879,13 +881,6 @@ export class MainAgentController implements FabricMainAgentTarget {
     const triggerTurn = (request.triggerTurn ?? true) && (peerSteerWake || !this.#halted);
     const operatorHalted = this.#halted && !peerSteerWake;
     if (operatorHalted) item.deliveryReason = "operator-halt";
-    const providerHeld = triggerTurn && request.delivery !== "nextTurn" &&
-      !this.#context?.signal?.aborted && (this.#providerHeld() || this.#providerAttemptInFlight ||
-        (this.#providerFailed && this.#context && (promptPending(this.#context) || !this.#context.isIdle())));
-    if (providerHeld && request.delivery === "steer") {
-      item.deliverAs = request.delivery;
-      item.triggerTurn = true;
-    }
     if (this.#reloading) {
       if (!this.#journal) throw new Error("Main has no follow-up journal open; retry after reload");
       item.deliverAs = request.delivery;
@@ -894,6 +889,13 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#held.push(item);
       try { this.#save(deliveryId !== undefined ? { commandId: deliveryId, messageId: item.id } : undefined); } catch (error) { this.#held.pop(); throw error; }
       return { queued: true, messageId: item.id, routed: "main", triggered: false, ...this.queueDepth(item.from.id) };
+    }
+    const providerHeld = triggerTurn && request.delivery !== "nextTurn" &&
+      !this.#context?.signal?.aborted && (this.#providerHeld() || this.#providerAttemptInFlight ||
+        (this.#providerFailed && this.#context && (promptPending(this.#context) || !this.#context.isIdle())));
+    if (providerHeld && request.delivery === "steer") {
+      item.deliverAs = request.delivery;
+      item.triggerTurn = true;
     }
     if (request.priority === "interrupt" && triggerTurn && this.#context &&
       (this.#interrupts.size > 0 || (!this.#interruptUsedThisTurn && !this.#context.signal?.aborted && !this.#context.isIdle() && this.#tools.size > 0))) {
@@ -936,12 +938,13 @@ export class MainAgentController implements FabricMainAgentTarget {
       }
       if (providerHeld) {
         this.#scheduleProviderWake();
-        // Only a newly admitted, actionable delivery may advance a settled hold. Native retries,
-        // compaction/preflight, hard provider limits and provider-dead incidents keep their gates.
+        // Only a newly admitted, actionable delivery may advance a settled connection hold.
+        // Owner stops, native retries, compaction/preflight and protected provider limits keep their gates.
         const ctx = this.#context;
-        if (request.source !== "fabric-host" && this.#providerBackoffActive() && !this.#providerRateLimited && !this.#providerDead &&
-          !this.#providerFromCompaction && !this.#providerPeerWakeUsed && !this.#providerAttemptInFlight && this.#providerFailureRecorded && !this.#providerTurnFailed &&
-          !this.#suspended && !this.#operation && ctx && extensionContextLive(ctx) && ctx.isIdle() && !promptPending(ctx) &&
+        if (request.source !== "fabric-host" && this.#providerConnectionHold && this.#providerBackoffActive() &&
+          !this.#halted && !this.#providerRateLimited && !this.#providerDead && !this.#providerPeerWakeUsed &&
+          !this.#providerAttemptInFlight && this.#providerFailureRecorded && !this.#providerTurnFailed &&
+          !this.#suspended && !this.#operation && ctx && extensionContextLive(ctx) && !ctx.signal?.aborted && ctx.isIdle() && !promptPending(ctx) &&
           (ctx as { isSettling?: () => boolean }).isSettling?.() !== true) {
           this.#providerPeerWakeUsed = true;
           this.#providerRetryAt = 0;
@@ -2186,7 +2189,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         const delay = failure?.backoff === "connection" ? CONNECTION_BACKOFF_MS
           : Math.min(PROVIDER_BACKOFF_BASE_MS * 2 ** (failures - 1), 30 * PROVIDER_BACKOFF_BASE_MS);
         this.#providerRateLimited = failure?.backoff === "rate-limit" || failure?.retryAfterMs !== undefined || rateLimitedUntil !== 0;
-        this.#providerFromCompaction = stage === "compaction";
+        this.#providerConnectionHold = stage === "turn" && failure?.backoff === "connection";
         this.#providerRetryAt = Math.max(rateLimitedUntil, now + Math.max(delay, failure?.retryAfterMs ?? 0));
       }
       if (stage !== "turn") {
@@ -2217,6 +2220,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     }
     this.#providerRetryAt = 0;
     this.#providerRateLimited = false;
+    this.#providerConnectionHold = false;
     this.#providerFailureRecorded = false;
     this.#providerTurnFailed = false;
     this.#stopProviderWake();
@@ -2238,6 +2242,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#providerFailed = this.#providerDead !== undefined;
     this.#providerRetryAt = 0;
     this.#providerRateLimited = false;
+    this.#providerConnectionHold = false;
     this.#providerTurnFailed = false;
     this.#providerFailureRecorded = this.#providerDead !== undefined;
     this.#providerReleaseUntil = undefined;

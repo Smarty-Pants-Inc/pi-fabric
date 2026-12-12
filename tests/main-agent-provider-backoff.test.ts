@@ -60,7 +60,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each(["Connection error.", "503 upstream ECONNRESET"])("#25134 spends one early peer wake per failure streak: %s", error => {
+  it.each(["Connection error.", "read ECONNRESET"])("#25134 spends one early peer wake per failure streak: %s", error => {
     const { fail, main, sent, emit } = setup(flushMs);
     const peer = (deliveryId: string, delivery: "followUp" | "steer" = "followUp") =>
       main.deliverAgent({ from, message: "new work", delivery, deliveryId });
@@ -68,7 +68,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(peer("first")).toMatchObject({ triggered: true });
     expect(peer("first")).toMatchObject({ duplicate: true, triggered: false });
     fail(error); // The early attempt failed; a different delivery cannot erase the next hold.
-    const delay = error.startsWith("503") ? 120_000 : 30_000;
+    const delay = 30_000;
     expect(peer("second", "steer")).toMatchObject({ triggered: false,
       reason: `provider-backoff until ${new Date(Date.now() + delay).toISOString()}` });
     vi.advanceTimersByTime(delay - 1);
@@ -79,6 +79,25 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     fail(error);
     expect(peer("third", "steer")).toMatchObject({ triggered: true });
     expect(sent).toHaveLength(3);
+  });
+
+  it("keeps HTTP 503 on its full backoff even when the error text names a connection fault", () => {
+    const { fail, main, sent, emit } = setup(flushMs);
+    const peer = (deliveryId: string, delivery: "followUp" | "steer") =>
+      main.deliverAgent({ from, message: "new work", delivery, deliveryId });
+    for (const [id, delivery, delay] of [["first", "followUp", 60_000], ["second", "steer", 120_000],
+      ["after recovery", "steer", 60_000]] as const) {
+      if (id === "after recovery") emit("turn_end", { message: { stopReason: "stop" } });
+      fail("503 upstream ECONNRESET");
+      const before = sent.length;
+      expect(peer(id, delivery)).toMatchObject({ triggered: false,
+        reason: `provider-backoff until ${new Date(Date.now() + delay).toISOString()}` });
+      expect(peer(id, delivery)).toMatchObject({ duplicate: true, triggered: false });
+      vi.advanceTimersByTime(delay - 1);
+      expect(sent).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(sent).toHaveLength(before + 1);
+    }
   });
 
   it.each(["followUp", "steer"] as const)("holds a %s inside backoff, journals it and releases once at expiry", delivery => {

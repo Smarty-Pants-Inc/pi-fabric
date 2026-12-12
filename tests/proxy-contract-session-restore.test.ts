@@ -1,4 +1,10 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import { diagnostics } from "../src/core/diagnostics.js";
+import { SessionEntryCursor } from "../src/core/preview.js";
 import {
   PROXY_CONTRACT_CUSTOM_TYPE,
   ProxyContractLedger,
@@ -14,6 +20,47 @@ type Entry = {
 };
 
 describe("proxy contract session restore", () => {
+  it("resumes the same branch as Pi after a torn append joins two JSONL records", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fabric-torn-journal-"));
+    const warn = vi.spyOn(diagnostics, "warn").mockImplementation(() => {});
+    try {
+      const file = join(dir, "session.jsonl");
+      const timestamp = new Date(0).toISOString();
+      const header = { type: "session", version: 3, id: "torn-journal-test", timestamp, cwd: dir };
+      const receipt = (id: string, parentId: string | null, name: string) => JSON.stringify({
+        type: "custom_message", id, parentId, timestamp, customType: PROXY_CONTRACT_CUSTOM_TYPE,
+        content: "Synthetic reminder", display: false, details: { names: [name] },
+      });
+      const earlier = receipt("earlier", null, "earlier_only");
+      const torn = receipt("interrupted", "earlier", "interrupted_only").slice(0, -5);
+      const missing = receipt("missing", "interrupted", "missing_only");
+      const survivor = receipt("survivor", "missing", "survivor_only");
+      const sibling = receipt("sibling", "earlier", "sibling_only");
+      const tip = receipt("tip", "survivor", "tip_only");
+      const journal = [JSON.stringify(header), earlier, torn + missing, survivor, sibling, tip, ""].join("\n");
+      writeFileSync(file, journal);
+
+      const manager = SessionManager.open(file);
+      const branch = manager.getBranch();
+      expect(branch.map(entry => entry.id)).toEqual(["survivor", "tip"]);
+      expect(manager.getEntry("missing")).toBeUndefined();
+      const ledger = new ProxyContractLedger();
+      ledger.restoreFromSessionManager(manager);
+      expect(ledger.take(["earlier_only", "interrupted_only", "missing_only", "survivor_only", "sibling_only", "tip_only"]))
+        .toEqual(["earlier_only", "interrupted_only", "missing_only", "sibling_only"]);
+
+      const cursor = new SessionEntryCursor();
+      expect(cursor.reset(manager, 8)).toEqual({ entries: branch, reset: true, leafId: "tip" });
+      expect(cursor.read(manager)).toEqual({ entries: [], reset: false, leafId: "tip" });
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledExactlyOnceWith("src/core/preview.ts",
+        "[pi-fabric] active session torn-journal-test journal line 3: missing parent missing; using Pi's surviving branch from journal line 4"));
+      expect(readFileSync(file, "utf8")).toBe(journal);
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("restores the active ledger from a large history without requesting a full branch", () => {
     const entries: Entry[] = [];
     const byId = new Map<string, Entry>();

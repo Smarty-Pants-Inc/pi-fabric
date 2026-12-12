@@ -9,6 +9,7 @@ import { StoreBridgeSide } from "../src/mesh/bridge.js";
 import { EventLog } from "../src/mesh/event-log.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
 import { prepareReceiptNamespace, receiptDirectoryBarrier } from "../src/mesh/receipt-namespace.js";
+import { createCrashEvidenceDirectory } from "./helpers/crash-evidence.js";
 
 // Independent acceptance checks for #14179. Keep reason: data safety + real bridge/SQL trust boundary.
 // Counts are successful real OS barriers, not spy invocations. Only explicitly faulted calls do not forward.
@@ -219,12 +220,15 @@ describe.skipIf(process.platform === "win32")("#14179 created-parent durability 
     console.log("FSYNC_FRESH_ORDER " + JSON.stringify(success.events));
   });
 
+  let crashTraces: string | undefined;
   it("actual SIGKILL after mkdir, fresh-process restart: existence never discharges an owed external-parent barrier", async () => {
     const root = scratch();
+    crashTraces ??= createCrashEvidenceDirectory("fsync-created-parent", "PI_TEST_FSYNC_CREATED_PARENT_CRASH_EVIDENCE");
+    const traceFile = path.join(fs.mkdtempSync(path.join(crashTraces, "after-mkdir-")), "crash-cut.json");
     const fixturePath = path.resolve("tests/fixtures/fsync-created-parent-crash.ts");
-    const run = async (mode: string) => {
-      // No detached/setsid: the child remains in the outer smarty-reap process group.
-      const child = spawn(process.execPath, [fixturePath, mode, root], { stdio: ["ignore", "pipe", "pipe"] });
+    const run = async (mode: "crash" | "restart") => {
+      // No detached/setsid: the child remains in the outer process group.
+      const child = spawn(process.execPath, [fixturePath, mode, root, traceFile], { stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "", stderr = "";
       child.stdout.on("data", bytes => { stdout += String(bytes); });
       child.stderr.on("data", bytes => { stderr += String(bytes); });
@@ -236,11 +240,11 @@ describe.skipIf(process.platform === "win32")("#14179 created-parent durability 
       try { return { ...await closed, stdout, stderr, pid: child.pid }; }
       finally { clearTimeout(deadline); }
     };
-    // Process death alone does not emulate power loss. Pair the surviving entry/readback
-    // with actual forwarded parent barriers, a fault refusal, and strict before-ack ordering.
+    // Process death alone does not emulate power loss. Check the surviving entry and readback
+    // alongside actual forwarded parent barriers, a fault refusal, and strict before-ack ordering.
     const crashed = await run("crash");
     expect(crashed, crashed.stderr).toMatchObject({ code: null, signal: "SIGKILL" });
-    const trace = JSON.parse(fs.readFileSync(path.join(root, "crash-cut.json"), "utf8"));
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
     expect(trace).toMatchObject({ created: true, barriers: 0, fileUses: 0, cut: "after-mkdir-before-link-barrier" });
     if (process.platform === "linux") {
       const stat = fs.readFileSync("/proc/self/stat", "utf8");

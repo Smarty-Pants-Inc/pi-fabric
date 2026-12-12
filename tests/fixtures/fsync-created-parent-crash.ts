@@ -2,8 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createJiti } from "jiti";
-const [mode, root] = process.argv.slice(2);
-if (!root || !path.isAbsolute(root) || !["crash", "restart"].includes(mode ?? "")) throw new Error("invalid fixture arguments");
+const [mode, root, traceFile] = process.argv.slice(2);
+if (!root || !path.isAbsolute(root) || !traceFile || !path.isAbsolute(traceFile) ||
+  (mode !== "crash" && mode !== "restart")) throw new Error("invalid fixture arguments");
 const jiti = createJiti(import.meta.url, { tryNative: false });
 const { writeFileAtomic } = await jiti.import<typeof import("../../src/core/atomic-write.js")>(path.resolve("src/core/atomic-write.ts"));
 const leaf = path.join(root, "unprepared", "leaf"), target = path.join(leaf, "entry");
@@ -32,8 +33,8 @@ if (mode === "crash") {
     const result = mkdir(directory, options as fs.MakeDirectoryOptions & { recursive: true });
     if (String(directory) === leaf) {
       // Actual recursive mkdir returned. No production link barrier or file open has happened.
-      // Trace writes are fixture evidence only; do not fsync the unprepared chain accidentally.
-      fs.writeFileSync(path.join(root, "crash-cut.json"), JSON.stringify({ created: fs.statSync(leaf).isDirectory(),
+      // The trace lives outside scratch and must not fsync the unprepared chain.
+      fs.writeFileSync(traceFile, JSON.stringify({ created: fs.statSync(leaf).isDirectory(),
         barriers, fileUses, processGroup, cut: "after-mkdir-before-link-barrier" }));
       process.kill(process.pid, "SIGKILL");
       throw new Error("SIGKILL unexpectedly returned");

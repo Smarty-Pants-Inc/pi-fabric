@@ -587,7 +587,8 @@ export class MainAgentController implements FabricMainAgentTarget {
   #providerWake: ReturnType<typeof setTimeout> | undefined;
   #providerReleaseUntil: number | undefined;
   // Never place a second native continuation beyond a retry whose outcome is still unknown.
-  #providerAttemptInFlight = false;
+  #providerAttempt: { phase: "starting"; items: readonly HeldAgentMessage[] } | { phase: "running" } | undefined;
+  get #providerAttemptInFlight(): boolean { return this.#providerAttempt !== undefined; }
   // smarty-dev#8742: a non-retryable provider error is never backoff. recovering waits for idle,
   // compacting runs ctx.compact once, probation allows one attempt, alarmed holds until owner
   // input or a successful turn. One alarm per incident.
@@ -863,7 +864,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     // Retry required owner authority at the next delivery, even without a durable delivery id.
     this.#retryPendingHalt();
     // Dispose can invalidate the context before any wake timer notices. Journal only, as during reload.
-    if (!this.#reloading) this.#contextRetired();
+    if (!this.#reloading && !this.#contextRetired()) this.#checkProviderAdmission();
     // Only a launch-bound project/org Main's new peer control envelope gets one run; halt stays latched.
     // Replays return above; producer/backlog delivery and sender diagnostics grant no wake.
     const peerSteerWake = this.#halted && this.peerSteerResume && !this.#peerSteerInFlight && request.delivery === "steer" && request.triggerTurn !== false &&
@@ -1722,7 +1723,16 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (this.#providerDead && !this.#halted) this.#armProviderDeadTimer();
     };
     on("agent_before_settle", (event, ctx) => settleGate(event, ctx));
-    on("agent_settled", (event, ctx) => settleGate(event, ctx, true));
+    on("agent_settled", (event, ctx) => {
+      settleGate(event, ctx, true);
+      // Success and classified failure already consumed the attempt. Cancellation, refusal
+      // and a retry veto end it too, but neither earn a new early wake nor retry the context.
+      // Never settle a new handoff deferred by Pi until these handlers finish.
+      if (this.#providerAttempt?.phase === "running") {
+        this.#recoverProvider(false);
+        if (!(flushMs > 0) && !this.#interrupts.size) this.#release(false);
+      }
+    });
     let interruptedSettle = false;
     on("agent_settled", (_event, ctx) => {
       this.#context = ctx;
@@ -1800,6 +1810,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (this.#providerRateLimited) this.#scheduleProviderWake();
     });
     on("agent_start", (_event, ctx) => {
+      if (this.#providerAttempt?.phase === "starting") this.#providerAttempt = { phase: "running" };
       resetPrincipalDiagnosticTurn(this.pi, ctx);
       // The HOLD-induced restart belongs to the interrupted turn, not a fresh abort budget.
       if (!this.#interruptResume) this.#interruptUsedThisTurn = false;
@@ -2161,6 +2172,34 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#operation = undefined;
   }
 
+  // pi.sendMessage returns void: a pre-start rejection is reported to the SDK's error
+  // listener, not to the extension, and has no settle. Reconcile at the next admission,
+  // never on elapsed time. Once agent_start fired, only the run's own boundaries count.
+  #checkProviderAdmission(): void {
+    const ctx = this.#context as (ExtensionContext & { isSettling?: () => boolean }) | undefined;
+    const attempt = this.#providerAttempt;
+    if (attempt?.phase !== "starting" || !ctx || !this.#bindingsLive || ctx.signal ||
+      !ctx.isIdle() || ctx.isSettling?.() || promptPending(ctx) || ctx.hasPendingMessages?.() !== false) return;
+    // Only this handoff failed. Other sent items (notably nextTurn) may still belong
+    // to Pi. As in #reconcile, even a memory-only entry rules out a second send.
+    const delivered = this.#refreshDelivered(true);
+    const seen = this.#inMemory();
+    const rejected = attempt.items.filter(item => this.#sent.includes(item) && !delivered.has(item.id) &&
+      !seen.has(item.id) && this.#nativeItem(item).status === "none");
+    if (rejected.length) {
+      for (const item of rejected) {
+        this.#sent.splice(this.#sent.indexOf(item), 1);
+        delete item.handed;
+      }
+      this.#held.unshift(...rejected);
+      this.#trySave();
+    }
+    this.#recoverProvider(false);
+    // Restore the originals as context in both drain modes. Only the new admission
+    // can trigger a turn, subject to the usual owner and delivery policy.
+    if (rejected.length) this.#release(false);
+  }
+
   /** Coordinate the one-shot recovery hook with the inbox's protected retry window. */
   providerRetryHold(): { until: number; hasWake: boolean } | undefined {
     if (!this.#providerRateLimited || !this.#providerFailed || this.#providerDead) return undefined;
@@ -2176,7 +2215,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#providerDead?.phase === "alarmed") return;
     // A retryable failure (even after a non-retryable incident's compaction) is backoff again.
     this.#clearProviderDead();
-    this.#providerAttemptInFlight = false;
+    this.#providerAttempt = undefined;
     this.#stopProviderWake();
     if (stage !== "settle" || !this.#providerFailureRecorded) {
       // Hold immediately, but native retries may emit several turn_end/agent_start events
@@ -2207,7 +2246,7 @@ export class MainAgentController implements FabricMainAgentTarget {
   #recoverProvider(resetFailures = true): void {
     const changed = this.#providerSnapshot() !== undefined;
     this.#clearProviderDead();
-    this.#providerAttemptInFlight = false;
+    this.#providerAttempt = undefined;
     this.#providerFailed = false;
     // Only a successful turn (not owner input) resets the unclassified-failure count.
     if (resetFailures) {
@@ -2238,7 +2277,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         this.#raiseProviderDead("compaction-failed");
       }
     }
-    this.#providerAttemptInFlight = this.#providerDead?.attemptStarted === true;
+    this.#providerAttempt = this.#providerDead?.phase === "probation" && this.#providerDead.attemptStarted ? { phase: "running" } : undefined;
     this.#providerFailed = this.#providerDead !== undefined;
     this.#providerRetryAt = 0;
     this.#providerRateLimited = false;
@@ -2327,7 +2366,7 @@ export class MainAgentController implements FabricMainAgentTarget {
    */
   #recordNonRetryable(failure: ProviderErrorClass, context = this.#context): void {
     this.#providerTurnFailed = false;
-    this.#providerAttemptInFlight = false;
+    this.#providerAttempt = undefined;
     this.#stopProviderWake();
     const dead = this.#providerDead;
     const fields = {
@@ -2477,7 +2516,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       return;
     }
     // Nothing held: the failed turn itself is the work. Continue it once, as #4012's retry does.
-    this.#providerAttemptInFlight = true;
+    this.#providerAttempt = { phase: "starting", items: [] };
     if (this.#providerDead) this.#providerDead.attemptStarted = true;
     this.#providerStateDirty = true;
     this.#trySave(true);
@@ -2488,7 +2527,6 @@ export class MainAgentController implements FabricMainAgentTarget {
       }, { deliverAs: "followUp", triggerTurn: true });
       this.#stopProviderDeadDeadline();
     } catch {
-      this.#providerAttemptInFlight = false;
       this.#raiseProviderDead("failed-after-compaction");
     }
   }
@@ -2510,7 +2548,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#providerStateDirty = true;
     this.#trySave(true);
     if (this.#unclassifiedFailures < UNCLASSIFIED_PROVIDER_DEAD_AFTER) return false;
-    this.#providerAttemptInFlight = false;
+    this.#providerAttempt = undefined;
     this.#stopProviderWake();
     this.#providerDead = { kind: "unclassified", error: "unclassified", failures: this.#unclassifiedFailures,
       since: this.#unclassifiedSince, phase: "alarmed", alarmed: this.#unclassifiedAlarmed };
@@ -2531,7 +2569,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#stopProviderDeadDeadline();
     dead.phase = "alarmed";
     this.#providerTurnFailed = false;
-    this.#providerAttemptInFlight = false;
+    this.#providerAttempt = undefined;
     this.#providerFailed = true;
     this.#providerRetryAt = 0;
     this.#stopProviderWake();
@@ -2636,12 +2674,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       // Pi immediately consumes queued followUps even after an error. Keep every later
       // batch in Fabric until this attempt succeeds or records its next failure deadline.
       const attempt = singleWake && wake && deliverAs !== "nextTurn";
-      if (attempt) this.#providerAttemptInFlight = true;
-      if (!this.#handOver(count, deliverAs, wake, false)) {
-        if (attempt) this.#providerAttemptInFlight = false;
-        return;
-      }
-      if (attempt) return;
+      if (!this.#handOver(count, deliverAs, wake, false) || attempt) return;
     }
   }
 
@@ -2698,7 +2731,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     const provenance = this.#provenance(first);
     const options = { deliverAs, triggerTurn };
     const triggered = !triggerTurn || deliverAs === "nextTurn" ? false : this.#context?.isIdle();
-    this.pi.sendMessage(
+    const nativeMessage =
       fabricWakeMessage(this.pi, {
         customType: "pi-fabric-agent-message",
         content: [
@@ -2722,19 +2755,22 @@ export class MainAgentController implements FabricMainAgentTarget {
         (!item.provenance || item.unattributedOnReplay === true)
         ? [{ cause: "unattributed" as const }]
         : item.wakeCauses ?? [item.wakeCause ?? mainWakeCause(item.from, item.source, delivery,
-          item.admissionTopic, item.admissionKey ?? item.deliveryId)])),
-      provenance ? fabricProvenanceOptions(this.pi, options, provenance) : options,
-    );
-    // A fresh delivery can win the deadline without going through #releaseQueue. It is
-    // still the one retry attempt; later peer wakes must wait for its actual outcome.
-    if (triggerTurn && deliverAs !== "nextTurn" && this.#providerFailed) {
-      this.#providerAttemptInFlight = true;
-      if (this.#providerDead) {
-        this.#providerDead.attemptStarted = true;
-        this.#stopProviderDeadDeadline();
-        this.#providerStateDirty = true;
-        this.#trySave(true);
-      }
+          item.admissionTopic, item.admissionKey ?? item.deliveryId)]));
+    // Both a fresh delivery winning the deadline and a released batch reserve the one
+    // attempt here, before Pi can synchronously emit agent_start.
+    const attempt = triggerTurn && deliverAs !== "nextTurn" && this.#providerFailed;
+    if (attempt) this.#providerAttempt = { phase: "starting", items };
+    try {
+      this.pi.sendMessage(nativeMessage, provenance ? fabricProvenanceOptions(this.pi, options, provenance) : options);
+    } catch (error) {
+      if (attempt) this.#providerAttempt = undefined;
+      throw error;
+    }
+    if (attempt && this.#providerDead) {
+      this.#providerDead.attemptStarted = true;
+      this.#stopProviderDeadDeadline();
+      this.#providerStateDirty = true;
+      this.#trySave(true);
     }
     // Observe a busy handoff even if no later delivery or settle event arrives to arm
     // the waiter. The queued payload itself remains exclusively in Pi's custody.

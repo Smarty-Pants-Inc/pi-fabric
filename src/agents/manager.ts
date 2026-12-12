@@ -135,12 +135,15 @@ import {
   checkWritePolicyRequest,
   childMeshTransportEnvironment,
   readAgentLineage,
+  readCallerWorkItem,
+  lineageAttribution,
   readWritePolicy,
   requestsWritePolicy,
   resolveChildWritePolicy,
   type FabricAgentLineage,
   type FabricWritePolicy,
 } from "./child-env.js";
+import { parseWorkItem, runAttribution, type RunAttribution } from "./work-item.js";
 import { launchScope, normalizeScope } from "../scope.js";
 import type { FabricCompactionBudget } from "../compaction/hook.js";
 import {
@@ -1416,6 +1419,7 @@ const failedRecord = (
     ...(managed.actorId ? { actorId: managed.actorId } : {}),
     ...(managed.actorName ? { actorName: managed.actorName } : {}),
     ...(managed.spawner ? { spawner: managed.spawner } : {}),
+    ...managed.launch.attribution,
     ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
     ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
     ...(managed.transport.attachCommand ? { attachCommand: managed.transport.attachCommand } : {}),
@@ -1508,6 +1512,7 @@ export class AgentManager {
   readonly #identityId: string | undefined;
   readonly #taskReturnAddressArguments: string[];
   readonly #spawnerSessionId: string | undefined;
+  readonly #callerWorkItem: string | null;
   readonly #transports: Map<FabricAgentTransport, AgentTransportAdapter>;
   readonly #onBackgroundComplete: ((result: AgentRunResult, admittedRecipient?: CompletionRecipient) => void) | undefined;
   readonly #onResultConsumed: ((id: string) => void) | undefined;
@@ -1658,6 +1663,8 @@ export class AgentManager {
       identityId?: string;
       /** Immediate caller's Pi session, distinct from the inherited root Fabric session. */
       spawnerSessionId?: string;
+      /** A resident executor has no caller-local launch item. */
+      inheritCallerWorkItem?: false;
       /** This caller's sender name for its children's X-Smarty-Spawner (smarty-dev#6207). */
       spawnerName?: () => string | undefined;
       retention?: FabricRetentionConfig;
@@ -1769,6 +1776,7 @@ export class AgentManager {
     // not change the owning Main that an actor discovers or steers during its turn.
     this.#spawner = resolveAgentSpawner(this.#identityId, this.#mainAgentId);
     this.#spawnerSessionId = options.spawnerSessionId ?? process.env.PI_SESSION_ID;
+    this.#callerWorkItem = options.inheritCallerWorkItem === false ? null : readCallerWorkItem(this.#parentLineage);
     this.#taskReturnAddressArguments = taskReturnAddressArguments(
       this.#spawner?.id,
       this.#spawnerSessionId ?? this.#fabricSessionId,
@@ -2417,7 +2425,7 @@ export class AgentManager {
    * beforeCommit is a separate resident-host mutation fence, checked after model preparation.
    * callerReturnAddress is a validated resident caller snapshot, never a task request field.
    */
-  spawn(request: AgentRunRequest, signal?: AbortSignal, authorize?: () => boolean, beforeCommit?: (id: string) => void, onOutputPrincipalDowngrade?: () => void, onLaunched?: (handle: AgentHandleInfo) => void, preparation?: AgentLaunchPreparationOptions, callerReturnAddress?: TaskReturnAddress, routerAdmission?: SpawnRouterAdmission, onActorRunLost?: () => boolean): Promise<AgentHandleInfo> {
+  spawn(request: AgentRunRequest, signal?: AbortSignal, authorize?: () => boolean, beforeCommit?: (id: string) => void, onOutputPrincipalDowngrade?: () => void, onLaunched?: (handle: AgentHandleInfo) => void, preparation?: AgentLaunchPreparationOptions, callerReturnAddress?: TaskReturnAddress, routerAdmission?: SpawnRouterAdmission, onActorRunLost?: () => boolean, residentParent?: Pick<RunAttribution, "parentSession" | "parentRun">): Promise<AgentHandleInfo> {
     // Only a native argument may carry caller authority. Task-supplied fields are ignored.
     routerAdmission = routerAdmission && { ...routerAdmission,
       targetRootId: this.#mainAgentId ?? routerAdmission.targetRootId,
@@ -2442,9 +2450,18 @@ export class AgentManager {
     const routerStart = { settled: typeof routerDecisionId !== "string" || routerDecisionId.length === 0, admission: routerAdmission };
     const pending = (async () => {
       try {
+        const actorActivation = request.actorId !== undefined;
+        const parent = residentParent ?? (actorActivation
+          ? { parentSession: request.actorOwnerSessionId || null, parentRun: null }
+          : { parentSession: this.#sessionId?.() || this.#spawnerSessionId || null,
+            parentRun: this.#parentLineage?.runId || this.#spawner?.runId || null });
+        const attribution: RunAttribution = {
+          ...parent,
+          workItem: parseWorkItem(request.workItem) ?? (actorActivation ? null : this.#callerWorkItem),
+        };
         while (this.#releasePaused && !probe) await this.#waitForRelease(signal);
         if (this.#closing) throw new Error("Fabric agent manager is closing");
-        return await this.#spawn(request, signal, authorize, beforeCommit, onOutputPrincipalDowngrade, onLaunched, preparation, returnAddress, routerStart, onActorRunLost);
+        return await this.#spawn(request, attribution, signal, authorize, beforeCommit, onOutputPrincipalDowngrade, onLaunched, preparation, returnAddress, routerStart, onActorRunLost);
       } catch (error) {
         if (!routerStart.settled) {
           routerStart.settled = true;
@@ -2739,7 +2756,7 @@ export class AgentManager {
     return true;
   }
 
-  async #spawn(request: AgentRunRequest & AgentModelSelection, signal?: AbortSignal, authorize?: () => boolean, beforeCommit?: (id: string) => void, onOutputPrincipalDowngrade?: () => void, onLaunched?: (handle: AgentHandleInfo) => void, preparation?: AgentLaunchPreparationOptions, callerReturnAddress?: TaskReturnAddress, routerStart?: { settled: boolean; admission?: SpawnRouterAdmission | undefined }, onActorRunLost?: () => boolean): Promise<AgentHandleInfo> {
+  async #spawn(request: AgentRunRequest & AgentModelSelection, attribution: RunAttribution, signal?: AbortSignal, authorize?: () => boolean, beforeCommit?: (id: string) => void, onOutputPrincipalDowngrade?: () => void, onLaunched?: (handle: AgentHandleInfo) => void, preparation?: AgentLaunchPreparationOptions, callerReturnAddress?: TaskReturnAddress, routerStart?: { settled: boolean; admission?: SpawnRouterAdmission | undefined }, onActorRunLost?: () => boolean): Promise<AgentHandleInfo> {
     if (!this.config.enabled) throw new Error("Agents are disabled in Fabric configuration");
     if (this.#currentDepth >= this.config.maxDepth) {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
@@ -3255,13 +3272,12 @@ export class AgentManager {
             "Retained write policy is metadata for native write/edit in alpha, not enforced confinement; mode is rechecked on each call. Shell policy and OS restrictions remain independent.", writePolicy);
         }
         const onWritePolicyDisposition = writePolicyDispositionAudit(logFile, id, runner, writePolicy);
-        const parentSessionId = this.#sessionId?.();
-        const parentRunId = this.#parentLineage?.runId ?? (this.#currentDepth > 0 ? process.env.PI_FABRIC_PARENT_RUN : undefined);
         const lineage: FabricAgentLineage = {
           version: 1,
-          rootSessionId: this.#parentLineage?.rootSessionId ?? this.#fabricSessionId ?? parentSessionId ?? "",
-          ...(parentSessionId ? { parentSessionId } : {}),
-          ...(parentRunId ? { parentRunId } : {}),
+          rootSessionId: this.#parentLineage?.rootSessionId ?? this.#fabricSessionId ?? this.#sessionId?.() ?? "",
+          ...(attribution.parentSession ? { parentSessionId: attribution.parentSession } : {}),
+          ...(attribution.parentRun ? { parentRunId: attribution.parentRun } : {}),
+          workItem: attribution.workItem,
           runId: id,
           depth: this.#currentDepth + 1,
           childIndex: this.#childIndex++,
@@ -3426,7 +3442,7 @@ export class AgentManager {
           // This is the allocated admission, not a launched-worker receipt. Gate
           // runner adapters too: an external adapter must not launch before KV.
           await this.#publishTaskBeforeLaunch({
-            ...runRoute, id, name, task: request.task, ...prompt, status: "queued",
+            ...runRoute, ...attribution, id, name, task: request.task, ...prompt, status: "queued",
             runner, transport: hostedAdapter ? "hosted" : adapter.kind, cwd: agentCwd,
             residency, recursive, startedAt: now, updatedAt: now,
             turns: 0, toolCalls: 0, text: "",
@@ -3649,6 +3665,7 @@ export class AgentManager {
           cwd: agentCwd,
           workerPath: runnerLaunch.workerPath,
           workerArguments: [...runnerLaunch.workerArguments],
+          attribution,
           // Apply mesh credentials first, then replace inherited actor identity with
           // this exact activation tuple (or clear it for non-actor children).
           childEnvironment,
@@ -3939,6 +3956,7 @@ export class AgentManager {
     }
     const enqueued = this.#enqueue({
       ...createRunRouteMetadata({ ...routeFacts, runner, transport: request.transport ?? this.config.transport }),
+      ...attribution,
       id, name, status: "queued", runner, transport: request.transport ?? this.config.transport,
       cwd: selectedCwd, residency, recursive: request.recursive === true,
       ...(timeoutNote ? { timeoutNote } : {}),
@@ -4290,6 +4308,7 @@ export class AgentManager {
         if ((!fs.existsSync(path.join(directory, "status.json")) ||
             (readRecord(path.join(directory, "status.json")) as AgentRunRecord & { queuedArchiveCommitted?: boolean } | undefined)?.queuedArchiveCommitted) && !runTreeRemovalVeto(directory)) {
           writeJsonAtomic(path.join(directory, "status.json"), { id: queued.info.id, status: queued.terminal.status, queuedArchiveCommitted: true,
+            ...runAttribution(queued.terminal),
             startedAt: queued.terminal.startedAt, updatedAt: queued.terminal.updatedAt, finishedAt: queued.terminal.finishedAt }, { durable: true });
           // Custody moves synchronously; a refusal keeps the committed source collectible later.
           void this.#removeRunTree(directory, queued.info.id).catch(() => undefined);
@@ -4334,6 +4353,7 @@ export class AgentManager {
     const now = Date.now();
     const timeoutNote = ignoredTimeoutNote(this.config.timeoutMs, launch.request.timeoutMs);
     const record: AgentRunRecord = {
+      ...lineageAttribution(context.lineage),
       id: context.id,
       name: context.name,
       task: context.task,
@@ -4446,7 +4466,7 @@ export class AgentManager {
       runDirectory: hosted.context.runDirectory,
       transport: hosted.handle,
       adapter: HOSTED_TRANSPORT,
-      launch: { id: record.id, name: record.name, cwd: record.cwd, workerPath: "", workerArguments: [] },
+      launch: { id: record.id, name: record.name, cwd: record.cwd, workerPath: "", workerArguments: [], attribution: runAttribution(record) },
       startupAttempts: 1,
       ...createAgentLifecycle<AgentRunResult>(options.release),
       abortSignal: options.signal,
@@ -4523,6 +4543,7 @@ export class AgentManager {
         const { currentTool: _tool, blockedOn: _blocked, sleeping: _sleeping, ...rest } = record;
         writeRecord(statusFile, {
           ...rest,
+          ...runAttribution(record),
           status: "failed",
           error: refusal!,
           outcome: "indeterminate",
@@ -4541,7 +4562,7 @@ export class AgentManager {
           logFile: path.join(runDirectory, "events.jsonl"),
           stateFile: path.join(runDirectory, HOSTED_STATE_FILE),
         },
-        record,
+        { ...record, ...runAttribution(record) },
         this.#hostedHooks(() => managed),
       );
       managed = this.#adoptHosted(hosted, { release: () => {}, recovered: true });
@@ -5486,6 +5507,7 @@ export class AgentManager {
       const statusFile = path.join(directory, "status.json");
       // Publish BEFORE dropping any full in-memory result. A failed save throws,
       // leaving the old index/result intact and the caller's archive unconsumed.
+      // Republish the exact archive, including absent attribution on legacy runs.
       writeJsonAtomic(statusFile, result, { space: 2, durable: true });
       // A restored archive is a new publication, not a replacement for any
       // original or restored generation still authenticated by another manager.
@@ -7864,6 +7886,7 @@ export class AgentManager {
 
   #settle(managed: ManagedAgent, result: AgentRunResult): void {
     if (managed.settled) return;
+    Object.assign(result, managed.launch.attribution);
     this.#fenceNativeTerminalAdmission(managed, result);
     if (managed.worktreeResult) result.worktreeResult = managed.worktreeResult;
     // Every terminal path (including explicit stop and lost transport) gets a
@@ -8691,6 +8714,7 @@ export class AgentManager {
     const thinking = managed.latestRecord?.thinking ?? managed.thinking;
     const info: AgentHandleInfo = {
       ...managed.runRoute,
+      ...managed.launch.attribution,
       ...(managed.timeoutNote ? { timeoutNote: managed.timeoutNote } : {}),
       ...((managed.modelPolicyWarnings?.length || managed.transport.warnings?.length)
         ? { warnings: [...new Set([...(managed.modelPolicyWarnings ?? []), ...(managed.transport.warnings ?? [])])] }
@@ -8791,6 +8815,7 @@ export class AgentManager {
     const runnerSessionId = record.runnerSessionId ?? managed.runnerSessionId;
     return {
       ...safeRecord,
+      ...managed.launch.attribution,
       ...(managed.timeoutNote ? { timeoutNote: managed.timeoutNote } : {}),
       ...(managed.finalAnswer ? { finalAnswerReceipt: { id: managed.finalAnswer.id, recordedAt: managed.finalAnswer.recordedAt } } : {}),
       ...managed.runRoute,

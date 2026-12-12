@@ -453,6 +453,8 @@ export interface FabricActorRequest extends FabricActorBatching {
   routeClass?: "status-groom";
   /** Row of the host's model-policy class table for every activation; fixed at creation. */
   policyClass?: string;
+  /** GitHub issue or pull request URL; omitted inherits at creation. */
+  workItem?: string;
   /** Trusted review/security/audit/needs-security-pass snapshot, never prompt-inferred. */
   protected?: boolean;
   tools?: string[];
@@ -576,6 +578,8 @@ export interface FabricActorInfo extends FabricActorBatching {
   thinking?: FabricThinking;
   routeClass?: "status-groom";
   policyClass?: string;
+  /** Accounting item fixed at creation. */
+  workItem?: string | null;
   protected?: boolean;
   /** Owner-resolved live/last activation pin, distinct from this reader's overlay and project defaults. */
   resolvedBinding?: FabricActorRunBinding;

@@ -1,3 +1,4 @@
+import type { RunAttribution } from "./work-item.js";
 import type { ModelRouteDecision } from "./model-route.js";
 import type { ModelClassAdmission } from "./model-class-policy.js";
 import type { FabricTurnProvenance } from "../fabric-provenance.js";
@@ -99,6 +100,10 @@ export interface AgentSpawner {
 }
 
 export interface AgentRunRequest {
+  /** Exact GitHub issue or pull request URL. Omitted inherits the caller's item. */
+  workItem?: string;
+  /** Host-only: registered owner of a callerless actor activation. */
+  actorOwnerSessionId?: string;
   /** Host-only: the actor queue item this run serves (smarty-dev#8935 recovery of an ENODEV-unconfirmed run). */
   activationId?: string;
   /** Explicit history class; routing still requires a separately prepared decision. */
@@ -249,7 +254,7 @@ export interface AgentTimeoutIgnoredNote {
   minimumTimeoutMs: number;
 }
 
-export interface AgentRunRecord {
+export interface AgentRunRecord extends Partial<RunAttribution> {
   /** A tiny explicit shortening was ignored to protect real work. */
   timeoutNote?: AgentTimeoutIgnoredNote;
   /** Manager-owned durable stop or teardown intent, distinct from worker checkpoints.
@@ -420,7 +425,7 @@ export interface AgentPresenceInfo extends Pick<AgentRunRecord,
   "turns" | "toolCalls" | "usage" | "currentTool" |
   "placementRunId" | "placementKind" | "placementHost" | "expectedSeconds"> {}
 
-export interface AgentHandleInfo {
+export interface AgentHandleInfo extends Partial<RunAttribution> {
   /** Presentation-only result read failure; never changes the lifecycle status or supplies a result. */
   error?: string;
   /** A tiny explicit shortening was ignored to protect real work. */
@@ -613,6 +618,8 @@ export interface AgentTransportLaunch {
   placementAdmission?: AgentPlacementAdmission;
   /** Report the default policy's actual local/remote launch boundary once; host-owned audit only. */
   onWritePolicyDisposition?: (disposition: "local" | "remote") => void;
+  /** Host accounting snapshot, distinct from the island broker's launch inputs. */
+  attribution?: RunAttribution;
   /** Trusted spawn facts needed by the island broker intent. */
   parentSession?: string;
   complexity?: AgentRunRequest["complexity"];

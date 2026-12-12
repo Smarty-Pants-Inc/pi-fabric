@@ -65,14 +65,17 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
       env: { HOME: dir, USERPROFILE: dir, XDG_RUNTIME_DIR: dir, PATH: process.env.PATH,
         SystemRoot: process.env.SystemRoot, FIXTURE_STAGE_DIR: dir },
     });
-    readline.createInterface({ input: child.stderr! }).on("line", line => {
+    const stderr = child.stderr!;
+    let stderrTail = "";
+    stderr.setEncoding("utf8").on("data", (chunk: string) => { stderrTail = (stderrTail + chunk).slice(-4096); });
+    readline.createInterface({ input: stderr }).on("line", line => {
       const stageAt = line.indexOf("fixture-stage ");
       if (stageAt >= 0) stages.push(JSON.parse(line.slice(stageAt + "fixture-stage ".length)) as Stamp);
       print(`${Date.now()} ${name}: ${line}`);
     });
     const done = new Promise<void>(resolve => { child.once("close", () => resolve()); });
     children.push({ child, done });
-    return child;
+    return { child, stderrTail: () => stderrTail.trimEnd() };
   };
   const until = async <T>(what: string, probe: () => T | undefined | false, ms = 12_000): Promise<T> => {
     const deadline = Date.now() + ms;
@@ -98,8 +101,14 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
   const gate = arm === "traffic" ? "traffic-publish" : "mirror-file-write";
   const found = (stage: string) => stages.find(row => row.stage === stage);
   try {
-    start("native-writer", [dir]);
-    await until("native writer seed", () => exists("writer-ready"));
+    const writer = start("native-writer", [dir]);
+    try {
+      await until("native writer seed", () => exists("writer-ready"));
+    } catch (cause) {
+      const progress = stages.filter(row => row.stage.startsWith("writer-seed:")).at(-1);
+      throw new Error(`Native writer did not reach writer-ready: exit=${writer.child.exitCode}, signal=${writer.child.signalCode}; ` +
+        `last seed step=${progress?.stage ?? "(none)"}\nstderr tail:\n${writer.stderrTail() || "(empty)"}`, { cause });
+    }
     expect(fs.existsSync(path.join(hub, "state.db"))).toBe(true);
     expect(fs.existsSync(path.join(spoke, "state.json"))).toBe(true);
     expect(fs.existsSync(path.join(spoke, "state.db"))).toBe(false);

@@ -20,7 +20,7 @@ type Entry = {
 };
 
 describe("proxy contract session restore", () => {
-  it("resumes the same branch as Pi after a torn append joins two JSONL records", async () => {
+  it.each(["early id", "custom", "custom_message"])("resumes Pi's branch and locates a torn append (%s)", async type => {
     const dir = mkdtempSync(join(tmpdir(), "fabric-torn-journal-"));
     const warn = vi.spyOn(diagnostics, "warn").mockImplementation(() => {});
     try {
@@ -33,7 +33,12 @@ describe("proxy contract session restore", () => {
       });
       const earlier = receipt("earlier", null, "earlier_only");
       const torn = receipt("interrupted", "earlier", "interrupted_only").slice(0, -5);
-      const missing = receipt("missing", "interrupted", "missing_only");
+      // Pi can put the id after a payload with nested {"type":...} objects, even across read chunks.
+      const payload = [{ type: "text", text: "π".repeat(70_000) }, { type: "text", text: "end" }];
+      const missing = type === "early id" ? receipt("missing", "interrupted", "missing_only") : JSON.stringify({
+        type, customType: "nested", ...(type === "custom" ? { data: payload } : { content: payload, display: false }),
+        id: "missing", parentId: "interrupted", timestamp,
+      });
       const survivor = receipt("survivor", "missing", "survivor_only");
       const sibling = receipt("sibling", "earlier", "sibling_only");
       const tip = receipt("tip", "survivor", "tip_only");

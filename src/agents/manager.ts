@@ -5424,6 +5424,9 @@ export class AgentManager {
    * fabric.alarm.agent-admission event), at most once per caller TMPDIR per 6 h. A failure to warn never blocks the launch.
    */
   #shortTmpdirUnavailable(logFile: string, id: string, runner: string, source: ShortTmpdirSource | undefined, sourceError: unknown): string {
+    // Actor failure classification scans worker warnings. Describe a possible restriction, not an
+    // actual refusal, and keep arbitrary path text in the detailed diagnostic below.
+    const advisory = (reason: string) => `tmpdir: short private TMPDIR unavailable (${reason}); child launched with run-local TMPDIR; the fleet guard may prevent Bash use`;
     try {
       const budgetBytes = source?.budgetBytes ?? BASH_GUARD_TMPDIR_BYTES;
       let candidates: { directory: string; bytes: number; fits: boolean }[] = [];
@@ -5433,8 +5436,7 @@ export class AgentManager {
         : candidates.length === 0 ? "no candidate root"
         : candidates.some(candidate => candidate.fits) ? "the candidate that fits is not under a private directory of ours, or could not be created"
         : `the shortest candidate needs ${Math.min(...candidates.map(candidate => candidate.bytes))} bytes for the guard's p.XXXXXX, over its ${budgetBytes}`;
-      const fallbackTmpdir = path.join(this.#runRoot, id, "tmp");
-      const warning = "tmpdir: short private TMPDIR unavailable (no suitable private candidate); child launched on " + fallbackTmpdir + " and bash may be refused by the fleet guard";
+      const warning = advisory("no suitable private candidate");
       const message = `FABRIC_SHORT_TMPDIR_UNAVAILABLE: run ${id}: no private short TMPDIR under ${root} fits the fleet bash guard (${reason}); ` +
         "it launched on its run directory's tmp, where the guard is likely to block its Bash (smarty-dev#15878)";
       const now = Date.now();
@@ -5449,7 +5451,7 @@ export class AgentManager {
       try { this.#onAdmissionAlarm?.(structuredClone(alarm)); } catch { /* the stderr line stands */ }
       return warning;
     } catch { /* warning only: the launch proceeds on its old TMPDIR */ }
-    return "tmpdir: short private TMPDIR unavailable (diagnostic failed); child launched on " + path.join(this.#runRoot, id, "tmp") + " and bash may be refused by the fleet guard";
+    return advisory("diagnostic failed");
   }
   /** Observe one candidate under this host's run root; archive custody still rechecks it. */
   actorArchiveSource(actorId: string, sessionFile: string, runId: string): string | undefined {

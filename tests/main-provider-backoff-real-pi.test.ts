@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { FOLLOW_UP_LIMITS, MainAgentController } from "../src/main-agent.js";
+import { registerMainProviderRecovery } from "../src/main-provider-recovery.js";
 
 const from = { id: "session:peer", name: "peer", kind: "main" as const };
 const gate = () => {
@@ -37,7 +38,7 @@ type Details = { id: string; items?: Array<{ id: string }> };
 const ids = (details: Details): string[] => (details.items ?? [details]).map(item => item.id);
 type JournalItem = { id: string; handed?: boolean };
 
-const setup = async (flushMs: number) => {
+const setup = async (flushMs: number, nativeRetries?: number) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-backoff-real-pi-"));
   const journal = path.join(root, "followups.json");
   const manager = SessionManager.create(root, path.join(root, "sessions"));
@@ -56,14 +57,26 @@ const setup = async (flushMs: number) => {
   let operation: AbortSignal | undefined;
   let starts = 0;
   let observeRetry = false;
+  let failedAt = 0;
+  const outcomes: string[] = [];
+  const failedSettles = gate();
   const loader = new DefaultResourceLoader({
     cwd: root, agentDir: path.join(root, "agent"), noExtensions: true,
     noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     extensionFactories: [{ name: "backoff-drain", factory: (pi: ExtensionAPI) => {
       pi.on("input", event => { inputs.push(event.source); });
       pi.on("agent_start", () => { starts++; });
-      pi.on("turn_end", event => { if (event.message.role === "assistant") turns.push(event.message.stopReason); });
-      pi.on("agent_settled", () => { if (observeRetry) settled.resolve(); });
+      if (nativeRetries !== undefined) registerMainProviderRecovery(pi, { halted: () => false, report: async () => undefined });
+      pi.on("turn_end", event => {
+        if (event.message.role !== "assistant") return;
+        turns.push(event.message.stopReason);
+        if (event.message.stopReason === "error") failedAt = Date.now();
+      });
+      pi.on("agent_settled", () => {
+        outcomes.push(turns.at(-1)!);
+        if (outcomes.length === 2) failedSettles.resolve();
+        if (observeRetry) settled.resolve();
+      });
       pi.on("session_compact_failed", event => { failures.push(event); });
       pi.on("session_start", (_event, context) => {
         ctx = context;
@@ -75,7 +88,7 @@ const setup = async (flushMs: number) => {
           });
           return send(message, options);
         });
-        main = new MainAgentController(pi, "session:root", true, root, "root", true, event => { releases.push(event); });
+        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true, event => { releases.push(event); });
         main.attachFollowUpDrain(ctx, flushMs, journal);
         // Register AFTER Main so the real drain sees the operation signal first.
         pi.on("session_before_compact", async event => {
@@ -94,7 +107,8 @@ const setup = async (flushMs: number) => {
   const { session } = await createAgentSession({
     cwd: root, agentDir: path.join(root, "agent"), modelRuntime, model: faux.getModel(), resourceLoader: loader,
     sessionManager: manager, noTools: "all",
-    settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } }),
+    settingsManager: SettingsManager.inMemory({ retry: { enabled: (nativeRetries ?? 0) > 0, maxRetries: nativeRetries ?? 0, baseDelayMs: 10 },
+      compaction: { enabled: false, keepRecentTokens: 1 } }),
   });
   await session.bindExtensions({});
   let compacting: Promise<"completed" | "cancelled"> | undefined;
@@ -110,6 +124,8 @@ const setup = async (flushMs: number) => {
     handoffs, releases, inputs, turns, failures, journalItems, persisted, deliver,
     starts: () => starts,
     operation: () => operation,
+    outcomes, failedSettles, failedAt: () => failedAt,
+    observeDelivery: () => { observeRetry = true; },
     async begin() {
       faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
         fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" })]);
@@ -167,6 +183,58 @@ const setup = async (flushMs: number) => {
     },
   };
 };
+
+describe("new deliveries after the provider block notice in real Pi", () => {
+  it.each([
+    ["followUp", 0, "stop"], ["followUp", 3, "stop"], ["steer", 3, "stop"], ["followUp", 3, "error"],
+  ] as const)("wakes once for a %s after two failed runs (%i Pi retries, delivery outcome %s)", async (delivery, nativeRetries, deliveryOutcome) => {
+    const f = await setup(120_000, nativeRetries);
+    try {
+      const error = (errorMessage: string) => fauxAssistantMessage("", { stopReason: "error", errorMessage });
+      let receivedWork = false;
+      f.faux.setResponses([
+        error("Unstructured interruption"),
+        ...Array.from({ length: 1 + nativeRetries }, () => error("socket hang up")),
+        context => {
+          receivedWork = JSON.stringify(context.messages).includes("new actionable work");
+          return deliveryOutcome === "error" ? error("Unstructured interruption") : fauxAssistantMessage("new delivery processed");
+        },
+      ]);
+      await f.session.prompt("start work before the provider blip");
+      await bounded(f.failedSettles.promise, "two failed settlements");
+      await f.session.waitForIdle();
+      expect(f.outcomes).toEqual(["error", "error"]);
+      expect(f.faux.state.callCount).toBe(2 + nativeRetries);
+      const blocked = () => f.session.messages.filter(message => message.role === "custom" &&
+        message.customType === "pi-fabric-provider-blocked");
+      expect(blocked()).toMatchObject([{ content: "BLOCKED: provider error: unclassified", display: true }]);
+      expect(f.main.info(f.main.bindingContext()).pendingMessages).toBe(false);
+      expect(f.session.isIdle).toBe(true);
+      const beforeDelivery = f.starts();
+      const settledAt = Date.now();
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const receipt = f.main.deliverAgent({ from, message: "new actionable work", delivery, deliveryId: "blocked-wake" });
+      expect(receipt).toMatchObject({ queued: true, triggered: false, pendingFollowUps: 1 });
+      const deadline = Date.parse(receipt.reason!.replace("provider-backoff until ", ""));
+      expect(deadline - f.failedAt()).toBeGreaterThanOrEqual(120_000);
+      const latestDeadline = settledAt + 120_000;
+      expect.soft(deadline - settledAt, "backoff for two final failed runs").toBeLessThanOrEqual(120_000);
+      f.observeDelivery();
+      vi.advanceTimersByTime(Math.min(deadline, latestDeadline) - Date.now() - 1);
+      expect(f.handoffs).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await f.waitForRetrySettlement();
+      expect(f.starts()).toBe(beforeDelivery + 1);
+      expect(f.handoffs).toEqual([{ ids: [receipt.messageId], idle: true, triggerTurn: true }]);
+      expect(f.persisted()).toEqual([receipt.messageId]);
+      expect(receivedWork).toBe(true);
+      expect(f.outcomes).toEqual(["error", "error", deliveryOutcome]);
+      expect(blocked()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_800_000);
+      expect(f.faux.state.callCount).toBe(3 + nativeRetries);
+    } finally { await f.close(); }
+  });
+});
 
 describe.each([0, 120_000])("Main provider backoff in real Pi (flushMs=%s)", flushMs => {
   it("waits past the retry deadline for compaction idle, then runs every byte-split original exactly once in FIFO order", async () => {

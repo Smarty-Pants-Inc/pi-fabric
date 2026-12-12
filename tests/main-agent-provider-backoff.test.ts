@@ -627,15 +627,17 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(released).not.toHaveBeenCalled();
   });
 
-  it("counts successive failed turns in one retrying run separately", () => {
+  it("holds during native retries and counts the failed settlement once", () => {
     const { emit, deliver } = setup(flushMs);
     emit("agent_start");
     emit("turn_end", { message: { stopReason: "error" } });
+    expect(deliver()).toMatchObject({ triggered: false, reason: `provider-backoff until ${new Date(Date.now() + 60_000).toISOString()}` });
     vi.advanceTimersByTime(1_000);
+    emit("agent_start"); // Native retry enters the low-level loop again before final settlement.
     emit("turn_end", { message: { stopReason: "error" } });
     emit("agent_before_settle", { outcome: "error" });
     emit("agent_settled", { outcome: "error" });
-    expect(deliver()).toMatchObject({ reason: `provider-backoff until ${new Date(Date.now() + 120_000).toISOString()}` });
+    expect(deliver()).toMatchObject({ triggered: false, reason: `provider-backoff until ${new Date(Date.now() + 60_000).toISOString()}` });
   });
 
   it("does not report an intentional long backoff as a stalled queue", () => {

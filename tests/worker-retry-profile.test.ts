@@ -165,6 +165,21 @@ describe("Pi-equivalent transient provider classification", () => {
   it.each(["503 server_is_overloaded", "502 Bad Gateway", "429 Too Many Requests", "500 internal error", "fetch failed", "other side closed", "terminated", "stream ended before a terminal response event", "socket hang up", "400 invalid_request_error", "401 unauthorized", "insufficient_quota", "Monthly usage limit reached", "billing exhausted"])("classifies %s like Pi", errorMessage => {
     expect(retryableProviderError(errorMessage)).toBe(isRetryableAssistantError({ stopReason: "error", errorMessage } as AssistantMessage));
   });
+  // Replays the decisive scope names and shutdown diagnostic from four false resumes.
+  it.each([
+    "fabric-task-608664-70f206a507c30c73.scope",
+    "fabric-task-608664-d553e99882990e37.scope",
+    "fabric-task-608664-f464f1ff2bed5824.scope",
+    "fabric-task-608664-f82da25565f75735.scope",
+  ])("does not treat launcher scope %s as provider overload", scope => {
+    expect(retryableProviderError(`Running as unit: ${scope}\nINPUT_ADMISSION_SHUTDOWN: session_shutdown cleanup incomplete: deadline exceeded 1000 ms`)).toBe(false);
+  });
+  it.each(["fabric-task-42-aabefaa.scope", "/tmp/jobs/503/report", "build status 503.log", "HTTP 502-upstream", "path/status-503.txt", "status 5030", "version 503"])(
+    "does not use a non-status number in %s", error => expect(retryableProviderError(error)).toBe(false));
+  it.each([
+    "HTTP 502", "HTTP/1.1 502 Bad Gateway", "status 503", "status: 504", '{"status":503}',
+    "503 Service Unavailable", "offline API error (502): bad gateway", "Provider request failed (503)", "Provider request failed (429)",
+  ])("recognizes a delimited provider status in %s", error => expect(retryableProviderError(error)).toBe(true));
   it("does not retry context overflow or deterministic 400 errors with retry-like text", () => {
     expect(retryableProviderError("400 invalid request: 503 tokens")).toBe(false);
     expect(retryableProviderError("maximum context length exceeded, service unavailable")).toBe(false);

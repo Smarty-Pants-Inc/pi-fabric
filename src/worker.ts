@@ -277,7 +277,7 @@ const silentOverflowError = (message: Record<string, unknown>, contextWindow: nu
     `against a ${contextWindow}-token window; its answer is unchecked and was not delivered`;
 };
 
-const assistantError = (message: Record<string, unknown>): string => {
+const assistantFailure = (message: Record<string, unknown>): { error: string; evidence: string } => {
   const details: string[] = [];
   const direct = stringField(message.errorMessage) ?? stringField(message.error);
   if (direct) details.push(direct);
@@ -298,7 +298,10 @@ const assistantError = (message: Record<string, unknown>): string => {
   const model = stringField(message.model);
   const source = [provider, model].filter((value): value is string => Boolean(value)).join("/");
   const summary = unique.join(" · ") || "Pi agent reported an error";
-  return detachedPreview(`${source ? `${source}: ` : ""}${summary}`, MAX_STDERR_CHARS);
+  return {
+    error: detachedPreview(`${source ? `${source}: ` : ""}${summary}`, MAX_STDERR_CHARS),
+    evidence: detachedPreview(summary, MAX_STDERR_CHARS),
+  };
 };
 
 const runnerLabel = (runner: string): string =>
@@ -934,6 +937,8 @@ const main = async (): Promise<void> => {
   // smarty-dev#1907.
   let lostResult: string | undefined;
   let terminalError: string | undefined;
+  // Only failed assistant/retry frames are evidence for provider recovery.
+  let providerFailure: string | undefined;
   let sawAgentError = false;
   let retryPending = false;
   let piSettledSuccessfully = false;
@@ -1893,7 +1898,7 @@ const main = async (): Promise<void> => {
       ).length);
       if (last.stopReason === "error" || last.stopReason === "aborted") {
         sawAgentError = true;
-        terminalError = assistantError(last);
+        terminalError = assistantFailure(last).error;
       }
       enforceTokenLimit();
       update();
@@ -2087,13 +2092,16 @@ const main = async (): Promise<void> => {
       retryPending = false;
       if (event.success === false) {
         sawAgentError = true;
-        terminalError = stringField(event.finalError) ?? terminalError ?? "Pi retries exhausted";
+        const finalError = stringField(event.finalError);
+        providerFailure = finalError ?? providerFailure;
+        terminalError = finalError ?? terminalError ?? "Pi retries exhausted";
         recoveryWatchdog.arm(terminalError);
       }
       return;
     }
     if (event.type === "response" && event.command === "prompt" && event.success === false) {
       sawAgentError = true;
+      providerFailure = undefined;
       if (!terminalStatus) terminalError = typeof event.error === "string" ? event.error : "Pi rejected the prompt";
       closeChild();
       return;
@@ -2241,7 +2249,9 @@ const main = async (): Promise<void> => {
         sawAgentError = true;
         providerAborted ||= messageRecord.stopReason === "aborted";
         const silentOverflow = overflowTurn && messageRecord.stopReason !== "error";
-        terminalError = silentOverflow ? silentOverflowError(messageRecord, childContextWindow ?? 0) : assistantError(messageRecord);
+        const failure = assistantFailure(messageRecord);
+        terminalError = silentOverflow ? silentOverflowError(messageRecord, childContextWindow ?? 0) : failure.error;
+        providerFailure = messageRecord.stopReason === "error" ? failure.evidence : undefined;
         // Pi never retries a silent "stop" overflow (it compacts and keeps the answer), so no
         // recovery is pending; any other failed turn may still be recovered by Pi.
         const providerError = classifyProviderError(messageRecord);
@@ -2255,6 +2265,7 @@ const main = async (): Promise<void> => {
       } else {
         recoveryWatchdog.clear();
         sawAgentError = false;
+        providerFailure = undefined;
         // Once a terminal cause is set (e.g. the per-child token guard), keep it;
         // a later non-error message_end must not clobber the reason we are
         // terminating for.
@@ -2332,8 +2343,19 @@ const main = async (): Promise<void> => {
     }
     if (event.type === "extension_error") {
       const error = typeof event.error === "string" ? event.error : "Extension error";
-      const combined = `${stderr}\n${error}`.trim();
-      stderr = detachedPreview(combined.slice(-MAX_STDERR_CHARS), MAX_STDERR_CHARS);
+      // This native cleanup warning is after a durable turn, not a failed
+      // provider request. Keep the warning without replacing the result or
+      // using it to excuse a failed native exit. The original frame is logged.
+      if (event.extensionPath === "<runtime>" && event.event === "session_shutdown" &&
+          /^INPUT_ADMISSION_SHUTDOWN: session_shutdown cleanup incomplete: deadline exceeded \d+ ms$/.test(error) &&
+          piSettlementDurable && finishingStartedAt !== undefined && !nativeActivity && !terminalStatus &&
+          !deferredFollowUpSettle && !record.pendingMessages?.steering.length && !record.pendingMessages?.followUp.length &&
+          !hasUnsettledFollowUps()) {
+        record.warnings = [...(record.warnings ?? []), error].slice(-WARNING_RETENTION_CAP);
+      } else {
+        const combined = `${stderr}\n${error}`.trim();
+        stderr = detachedPreview(combined.slice(-MAX_STDERR_CHARS), MAX_STDERR_CHARS);
+      }
       update();
     }
   };
@@ -2630,6 +2652,7 @@ const main = async (): Promise<void> => {
     sawAgentError = false;
     retryPending = false;
     terminalError = undefined;
+    providerFailure = undefined;
     piSettledSuccessfully = false;
     piSettlementDurable = false;
     stderr = "";
@@ -2772,14 +2795,13 @@ const main = async (): Promise<void> => {
     } else {
       // Reporting retained output must not invoke another model to regenerate
       // the final answer or replay any already-completed tool work (#7567).
-      if (canKeepInterruptedOutput(terminalError ?? stderr.trim())) break;
-      if (!persistentPiTask || terminalStatus || providerAborted || producedFinalAnswer ||
+      if (providerFailure && canKeepInterruptedOutput(providerFailure)) break;
+      if (!persistentPiTask || terminalStatus || providerAborted || piSettlementDurable || producedFinalAnswer ||
           (replyFile && fs.existsSync(replyFile)) || lostResult || !modelControl.ready ||
           record.compaction?.status === "queued" || record.compaction?.status === "in_flight" ||
           !piSessionFile || !fs.existsSync(piSessionFile)) break;
-      const errorMessage = terminalError ?? stderr.trim();
-      if (!errorMessage) break;
-      if (!retryableProviderError(errorMessage)) break;
+      if (!providerFailure || !retryableProviderError(providerFailure)) break;
+      const errorMessage = terminalError ?? providerFailure;
       recoveryWatchdog.arm(errorMessage);
       const delayMs = PI_PROVIDER_RESUME_DELAYS_MS[providerResumeAttempts];
       if (delayMs === undefined) {

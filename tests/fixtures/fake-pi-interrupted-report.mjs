@@ -15,6 +15,17 @@ process.stdin.resume();
 process.stdin.on("data", () => {});
 fs.appendFileSync(process.env.FAKE_PI_REPORT_LAUNCHES, "launch\n");
 
+if (mode.startsWith("shutdown-warning")) {
+  emit({ type: "agent_start" });
+  const warning = { type: "extension_error", event: "session_shutdown", extensionPath: "<runtime>", error };
+  if (mode === "shutdown-warning-early") emit(warning);
+  fs.writeFileSync(session, JSON.stringify({ type: "session", version: 3, id: "fake-report-session", timestamp: new Date().toISOString(), cwd: process.cwd() }) + "\n");
+  emit({ type: "agent_settled", outcome: "completed" });
+  if (mode !== "shutdown-warning-early") emit(warning);
+  await new Promise(resolve => process.stdout.write("", resolve));
+  process.exit(mode === "shutdown-warning-nonzero" ? 1 : 0);
+}
+
 // Read the actual worker record while streaming, not a record written by the fake.
 const snapshot = async (field, value) => {
   const deadline = Date.now() + 5000;

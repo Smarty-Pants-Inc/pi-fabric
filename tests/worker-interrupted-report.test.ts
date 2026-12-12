@@ -215,6 +215,30 @@ describe("durable interrupted task reports", () => {
   });
 });
 
+describe("native shutdown diagnostics", () => {
+  const diagnostic = "INPUT_ADMISSION_SHUTDOWN: session_shutdown cleanup incomplete: deadline exceeded 1000 ms";
+  it("retains a typed post-settlement diagnostic as a warning on an empty completed turn", async () => {
+    const { result } = await run("shutdown-warning", diagnostic);
+    expect(result).toMatchObject({ status: "completed", text: "", exitCode: 0, warnings: [diagnostic] });
+    expect(result.error).toBeUndefined();
+  });
+  it("does not use a diagnostic preceding settlement as a post-settlement warning", async () => {
+    const { result } = await run("shutdown-warning-early", diagnostic);
+    expect(result.status).toBe("completed");
+    expect(result.warnings ?? []).not.toContain(diagnostic);
+  });
+  it("does not excuse an unrelated nonzero native exit", async () => {
+    const { result } = await run("shutdown-warning-nonzero", diagnostic);
+    expect(result).toMatchObject({ status: "failed", exitCode: 1, warnings: [diagnostic] });
+    expect(result.error).toContain("exited with code 1");
+  });
+  it("still validates a required directive reply after a native cleanup warning", async () => {
+    const { result } = await run("shutdown-warning", diagnostic, { replyTool: true, schema: { type: "object" } });
+    expect(result).toMatchObject({ status: "failed", exitCode: 0, warnings: [diagnostic] });
+    expect(result.error).toContain("Directive reply missing");
+  });
+});
+
 describe("terminal model stream error classification", () => {
   it.each(["Premature close", "stream disconnected", "stream closed before response.completed", "stream ended before a terminal response event", "server_is_overloaded"])("accepts %s", error => expect(interruptedModelStreamError(error)).toBe(true));
   it.each(["400 stream disconnected", "401 unauthorized", "billing exhausted: stream disconnected", "context exceeded: stream disconnected", "503 internal error", "connection refused", "Worker crashed", "Agent stopped"])("rejects %s", error => expect(interruptedModelStreamError(error)).toBe(false));

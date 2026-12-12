@@ -21,6 +21,86 @@ const gate = () => {
 // Use the first peer wake after a connection error to put an actual retry into Pi.
 // Only the provider is scripted: the extension runtime, queue and settlement are Pi's.
 describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flushMs => {
+  it("delivers the first peer request once when two followUps overlap final settlement", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-overlap-"));
+    const agentDir = path.join(root, "agent");
+    const manager = SessionManager.create(root, createKeptTraceDirectory("main-provider-overlap"));
+    const faux = fauxProvider();
+    const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
+    modelRuntime.registerNativeProvider(faux.provider);
+    const body = "unique body of the first peer request";
+    const occurrences: number[] = [];
+    faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Connection error." }),
+      ...Array.from({ length: 3 }, () => (context: { messages: unknown }) => {
+        occurrences.push(JSON.stringify(context.messages).split(body).length - 1);
+        return fauxAssistantMessage("peer work read");
+      }),
+    ]);
+    const settling = gate(), release = gate();
+    let main!: MainAgentController;
+    let ctx!: ExtensionContext & { isSettling?: () => boolean };
+    const loader = new DefaultResourceLoader({
+      cwd: root, agentDir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+      extensionFactories: [{ name: "provider-overlap", factory: pi => {
+        registerMainProviderRecovery(pi, { halted: () => false, report: async () => undefined });
+        pi.on("session_start", (_event, context) => {
+          ctx = context;
+          main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, manager.getSessionId());
+          main.attachFollowUpDrain(ctx, flushMs, path.join(root, "followups.json"));
+          // Run after Main has recorded the failure, but before Pi runs deferred sends.
+          pi.on("agent_settled", async () => { settling.resolve(); await release.promise; });
+        });
+      } }],
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd: root, agentDir, modelRuntime, model: faux.getModel(), resourceLoader: loader, sessionManager: manager,
+      noTools: "all", settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+    });
+    const errors: string[] = [];
+    const deliver = (label: string, message = label) => main.deliverAgent({
+      from, message, delivery: "followUp", deliveryId: label, inboxReceipts: [`receipt:${label}`],
+    });
+    let run: Promise<unknown> | undefined;
+    try {
+      await session.bindExtensions({ onError: error => errors.push(error.event) });
+      run = session.prompt("connection error on first request");
+      await settling.promise;
+      const first = deliver("peer-one", body);
+      // Pi 1.1 accepts and defers this handoff without exposing it in either getter.
+      // On newer hosts Main can see settlement and keeps the work itself.
+      expect(ctx.isIdle()).toBe(true);
+      expect(ctx.hasPendingMessages()).toBe(false);
+      expect(first.triggered).toBe(!ctx.isSettling?.());
+      const second = deliver("peer-two");
+      expect(faux.state.callCount).toBe(1);
+      release.resolve();
+      await run;
+      await session.waitForIdle();
+      const third = deliver("peer-three-after-settle");
+      await session.waitForIdle();
+      expect(errors).toEqual([]);
+      expect(occurrences.length).toBeGreaterThan(0);
+      expect.soft(occurrences, "first peer body per provider request").toEqual(occurrences.map(() => 1));
+      type Item = { id: string };
+      const handoffs = SessionManager.open(manager.getSessionFile()!).getEntries().flatMap(entry =>
+        entry.type === "custom_message" && entry.customType === "pi-fabric-agent-message"
+          ? [entry.details as Item & { items?: Item[]; receipts?: string[] }] : []);
+      const items = handoffs.flatMap(details => details.items ?? [details]);
+      expect.soft(items.map(item => item.id)).toEqual([first.messageId, second.messageId, third.messageId]);
+      expect.soft(handoffs.flatMap(details => details.receipts ?? [])).toEqual([
+        "receipt:peer-one", "receipt:peer-two", "receipt:peer-three-after-settle",
+      ]);
+    } finally {
+      release.resolve();
+      await run?.catch(() => undefined);
+      main?.closeFollowUpDrain();
+      await session.abort();
+      session.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["success", "abort", "refusal", "retryable:false", "pre-start rejection", "pre-start rejection with queued context"] as const)(
     "accepts the next followUp exactly once after %s", async ending => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-attempt-"));
@@ -39,6 +119,7 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
       });
       const preStart = ending.startsWith("pre-start rejection");
       let reopen: (() => void) | undefined;
+      let unconfirmed = false;
       let queued: ReturnType<typeof deliver> | undefined;
       let held: ReturnType<typeof deliver> | undefined;
       let during: ReturnType<typeof deliver> | undefined;
@@ -100,7 +181,12 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
           const host = session as typeof session & { fenceInputs?: () => Promise<() => void>; gateInputs?: () => () => void };
           if (queued && host.gateInputs) reopen = host.gateInputs();
           else if (host.fenceInputs) reopen = await host.fenceInputs();
-          else vi.spyOn(manager, "getBranch").mockImplementationOnce(() => { throw new Error("branch read failed"); });
+          else {
+            // Only the SDK host observes this error. To the extension it looks just
+            // like a deferred handoff, so the original must stay journalled on 1.1.
+            unconfirmed = true;
+            vi.spyOn(manager, "getBranch").mockImplementationOnce(() => { throw new Error("branch read failed"); });
+          }
         } else {
           faux.appendResponses([async () => {
             started.resolve();
@@ -177,13 +263,13 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         expect(deliver("fresh peer work")).toMatchObject({ duplicate: true, triggered: false });
         expect(deliver("first peer wake")).toMatchObject({ duplicate: true, triggered: false });
         expect(freshInContext).toBe(1);
-        expect.soft(originals, "original peer wake in provider context").toBe(1);
+        expect.soft(originals, "original peer wake in provider context").toBe(unconfirmed ? 0 : 1);
         expect(heldInContext).toBe(preStart ? 0 : 1);
         expect(faux.state.callCount).toBe(preStart ? 2 : ending === "success" ? 4 : 3);
         // Abort and refusal must not launch an automatic retry. Those held originals
         // join the next permitted request as passive context, not a duplicate turn.
         expect.soft(persisted()).toEqual([
-          { id: retry.messageId, deliveryId: "first peer wake", triggerTurn: !preStart },
+          ...(unconfirmed ? [] : [{ id: retry.messageId, deliveryId: "first peer wake", triggerTurn: !preStart }]),
           ...(held ? [{ id: held.messageId, deliveryId: "work held behind the retry", triggerTurn: ending === "success" }] : []),
           ...(during ? [{ id: during.messageId, deliveryId: "during settlement", triggerTurn: false }] : []),
           { id: fresh.messageId, deliveryId: "fresh peer work", triggerTurn: true },
@@ -193,7 +279,8 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         expect.soft(receipts).toEqual(persisted().map(item => `receipt:${item.deliveryId}`));
         if (held) expect(deliver("work held behind the retry")).toMatchObject({ duplicate: true, triggered: false });
         main.confirmInbox();
-        expect.soft(main.drainSnapshot()).toMatchObject({ held: 0, handedIds: queued ? [queued.messageId] : [] });
+        const unresolved = unconfirmed ? [retry.messageId] : [];
+        expect.soft(main.drainSnapshot()).toMatchObject({ held: 0, handedIds: [...(queued ? [queued.messageId] : []), ...unresolved] });
         if (queued) {
           faux.appendResponses([fauxAssistantMessage("queued work handled")]);
           await session.prompt("consume nextTurn");
@@ -201,7 +288,11 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
             { id: queued.messageId, deliveryId: "queued", triggerTurn: false },
           ]);
           main.confirmInbox();
-          expect(main.drainSnapshot()).toMatchObject({ held: 0, handedIds: [] });
+          expect(main.drainSnapshot()).toMatchObject({ held: 0, handedIds: unresolved });
+        }
+        if (unconfirmed) {
+          const items = JSON.parse(fs.readFileSync(journal, "utf8")).items;
+          expect(items).toMatchObject([{ id: retry.messageId, handed: true, inboxReceipts: ["receipt:first peer wake"] }]);
         }
       } finally {
         reopen?.();

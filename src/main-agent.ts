@@ -2179,7 +2179,16 @@ export class MainAgentController implements FabricMainAgentTarget {
     const ctx = this.#context as (ExtensionContext & { isSettling?: () => boolean }) | undefined;
     const attempt = this.#providerAttempt;
     if (attempt?.phase !== "starting" || !ctx || !this.#bindingsLive || ctx.signal ||
-      !ctx.isIdle() || ctx.isSettling?.() || promptPending(ctx) || ctx.hasPendingMessages?.() !== false) return;
+      !ctx.isIdle() || promptPending(ctx) || ctx.hasPendingMessages?.() !== false) return;
+    const settling = ctx.isSettling?.();
+    if (settling === true) return;
+    if (settling !== false) {
+      // Pi 1.1 reports idle and no pending messages even for a trigger deferred until
+      // agent_settled returns. Let distinct work proceed, but leave the original in
+      // the handed journal: without a settlement signal we cannot safely resend it.
+      this.#recoverProvider(false);
+      return;
+    }
     // Only this handoff failed. Other sent items (notably nextTurn) may still belong
     // to Pi. As in #reconcile, even a memory-only entry rules out a second send.
     const delivered = this.#refreshDelivered(true);

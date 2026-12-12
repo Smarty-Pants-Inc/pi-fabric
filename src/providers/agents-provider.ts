@@ -119,6 +119,7 @@ import {
 import { actionArgNormalizer } from "./arg-normalization.js";
 import { isFabricThinking, normalizeThinkingBounds } from "../thinking.js";
 import { normalizeAgentRunRequest } from "../agents/request.js";
+import { parseWorkItem } from "../agents/work-item.js";
 import { parseAgentNice } from "../agents/priority.js";
 import {
   BUILT_IN_RUNNER_IDS,
@@ -300,6 +301,7 @@ const actorRequest = (
       )
     : undefined;
   const topics = stringArray(args.topics);
+  const workItem = parseWorkItem(args.workItem);
   const eventsStartAt = args.eventsStartAt;
   if (eventsStartAt !== undefined && typeof eventsStartAt !== "number" && typeof eventsStartAt !== "string") {
     throw new Error("eventsStartAt must be a nonnegative epoch millisecond or ISO timestamp");
@@ -396,6 +398,7 @@ const actorRequest = (
     ...(deadLetterReplayMaxAgeMs !== undefined ? { deadLetterReplayMaxAgeMs } : {}),
     ...(args.routeClass !== undefined ? { routeClass: args.routeClass as "status-groom" } : {}),
     ...(typeof args.policyClass === "string" ? { policyClass: args.policyClass } : {}),
+    ...(workItem !== undefined ? { workItem } : {}),
     ...(typeof args.protected === "boolean" ? { protected: args.protected } : {}),
     ...(typeof args.idempotencyKey === "string" ? { idempotencyKey: args.idempotencyKey } : {}),
     ...(slotClaim ? { slotClaim } : {}),
@@ -430,9 +433,12 @@ const actorRequest = (
   };
 };
 
-// Argument repair derives from the action schemas plus the shared synonym
-// lexicon; no agents-specific table remains.
-export const normalizeAgentsArgs = actionArgNormalizer(() => AGENTS_ACTION_DESCRIPTORS);
+// Do not repair an invalid explicit null into an inherited work item.
+const preserveWorkItem = { preserveNull: ["workItem"] };
+export const normalizeAgentsArgs = actionArgNormalizer(() => AGENTS_ACTION_DESCRIPTORS, {
+  spawn: preserveWorkItem, run: preserveWorkItem, handoff: preserveWorkItem,
+  create: preserveWorkItem, createActor: preserveWorkItem,
+});
 
 const MESSAGE_ACTIONS = new Set(["ask", "tell", "send", "steer", "followUp"]);
 

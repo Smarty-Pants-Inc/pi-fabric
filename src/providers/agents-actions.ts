@@ -1,4 +1,5 @@
 import { FABRIC_ACTOR_HOST_EVENTS } from "../actors/types.js";
+import { WORK_ITEM_MAX_LENGTH, WORK_ITEM_PATTERN } from "../agents/work-item.js";
 import { AGENT_WAIT_MAX_MS } from "../agents/wait-bound.js";
 import { MAX_AGENT_REQUIRED_INPUTS, MAX_AGENT_REQUIRED_INPUT_BYTES } from "../host-compatibility.js";
 import { MAX_ACTOR_BASH_TIMEOUT_S } from "../guards/actor-bash-timeout.js";
@@ -17,6 +18,7 @@ const RUNNER_ID_SOURCE = "^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$";
 const runProperties = {
   task: { type: "string", description: "A self-contained task for the child agent" },
   name: { type: "string" },
+  workItem: { type: "string", maxLength: WORK_ITEM_MAX_LENGTH, pattern: WORK_ITEM_PATTERN, description: "Canonical GitHub issue or pull request URL for run accounting. Defaults to the caller's item, if known." },
   needs: { type: "array", items: { type: "string", minLength: 1 }, description: "Required placement target capabilities, NFKC-normalized then lowercased and split on commas/Unicode White_Space; tokens must match [a-z0-9._-], canonical local always pins to the Main host, and any unmet need stays local and is audited." },
   requires: { type: "array", maxItems: MAX_AGENT_REQUIRED_INPUTS, items: { type: "string", minLength: 1, maxLength: MAX_AGENT_REQUIRED_INPUT_BYTES }, description: "Literal absolute selected-host input paths, each at most 4096 UTF-8 bytes, without dot/dot-dot segments, line breaks or control characters. Local process spawns check existence before starting; unsupported transports refuse requires with AgentInputError; remote launches preflight via repeated --require PATH arguments." },
   source: { type: "string", enum: ["none"], description: "none: the task needs none of its cwd's files, so a remote launch ships no source (the launcher's --src {cwd} arguments are dropped). Use it when the cwd is a scratch or other non-Git folder." },
@@ -268,6 +270,7 @@ const handoffSchema = {
     thinking: runProperties.thinking,
     routeClass: runProperties.routeClass,
     policyClass: runProperties.policyClass,
+    workItem: runProperties.workItem,
     protected: runProperties.protected,
     tools: runProperties.tools,
     timeoutMs: runProperties.timeoutMs,
@@ -596,6 +599,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         deadLetterReplayMaxAgeMs: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Dead-letter replay age from each entry's recorded time (default 6 h). Older entries are archived, never deleted. 0 = unlimited." },
         routeClass: { type: "string", enum: ["status-groom"], description: "Per-activation shadow Choice for checks/grooming producing a status line or no-op; explicit model/thinking pins required." },
         protected: { type: "boolean", description: "Trusted protection snapshot; true for review/security/audit/needs-security-pass. Omitted excludes before Jev." },
+        workItem: { ...runProperties.workItem, description: "Canonical GitHub issue or pull request URL for every activation. Defaults to the creator's item at creation." },
         policyClass: { ...runProperties.policyClass, description: "Row of the host's model-policy class table for every activation of this actor, fixed at creation. Required when agents.modelPolicy.classTablePath is configured; ignored otherwise." },
         residency: residencySchema,
         idempotencyKey: residentIdempotencyKeySchema,

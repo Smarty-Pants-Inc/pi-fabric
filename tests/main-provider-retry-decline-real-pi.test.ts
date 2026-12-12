@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { MainAgentController } from "../src/main-agent.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 const gate = () => {
   let resolve!: () => void;
@@ -38,7 +39,7 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
     const failures: Array<{ aborted: boolean }> = [];
     const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
     try {
-      const manager = SessionManager.create(root, path.join(root, "sessions"));
+      const manager = SessionManager.create(root, createKeptTraceDirectory("main-retry-decline"));
       const faux = fauxProvider();
       const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
       modelRuntime.registerNativeProvider(faux.provider);
@@ -82,7 +83,7 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const from = { id: "session:peer", name: "peer", kind: "main" as const };
       const deliver = (label: string) => main!.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,
-        delivery: "followUp", deliveryId: label });
+        delivery: "followUp", deliveryId: label, source: "fabric-host" });
       const oldest = deliver("oldest"), later = deliver("later");
       const deadline = Date.parse(oldest.reason!.replace("provider-backoff until ", ""));
       vi.advanceTimersByTime(5_000);
@@ -145,7 +146,7 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
   const failures: Array<{ aborted: boolean; errorMessage?: string }> = [];
   const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
   const inputs: string[] = [];
-  const manager = SessionManager.create(root, path.join(root, "sessions"));
+  const manager = SessionManager.create(root, createKeptTraceDirectory("main-retry-unseen"));
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
@@ -193,7 +194,7 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
   await session.bindExtensions({});
   const from = { id: "session:peer", name: "peer", kind: "main" as const };
   const deliver = (label: string) => main!.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,
-    delivery: "followUp", deliveryId: label });
+    delivery: "followUp", deliveryId: label, source: "fabric-host" });
   const persisted = () => fs.readFileSync(manager.getSessionFile()!, "utf8").trim().split("\n")
     .map(line => JSON.parse(line) as { type: string; customType?: string; details?: Details })
     .filter(entry => entry.type === "custom_message" && entry.customType === "pi-fabric-agent-message")

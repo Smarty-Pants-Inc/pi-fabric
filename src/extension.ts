@@ -558,6 +558,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       await state.reportMainProviderError(message);
     },
     ownsNonRetryable: () => state.initialized && state.mainOwnsProviderRecovery(),
+    providerRetryHold: () => state.mainProviderRetryHold(),
   });
   pi.on("input", (event) => {
     if ((event as { source?: string }).source !== "extension") escapeLatched = false;

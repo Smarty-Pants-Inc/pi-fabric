@@ -1711,7 +1711,7 @@ export class FabricControlPlane {
         const record = controlSeenRecord(entry.value);
         return record?.hostId === this.options.hostId && this.#releaseNeedsFileEvidence(record);
       }).sort((a, b) => a.key.localeCompare(b.key));
-    const acknowledgements = this.#readFileReleaseAcknowledgements(localOutcomes);
+    const acknowledgements = localOutcomes.length ? this.#readFileReleaseAcknowledgements(localOutcomes) : [];
     const outcomes = new Map(localOutcomes.map(entry => [entry.key, controlSeenRecord(entry.value)]));
     for (const entry of sharedClaims) {
       const record = controlSeenRecord(entry.value)!;

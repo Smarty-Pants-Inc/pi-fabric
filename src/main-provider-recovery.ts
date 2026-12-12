@@ -11,6 +11,8 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
   report(message: string, context: ExtensionContext): Promise<unknown>;
   /** Main's drain owns a non-retryable error: compaction once, then alarm (smarty-dev#8742). */
   ownsNonRetryable?(): boolean;
+  /** Do not race the inbox's own retry or advance an active Retry-After deadline. */
+  providerRetryHold?(): { until: number; hasWake: boolean } | undefined;
 }): void => {
   let retried = false;
   let reported = false;
@@ -57,7 +59,7 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
     const live = (): boolean => generation === current && extensionContextLive(context);
     // The classifier loads at the first failed settle: it is shared with the lazy Main drain and
     // would otherwise split into its own eager startup chunk.
-    const { classifyModelRefusal, classifyProviderError, hasRecordedModelRefusal } = await import("./provider-error-class.js");
+    const { classifyModelRefusal, classifyProviderError, hasRecordedModelRefusal, PROVIDER_BACKOFF_BASE_MS } = await import("./provider-error-class.js");
     if (!live()) return;
     // Pi's refusal and explicit retry veto both suppress Fabric's automatic recovery.
     if (classifyModelRefusal(last) || hasRecordedModelRefusal(last) ||
@@ -83,7 +85,7 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
       // smarty-dev#8742: only the classifier's allowlisted short form (HTTP status, a known error type,
       // a fixed code) leaves this Main. A provider can echo prompt or secret text in errorMessage; that
       // text stays in the failed assistant message in the local session log.
-      const message = `BLOCKED: provider error: ${classifyProviderError(last)?.short ?? "unknown provider error"}`;
+      const message = `BLOCKED: provider error: ${classified?.short ?? "unknown provider error"}`;
       // Persist/display without waking the failed lane for a third attempt.
       sendFabricMessage(pi, { customType: "pi-fabric-provider-blocked", content: message, display: true },
         { deliverAs: "followUp", triggerTurn: false });
@@ -100,7 +102,16 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
     const wakeWhenIdle = (): void => {
       timer = undefined;
       if (!live() || context.signal?.aborted || options.halted()) return;
-      if (!context.isIdle() || (context as { isSettling?: () => boolean }).isSettling?.()) {
+      const hold = options.providerRetryHold?.();
+      if (hold?.hasWake) return; // The inbox's one attempt carries the actionable work.
+      const remaining = (hold?.until ?? 0) - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(wakeWhenIdle, remaining);
+        timer.unref?.();
+        return;
+      }
+      const boundary = context as ExtensionContext & { isSettling?: () => boolean; isPromptPending?: () => boolean };
+      if (!context.isIdle() || boundary.isSettling?.() || boundary.isPromptPending?.()) {
         timer = setTimeout(wakeWhenIdle, 100);
         timer.unref?.();
         return;
@@ -111,7 +122,9 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
         content: "Continue the interrupted turn after the provider error. This is Fabric's one automatic retry.",
       }, { deliverAs: "followUp", triggerTurn: true });
     };
-    timer = setTimeout(wakeWhenIdle, 1_000);
+    // Do not let the separate one-shot continuation bypass the provider's retry window.
+    const delay = classified?.backoff === "rate-limit" ? PROVIDER_BACKOFF_BASE_MS : 1_000;
+    timer = setTimeout(wakeWhenIdle, Math.max(delay, classified?.retryAfterMs ?? 0));
     timer.unref?.();
   });
 };

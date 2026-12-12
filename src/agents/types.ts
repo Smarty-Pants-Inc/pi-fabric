@@ -1,3 +1,4 @@
+import type { RunAttribution } from "./work-item.js";
 import type { ModelRouteDecision } from "./model-route.js";
 import type { ModelClassAdmission } from "./model-class-policy.js";
 import type { FabricTurnProvenance } from "../fabric-provenance.js";
@@ -99,6 +100,10 @@ export interface AgentSpawner {
 }
 
 export interface AgentRunRequest {
+  /** Exact GitHub issue or pull request URL. Omitted inherits the caller's item. */
+  workItem?: string;
+  /** Host-only: registered owner of a callerless actor activation. */
+  actorOwnerSessionId?: string;
   /** Host-only: the actor queue item this run serves (smarty-dev#8935 recovery of an ENODEV-unconfirmed run). */
   activationId?: string;
   /** Explicit history class; routing still requires a separately prepared decision. */
@@ -249,7 +254,7 @@ export interface AgentTimeoutIgnoredNote {
   minimumTimeoutMs: number;
 }
 
-export interface AgentRunRecord {
+export interface AgentRunRecord extends Partial<RunAttribution> {
   /** A tiny explicit shortening was ignored to protect real work. */
   timeoutNote?: AgentTimeoutIgnoredNote;
   /** Manager-owned durable stop or teardown intent, distinct from worker checkpoints.
@@ -376,8 +381,6 @@ export interface AgentRunRecord {
   compaction?: AgentCompactionStatus;
   /** Unconsumed outcome retained for its exact bound Main root/session. */
   completionDelivery?: { status: "undelivered"; addressedTo: string; redeliveredFrom?: string };
-  /** Terminal event-log optimization was skipped; the full original log remains. */
-  compactionSkipped?: string;
   /** Settlement diff summary of a worktree: true run; `worktree` stays the path. */
   worktreeResult?: AgentWorktreeResult;
   /** Hosted runs: the adapter locator, persisted before the run is submitted. */
@@ -420,7 +423,7 @@ export interface AgentPresenceInfo extends Pick<AgentRunRecord,
   "turns" | "toolCalls" | "usage" | "currentTool" |
   "placementRunId" | "placementKind" | "placementHost" | "expectedSeconds"> {}
 
-export interface AgentHandleInfo {
+export interface AgentHandleInfo extends Partial<RunAttribution> {
   /** Presentation-only result read failure; never changes the lifecycle status or supplies a result. */
   error?: string;
   /** A tiny explicit shortening was ignored to protect real work. */
@@ -445,8 +448,6 @@ export interface AgentHandleInfo {
   /** Host-stamped model class admission; absent until admission. */
   modelPolicy?: ModelClassAdmission;
   spawner?: AgentSpawner;
-  /** Present on terminal status snapshots when the full log was retained. */
-  compactionSkipped?: string;
   id: string;
   name: string;
   /** Exact original spawn brief metadata; never contains prompt text. */
@@ -613,6 +614,8 @@ export interface AgentTransportLaunch {
   placementAdmission?: AgentPlacementAdmission;
   /** Report the default policy's actual local/remote launch boundary once; host-owned audit only. */
   onWritePolicyDisposition?: (disposition: "local" | "remote") => void;
+  /** Host accounting snapshot, distinct from the island broker's launch inputs. */
+  attribution?: RunAttribution;
   /** Trusted spawn facts needed by the island broker intent. */
   parentSession?: string;
   complexity?: AgentRunRequest["complexity"];

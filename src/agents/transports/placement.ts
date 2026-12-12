@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentPlacementConfig } from "../placement-config.js";
+import { runAttribution } from "../work-item.js";
 import type { AgentRunRecord, AgentTransportHandle, AgentTransportLaunch } from "../types.js";
 import { writeJsonAtomic } from "../../core/atomic-write.js";
 import { executeFile } from "./process-utils.js";
@@ -119,6 +120,7 @@ export const launchPlacedTask = async (request: AgentTransportLaunch, config: Ag
   };
   const audit = (type: string, data: Record<string, unknown>) => fs.appendFileSync(logFile, JSON.stringify({ type, ts: Date.now(), id: request.id, ...data }) + "\n", { mode: 0o600 });
   const base: AgentRunRecord = {
+    ...runAttribution(request.attribution),
     id: request.id, name: request.name, task, runner: "pi", transport: "process", cwd: request.cwd,
     status: "running", startedAt, updatedAt: startedAt, turns: 0, toolCalls: 0, text: "",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },

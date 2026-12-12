@@ -227,6 +227,23 @@ Native identity comes from Pi's live session manager, not a pre-launch session
 header: Pi can replace a header-only session's seeded ID during startup.
 No new store or configuration is required.
 
+### Work-item attribution
+
+Pass `workItem` to `agents.spawn`, `agents.run`, `agents.handoff`, or `agents.createActor`
+(`agents.create` is an alias) to associate the work with a GitHub issue or pull request.
+Use the exact `https://github.com/OWNER/REPO/issues/NUMBER` or
+`https://github.com/OWNER/REPO/pull/NUMBER` URL, at most 200 characters, without a
+query, fragment, or trailing slash. If omitted, a child inherits its caller's
+item. Set `PI_FABRIC_WORK_ITEM` when launching Main to give it a default. A live
+actor keeps the item resolved at creation for all its activations across restarts.
+
+Run records include `parentSession` (the immediate caller's native session),
+`parentRun` (that caller's Fabric run, if any), and `workItem`. For actor
+activations without a spawning run, `parentSession` identifies the owning session
+when known. New records use `null` for unknown or inapplicable values; older
+records can omit the fields. These fields do not change reply routing or access.
+Remote placement and sandbox runs record attribution in the launching host's
+status. Their remote bootstraps do not yet pass the item to descendants.
 
 ### Stalled Pi error recovery
 
@@ -1575,7 +1592,7 @@ the backlog behind it (queue plus overflow) (smarty-dev#6337).
 Slow SQLite writer custody appends best-effort JSONL to `<mesh>/metrics/sqlite-holds.jsonl`
 (smarty-dev#16549). `PI_FABRIC_SQLITE_HOLD_MS` sets the hold threshold in milliseconds
 (default `2000`, `0` disables recording; invalid values use the default). Each line gives
-`v`, `at` (SQLite transaction end time), caller `tag`, holder `pid`, `release` (build SHA or package version),
+`v`, `at` (end of the measured work), caller `tag`, holder `pid`, `release` (build SHA or package version),
 `bridge` (this process hosts a bridge), `waitMs` (including async retries), `holdMs`,
 `commitMs` (the COMMIT call, including its fsync), `rollbackMs`, `outcome`, and `phases`
 with statement `tag`, `count`, `totalMs`, `changes` (from run results only), and `errors`.
@@ -1583,11 +1600,14 @@ Statement tags are the SQL verb, known table (when present), eight-digit fingerp
 never SQL or bound values; a connection caps SQL phase classes at 128 (overflow is `other`).
 A `bridge-notification-fence` row also has fixed `app:*` phases for ownership checks and the
 synchronous per-event append, including archive operations and conditional receipt and wake writes.
-For this tag, any nonzero threshold below 2,000 ms is raised to 2,000 ms. The app phases measure
+A `keyed-group-commit` row uses the same recorder while holding only the mesh `.lock`: it times
+per-event archive work and the shared directory and live-log barriers. `outcome: "close"` ends the
+sample, not the individual publication outcomes; there is no SQL, `commitMs` or `rollbackMs` time.
+For both tags, any nonzero threshold below 2,000 ms is raised to 2,000 ms. The app phases measure
 elapsed wall time, not CPU or device time, and may include SQL phase time; do not add them to the
 SQL phases. They contain no event metadata, identities or paths. Unmeasured time remains in `holdMs`.
-Only holds exceeding the threshold emit, in a microtask after the SQLite transaction and synchronous
-cleanup. If this process is acquiring, holding or releasing a
+Only holds exceeding the threshold emit, in a microtask after the transaction or grouped `.lock`
+hold and synchronous cleanup. If this process is acquiring, holding or releasing a
 migration/create fence, lines wait until all such scopes finish releasing `.lock` and `custody.lock`,
 even across awaits; the last scope schedules the flush. At most 128 lines wait in memory (excess
 lines are dropped), with no timer or polling. The current file and one rotated `.1` are each capped at
@@ -2029,7 +2049,7 @@ if (page?.hasMore) {
 return newest;
 ```
 
-Terminal run-log compaction can replace the file atomically. A stale generation, or a public call with a bare `before` and no generation, returns the named `cursor-stale` error and reads no wrong bytes. Re-read from the start without the cursor pair, or supply the generation returned with that cursor. This deliberately tightens the old numeric-only paging contract. Same-file appends do not invalidate a bound cursor; internal descriptor readers remain compatible.
+Worker run logs stay append-only through terminal settlement. A cursor bound to a replaced file, or a public call with a bare `before` and no generation, returns the named `cursor-stale` error and reads no wrong bytes. Re-read from the start without the cursor pair, or supply the generation returned with that cursor. This deliberately tightens the old numeric-only paging contract. Same-file appends do not invalidate a bound cursor; internal descriptor readers remain compatible.
 
 ## Global actor templates
 

@@ -138,10 +138,17 @@ describe.each(["tmux", "screen"] as const)("%s uncertain launch retention", kind
 // CI may lack a tool (notably native Windows); skip only with that explicit reason.
 for (const kind of ["tmux", "screen"] as const) {
   const installed = await processUtils.commandAvailable(kind);
-  it.skipIf(!installed)(`real ${kind}: terminal-live retention and checked inventory (skip only when ${kind} is absent)`, async () => {
-    const root = repository(); const screenDir = path.join(root, "s"); fs.mkdirSync(screenDir, { mode: 0o700 });
+  it.skipIf(!installed)(`real ${kind}: terminal-live retention and checked inventory (skip only when ${kind} is absent)`, async ({ onTestFinished }) => {
+    const root = repository();
     const socket = path.join(root, "t.sock");
-    vi.stubEnv("SCREENDIR", screenDir);
+    if (kind === "screen") {
+      // Keep the UNIX socket address short even when TMPDIR is deeply nested.
+      const screenDir = fs.mkdtempSync("/tmp/fabric-screen-");
+      // Screen removes its own sockets. Retire only this empty directory,
+      // leaving the Node deletion guard pinned to the inherited TMPDIR.
+      onTestFinished(() => { execFileSync("rmdir", [screenDir], { timeout: 3_000 }); });
+      vi.stubEnv("SCREENDIR", screenDir);
+    }
     const worker = path.join(root, "live-worker.mjs");
     fs.writeFileSync(worker, `import fs from 'node:fs';
 const args=new Map();for(let i=2;i<process.argv.length;i+=2)args.set(process.argv[i].slice(2),process.argv[i+1]);
@@ -172,12 +179,14 @@ process.on('SIGHUP',()=>process.exit(0));process.on('SIGTERM',()=>process.exit(0
       sentinel = await actualLaunch.call(adapter, { id: `sentinel-${kind}`, name: "sentinel", cwd: root, workerPath: worker, workerArguments: ["--pid-file", sentinelPid] });
       await until(() => fs.existsSync(sentinelPid)); pids.push(Number(fs.readFileSync(sentinelPid, "utf8")));
       const record = JSON.parse(fs.readFileSync(status, "utf8"));
-      fs.writeFileSync(status, JSON.stringify({ ...record, status: "failed", error: "terminal does not mean exit", finishedAt: Date.now() }));
-      await expect(manager.wait(info.id, { timeoutMs: 100 })).rejects.toThrow(/still running/);
-      await expect(manager.stop(info.id)).rejects.toThrow(/execution exit unconfirmed/);
+      const terminalError = "terminal does not mean exit";
+      fs.writeFileSync(status, JSON.stringify({ ...record, status: "failed", error: terminalError, finishedAt: Date.now() }));
+      // Logical settlement is observable without a native exit receipt.
+      await expect(manager.wait(info.id)).resolves.toMatchObject({ status: "failed", error: terminalError });
       expect(hasUnresolvedWorker(run)).toBe(true);
-      await expect(manager.checkpointForRelease(Date.now() + 100)).rejects.toThrow(/unresolved/);
-      await expect(manager.cleanup(info.id)).rejects.toThrow(/running agent/);
+      await expect(manager.stop(info.id)).rejects.toThrow(/execution exit unconfirmed/);
+      await expect(manager.checkpointForRelease()).rejects.toThrow(/unresolved/);
+      await expect(manager.cleanup(info.id)).rejects.toThrow(/lost track of its worker/);
       await expect(manager.close()).rejects.toThrow(/execution exit unconfirmed/);
       await vi.waitFor(async () => expect(await original.observe!()).toEqual({ state: "absent" }), { timeout: 5_000 });
       expect(fs.existsSync(run)).toBe(true); expect(fs.existsSync(info.worktree!)).toBe(true);

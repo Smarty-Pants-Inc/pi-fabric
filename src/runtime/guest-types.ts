@@ -55,6 +55,8 @@ interface FabricAction {
   effect?: FabricActionEffect;
 }
 interface FabricAgentRequest {
+  /** Canonical GitHub issue or pull request URL; omitted inherits the caller's item. */
+  workItem?: string;
   /** Explicit run-history class; does not opt a non-auto task into routing. */
   routeClass?: string;
   /** Row of the host's model-policy class table. Required when the host configures that table; ignored otherwise. */
@@ -125,6 +127,8 @@ interface FabricHandoffFacts {
 }
 type FabricHandoffPredicate = (facts: Readonly<FabricHandoffFacts>) => boolean;
 interface FabricHandoffRequest {
+  /** Canonical GitHub issue or pull request URL; omitted inherits the caller's item. */
+  workItem?: string;
   routeClass?: string;
   /** Row of the host's model-policy class table. Required when the host configures that table. */
   policyClass?: string;
@@ -325,6 +329,10 @@ interface FabricTargetTerminalNotice {
   sender?: { id: string; kind: "main" | "actor" | "agent" | "remote"; name?: string; verified: "mesh" | "bridge" };
 }
 interface FabricAgentHandle {
+  /** Spawn-time accounting snapshot. Older records can omit these fields. */
+  parentSession?: string | null;
+  parentRun?: string | null;
+  workItem?: string | null;
   /** A model-chosen tiny shortening was ignored; use >=300000ms for lane/audit timeboxes. */
   timeoutNote?: { code: "AGENT_TIMEOUT_BELOW_SHORTENING_FLOOR"; requestedTimeoutMs: number; effectiveTimeoutMs: number; minimumTimeoutMs: number };
   /** Policy switch/audit diagnostics; warnings never override the run status. */
@@ -368,8 +376,6 @@ interface FabricAgentHandle {
   promptRetentionMismatch?: boolean;
   /** Immediate spawning participant, distinct from rootId. */
   spawner?: { id: string; kind: "main" | "agent" | "actor"; runId?: string };
-  /** Present on terminal status snapshots when the full log was retained. */
-  compactionSkipped?: string;
   /** One-based FIFO admission position; present only while queued. */
   queuePosition?: number;
   /** Resolved Fabric kernel, absent for non-Fabric runners. */
@@ -418,8 +424,6 @@ interface FabricAgentResult extends FabricAgentHandle {
   via?: string;
   /** Canonical launch selection when via is present; may differ from observed model. */
   selectedModel?: string;
-  /** Terminal event-log optimization was skipped; the full original log remains. */
-  compactionSkipped?: string;
   task: string;
   startedAt: number;
   finishedAt?: number;
@@ -829,6 +833,8 @@ interface FabricActorSlotClaim {
   ifVersion: number;
 }
 interface FabricActorRequestBase extends FabricActorBatching {
+  /** Canonical GitHub issue or pull request URL; omitted inherits at creation. */
+  workItem?: string;
   /** Deduplicate durable creates on the same host; reuse for retries within 10 minutes (last 256 results). */
   idempotencyKey?: string;
   /** Reuse the exact won revision with the same retry identity; never refresh after uncertainty. */
@@ -933,6 +939,7 @@ interface FabricActorRequeueResult {
   notQueued: Array<{ itemId: string; source: string; reason: string }>;
 }
 interface FabricActorInfo extends FabricActorBatching {
+  workItem?: string | null;
   /** Only on agents.stop({ dropQueued: true }) when work was archived: the archive, its sha256 and what it holds. */
   stoppedQueue?: { archive: string; sha256: string; counts: FabricActorQueueCounts };
   /** Only on agents.setActivationFilter({ dropQueued: true }): queued items moved to the dead-letter queue. */
@@ -1205,7 +1212,7 @@ interface FabricAgentsApi {
   members(args?: { scope?: FabricParticipantScope; kinds?: FabricParticipantKind[]; includeStale?: boolean }): Promise<FabricParticipantInfo[]>;
   /** lineage mirrors PI_FABRIC_LINEAGE in child workers. */
   self(): Promise<FabricParticipantInfo & { actor?: FabricActorActivationIdentity; lineage?: {
-    version: 1; rootSessionId: string; parentSessionId?: string; parentRunId?: string;
+    version: 1; rootSessionId: string; parentSessionId?: string; parentRunId?: string; workItem?: string | null;
     runId: string; depth: number; childIndex: number; worker: true;
   } }>;
   main(): Promise<FabricMainAgentInfo>;

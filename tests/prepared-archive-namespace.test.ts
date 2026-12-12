@@ -169,6 +169,10 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
       if (sql.trim() === "BEGIN IMMEDIATE") { transactions.add(this); begins++; }
       if (/^(ROLLBACK|COMMIT)$/.test(sql.trim())) transactions.delete(this);
     });
+    // The shard preparation shares the common directory with the receipt preparation: settled and
+    // unchanged since before the receipt barrier fsynced it, it is not fsynced a second time.
+    const shared = commonDirectory(f.leaf, f.root);
+    const sharedSettled = reduced && ctimeSettled(fs.lstatSync(shared, { bigint: true }).ctimeNs, BigInt(Date.now()) * 1_000_000n);
     const measured = observe(f, { append: file => {
       if (file === path.join(f.root, "events.jsonl")) appendedInSql = transactions.size > 0;
     } });
@@ -209,7 +213,9 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
       expect(indexDirs(measured, phase)).toContain(directory); // Safety remains meaningful on baseline.
     }
     const offLock = measured.barriers.filter(b => b.directory && !b.held).map(b => b.file);
-    expect(offLock).toEqual([...chain(path.join(f.root, "event-receipts")), ...(reduced ? [...shardParents] : [])]);
+    expect(offLock).toEqual([...chain(path.join(f.root, "event-receipts")),
+      ...(reduced ? shardParents.filter(directory => !(sharedSettled && directory === shared)) : [])]);
+    if (reduced) expect(offLock.filter(directory => directory === shared)).toHaveLength(sharedSettled ? 1 : 2);
     // Every borrowed shard link was paid before any index rename of this publish.
     if (reduced) for (const directory of shardParents) {
       const paid = measured.events.indexOf(`fsync:${directory}`, measured.events.indexOf(`fsync:${path.join(f.root, "event-receipts")}`) + 1);
@@ -288,6 +294,28 @@ describe.skipIf(process.platform === "win32")("prepared archive prefix: independ
     // link (both ends recent) is paid. Phase 1: begin()'s PENDING.json moved the archive root too.
     expect(sorted(indexDirs(measured, 0))).toEqual(sorted([f.leaf, indexRoot]));
     expect(sorted(indexDirs(measured, 1))).toEqual(sorted([f.leaf, indexRoot, f.archive]));
+  });
+
+  it("the common directory is fsynced once before the lock, twice when it changed within its settle time", async () => {
+    const f = await fixture();
+    if (!linuxPrefixCapable(f.root)) return; // Only the eligible path prepares the shard ancestry.
+    const shared = commonDirectory(f.leaf, f.root), offLock = (measured: ReturnType<typeof observe>) =>
+      measured.barriers.filter(b => b.directory && !b.held && b.file === shared).length;
+    // One fresh publish each (a repeat would also confirm its receipt's full chain after release).
+    const settled = observe(f);
+    await f.side.publish(command("shared-settled"), [sender.id]);
+    expect(offLock(settled)).toBe(1); // the receipt preparation's barrier holds it for the shard preparation
+    vi.restoreAllMocks();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    // A change just before the receipt preparation: its fsync may not hold a same-tick second change,
+    // so the shard preparation fsyncs the common directory again after reading its time.
+    const scratchEntry = path.join(shared, "recent");
+    fs.mkdirSync(scratchEntry); fs.rmdirSync(scratchEntry);
+    const recent = observe(f);
+    await f.side.publish(command("shared-recent"), [sender.id]);
+    expect(offLock(recent)).toBe(2);
+    vi.restoreAllMocks();
+    for (const key of ["shared-settled", "shared-recent"]) await retryExactlyOnce(f, key);
   });
 
   it("a whole-second ctime settles only after one second plus a tick, a nanosecond ctime after 200 ms", () => {

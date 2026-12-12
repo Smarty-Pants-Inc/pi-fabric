@@ -1,4 +1,4 @@
-import { childProcessEnvironment } from "./core/atomic-write.js";
+import { childProcessEnvironment, writeJsonAtomic } from "./core/atomic-write.js";
 // mesh-bridge (smarty-dev#2004): link this host's Fabric mesh to one remote host's mesh.
 //
 //   mesh-bridge run --mesh ROOT --name LOCAL --remote NAME --cursor FILE --ssh HOST [--ssh-key KEY]
@@ -19,7 +19,7 @@ import { Worker } from "node:worker_threads";
 import { serveBridgeAgentWorker, type BridgeAgentWorkerData } from "./mesh/bridge-agent.js";
 import { readMeshStateMovedMarker } from "./mesh/backend-fence.js";
 import { BRIDGE_STALL_ALARM_TOPIC, bridgeStartDeadlineMs, DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FACTORY_RATE, MeshBridge, RemoteBridgeSide,
-  StoreBridgeSide, validBridgeName, type BridgeStallAlarm } from "./mesh/bridge.js";
+  StoreBridgeSide, isBridgeReleaseSha, validBridgeName, type BridgeStallAlarm } from "./mesh/bridge.js";
 import { BridgeRelayProtocolMismatchError, BridgeRelayUnavailableError, startBridgeRelay } from "./mesh/bridge-relay.js";
 import { BRIDGE_DELIVERY_AGE_ALERT_MS, type BridgeDeliveryAgeAlarm } from "./mesh/bridge-delivery-age.js";
 import { publishBridgeLegacyBaselineAlarm, type BridgeLegacyBaselineAlarm } from "./mesh/bridge-baseline-alarms.js";
@@ -41,6 +41,7 @@ const HANDOFF_USAGE: ReadonlyMap<string, string> = new Map([
 const USAGE = `usage:
   mesh-bridge run --mesh ROOT --name LOCAL --remote NAME --cursor FILE [--lock-protocol 1|2] [--max-state-bytes BYTES] [--call-timeout-ms MS] [--log-level info|debug] [--factory-rate PER_MINUTE] [--factory-burst N] [--factory-bytes BYTES_PER_MINUTE] [--factory-byte-burst BYTES] (--ssh HOST [--ssh-key KEY] [--ssh-port N] [--ssh-known-hosts FILE] | -- COMMAND...)
   mesh-bridge agent --mesh ROOT --peer NAME [--lock-protocol 1|2] [--max-state-bytes BYTES] [--log-level info|debug]
+  mesh-bridge status --cursor FILE
 ${[...HANDOFF_USAGE.values()].map((line) => `  ${line}`).join("\n")}`;
 
 /**
@@ -112,6 +113,15 @@ export const openBridgeStore = (
   usage: UsageFault = (message) => new Error(message),
 ): MeshStore => new MeshStore(root, MAX_EVENT_BYTES, MAX_READ_EVENTS, { ...bridgeStoreOptions(flags, usage), ...options });
 const log = (message: string): void => void process.stderr.write(`mesh-bridge: ${message}\n`);
+const bridgeStatusPath = (cursorPath: string): string => `${path.resolve(cursorPath)}.status.json`;
+
+// Identify the package actually running, not a deployment variable, working directory, or SSH target.
+const ownBridgeRelease = (): string | null => {
+  try {
+    const name = path.basename(fs.realpathSync(fileURLToPath(new URL("../", import.meta.url))));
+    return isBridgeReleaseSha(name) ? name : null;
+  } catch { return null; }
+};
 
 const runAgent = async (flags: Map<string, string>): Promise<void> => {
   const peer = required(flags, "peer");
@@ -125,7 +135,7 @@ const runAgent = async (flags: Map<string, string>): Promise<void> => {
   // Resolve at this CLI entry, not a shared chunk or a mutable installed-generation alias.
   const worker = new Worker(new URL(import.meta.url.endsWith(".ts")
     ? "./mesh/bridge-agent-worker.ts" : "./mesh/bridge-agent-worker.js", import.meta.url), { workerData });
-  await serveBridgeAgentWorker(worker, process.stdin, process.stdout, logLevel === "debug" ? log : undefined);
+  await serveBridgeAgentWorker(worker, process.stdin, process.stdout, logLevel === "debug" ? log : undefined, ownBridgeRelease());
 };
 
 /** Grace period after clean stdin EOF before terminating a stuck transport child. */
@@ -243,6 +253,7 @@ export const runBridge = async (
   let bridge: MeshBridge | undefined;
   let relay: Awaited<ReturnType<typeof startBridgeRelay>> | undefined;
   let starting: Promise<void> | undefined;
+  let releaseAlarm: Promise<void> | undefined;
   let stopDeadline: number | undefined;
   let abortListener: (() => void) | undefined;
   let code = 0;
@@ -318,10 +329,30 @@ export const runBridge = async (
     starting = (async () => {
       await linked.hello();
       if (signal.aborted) return;
+      const hubRelease = ownBridgeRelease();
+      const agentRelease = linked.agentRelease;
+      const releaseComparison = !hubRelease || !agentRelease ? "unknown" : hubRelease === agentRelease ? "match" : "mismatch";
+      const status = { v: 1, host: localName, peer: remoteName, agentProtocol: linked.protocolVersion,
+        hubRelease, agentRelease, releaseComparison, observedAt: new Date().toISOString() };
+      try { writeJsonAtomic(bridgeStatusPath(cursorPath), status, { newline: true }); }
+      catch { log(`could not write handshake status for ${localName} <-> ${remoteName}`); }
+      const warning = releaseComparison === "mismatch"
+        ? `remote agent release ${agentRelease} differs from hub release ${hubRelease}`
+        : hubRelease && !agentRelease ? `remote agent release unknown (not reported); cannot compare with hub release ${hubRelease}` : undefined;
+      if (warning) log(`WARN ${localName} <-> ${remoteName}: ${warning}`);
       // A retryable first-pass refusal (busy custody: another link's pass holds a lease gate) backs off and
       // starts again; only a permanent refusal, the transport or the start deadline ends the link (smarty-dev#13645).
       await running.startWithBackoff(Math.max(0, startBy - Date.now()));
       if (signal.aborted) return;
+      // A new link starts at the current log heads. Publish after its cursor is established
+      // so that even the first release alarm can reach an addressed remote Main.
+      if (warning) {
+        const to = meshAlarmRecipient();
+        // A contended alarm write must not delay startup or affect the transport.
+        if (to) releaseAlarm = local.store.publish({ topic: "ops.owner", kind: "bridge.release.alarm",
+          from: { id: `bridge:${localName}`, name: "mesh-bridge", kind: "main" }, to, text: warning, data: status })
+          .then(() => undefined, () => log(`could not publish bridge release alarm for ${localName} <-> ${remoteName}`));
+      }
       if (process.platform === "linux") {
         try {
           const startedRelay = await startBridgeRelay({ localName, remoteName, meshRoot: local.store.root,
@@ -377,7 +408,7 @@ export const runBridge = async (
     relay = undefined;
     const bridgeStop = bridge?.stop() ?? Promise.resolve();
     const childStop = stopTransport();
-    await within(Promise.all([relayClose, bridgeStop, childStop]));
+    await within(Promise.all([relayClose, bridgeStop, childStop, releaseAlarm]));
     local.store.closeState();
   }
   return signal.aborted ? 0 : spawnError ? 1 : code;
@@ -446,6 +477,16 @@ export const main = async (
     }
   }
   const { mode, flags, command } = parseArgs(argv);
+  if (mode === "status") {
+    const file = bridgeStatusPath(required(flags, "cursor"));
+    try { out(JSON.parse(fs.readFileSync(file, "utf8"))); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      log("no handshake status for the given cursor");
+      return 1;
+    }
+    return 0;
+  }
   if (mode === "agent") {
     await runAgent(flags);
     return 0;

@@ -434,6 +434,10 @@ export class FabricState {
     return this.#current()?.mainOwnsProviderRecovery() ?? false;
   }
 
+  mainProviderRetryHold() {
+    return this.#current()?.mainProviderRetryHold();
+  }
+
   reportMainProviderError(message: string): Promise<unknown> {
     return this.#required().reportMainProviderError(message);
   }

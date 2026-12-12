@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from "node:timers";
@@ -15,6 +16,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { FOLLOW_UP_LIMITS, MainAgentController } from "../src/main-agent.js";
 import { registerMainProviderRecovery } from "../src/main-provider-recovery.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 const from = { id: "session:peer", name: "peer", kind: "main" as const };
 const gate = () => {
@@ -24,11 +26,11 @@ const gate = () => {
 };
 // Lifecycle hooks drive the fixture. This real-time deadline only bounds a missing event;
 // advancing the provider deadline must not advance Pi's compaction or provider work.
-const bounded = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+const bounded = async <T>(promise: Promise<T>, label: string, deadlineMs = 2_000): Promise<T> => {
   let timer: ReturnType<typeof realSetTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      timer = realSetTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 2_000);
+      timer = realSetTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), deadlineMs);
     })]);
   } finally {
     if (timer) realClearTimeout(timer);
@@ -41,7 +43,7 @@ type JournalItem = { id: string; handed?: boolean };
 const setup = async (flushMs: number, nativeRetries?: number) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-backoff-real-pi-"));
   const journal = path.join(root, "followups.json");
-  const manager = SessionManager.create(root, path.join(root, "sessions"));
+  const manager = SessionManager.create(root, createKeptTraceDirectory("main-backoff-real-pi"));
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
@@ -118,7 +120,7 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
     .filter(entry => entry.type === "custom_message" && entry.customType === "pi-fabric-agent-message")
     .flatMap(entry => ids(entry.details!));
   const deliver = (label: string) => main.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,
-    delivery: "followUp", deliveryId: label });
+    delivery: "followUp", deliveryId: label, ...(label === "newest" ? {} : { source: "fabric-host" }) });
   return {
     main, session, faux, journal, manager, preparing, preparation, completing, completion, retryStarted, retryResponse,
     handoffs, releases, inputs, turns, failures, journalItems, persisted, deliver,
@@ -184,6 +186,151 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
   };
 };
 
+// smarty-dev#25134: real Pi 1.1.0 and its Anthropic transport, not a synthetic assistant error.
+// Normally only deadlines are accelerated. Set FABRIC_25134_WALL_CLOCK=1 to use real time too.
+describe("connection recovery on a real Pi Main (#25134)", () => {
+  const wallClock = process.env.FABRIC_25134_WALL_CLOCK === "1";
+  it.each(["already queued", "followUp", "steer", "429 Retry-After"] as const)("restores delivery: %s", async delivery => {
+    const rateLimit = delivery === "429 Retry-After";
+    const useWallClock = wallClock && !rateLimit;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-connection-real-pi-"));
+    const agentDir = path.join(root, "agent");
+    const manager = SessionManager.create(root, createKeptTraceDirectory("main-connection-real-pi"));
+    const request = gate(), failed = gate(), recovered = gate();
+    const errors: string[] = [];
+    const handoffs: Array<{ at: number; ids: string[] }> = [];
+    let main!: MainAgentController;
+    let failedAt = 0;
+    let lastTurn: string | undefined;
+    let messageId: string | undefined;
+    let body = "";
+    let requestAt = 0;
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      let input = "";
+      req.setEncoding("utf8");
+      req.on("data", chunk => { input += chunk; });
+      req.on("end", () => {
+        if (++requests === 1 && rateLimit) {
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "90" });
+          res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "try again later" } }));
+          return;
+        }
+        body = input;
+        requestAt = Date.now();
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const ev = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        ev("message_start", { message: { id: "msg_recovered", type: "message", role: "assistant", model: "offline-opus", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } });
+        ev("content_block_start", { index: 0, content_block: { type: "text", text: "processed work" } });
+        ev("content_block_stop", { index: 0 });
+        ev("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+        ev("message_stop", {});
+        res.end();
+        request.resolve();
+      });
+    });
+    const listen = (port: number) => new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+    });
+    const closeServer = () => new Promise<void>(resolve => server.close(() => resolve()));
+    await listen(0);
+    const port = (server.address() as { port: number }).port;
+    if (!rateLimit) await closeServer(); // The pinned client now gets a real ECONNREFUSED, not an HTTP error.
+    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
+    runtime.registerProvider("offline", { baseUrl: `http://127.0.0.1:${port}`, api: "anthropic-messages", apiKey: "offline",
+      models: [{ id: "offline-opus", name: "Offline Opus", contextWindow: 200_000, maxTokens: 4096, reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] });
+    const deliver = (mode: "followUp" | "steer") => main.deliverAgent({ from, message: "resume queued work", delivery: mode, deliveryId: "resume-work" });
+    const loader = new DefaultResourceLoader({ cwd: root, agentDir, noExtensions: true, noSkills: true,
+      noPromptTemplates: true, noThemes: true, noContextFiles: true, extensionFactories: [{ name: "connection-recovery", factory: pi => {
+        registerMainProviderRecovery(pi, { halted: () => false, report: async () => { failed.resolve(); },
+          providerRetryHold: () => main.providerRetryHold?.() });
+        pi.on("turn_end", event => {
+          if (event.message.role !== "assistant") return;
+          lastTurn = event.message.stopReason;
+          if (lastTurn !== "error") return;
+          errors.push(event.message.errorMessage ?? "");
+          failedAt = Date.now();
+          if (delivery === "already queued" && errors.length === 2) {
+            const receipt = deliver("followUp");
+            expect(receipt).toMatchObject({ triggered: false, pendingFollowUps: 1 });
+            messageId = receipt.messageId;
+          }
+        });
+        pi.on("agent_settled", () => { if (lastTurn === "stop") recovered.resolve(); });
+        pi.on("session_start", (_event, context) => {
+          const send = pi.sendMessage.bind(pi);
+          vi.spyOn(pi, "sendMessage").mockImplementation((message, options) => {
+            if (message.customType === "pi-fabric-agent-message" && options?.triggerTurn) {
+              handoffs.push({ at: Date.now(), ids: ids(message.details as Details) });
+            }
+            return send(message, options);
+          });
+          main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true);
+          main.attachFollowUpDrain(context, 120_000, path.join(root, "followups.json"));
+        });
+      } }] });
+    await loader.reload();
+    const { session } = await createAgentSession({ cwd: root, agentDir, modelRuntime: runtime,
+      model: runtime.getPhysicalModel("offline", "offline-opus")!, resourceLoader: loader,
+      sessionManager: manager, noTools: "all", settingsManager: SettingsManager.inMemory({
+        retry: { enabled: false, provider: { maxRetries: rateLimit ? 1 : 0 } }, compaction: { enabled: false },
+      }) });
+    try {
+      await session.bindExtensions({});
+      if (!useWallClock) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      await bounded(session.prompt("start during the outage"), "first failed turn");
+      if (rateLimit) {
+        expect(errors).toEqual([expect.stringMatching(/^Server requested 90s retry delay \(max: 60s\)\. 429 /)]);
+        const receipt = deliver("followUp");
+        expect(receipt).toMatchObject({ triggered: false, reason: `provider-backoff until ${new Date(failedAt + 90_000).toISOString()}` });
+        await vi.advanceTimersByTimeAsync(failedAt + 89_999 - Date.now());
+        expect(handoffs).toEqual([]);
+        expect(requests).toBe(1); // Neither a peer nor Fabric's separate one-shot retry bypasses Retry-After.
+        await vi.advanceTimersByTimeAsync(1);
+        await bounded(request.promise, "rate limit expiry request");
+        await bounded(recovered.promise, "successful rate limit settlement");
+        expect(handoffs).toEqual([{ at: failedAt + 90_000, ids: [receipt.messageId] }]);
+        expect(body).toContain("resume queued work");
+        expect(requests).toBe(2);
+        return;
+      }
+      if (!useWallClock) await vi.advanceTimersByTimeAsync(1_000); // Existing one-shot Main recovery, not a fixture retry.
+      await bounded(failed.promise, "BLOCKED after the second refused turn");
+      await bounded(session.waitForIdle(), "failed Main idle");
+      expect(errors).toEqual(["Connection error.", "Connection error."]);
+      expect(body).toBe("");
+      await listen(port);
+      const restoredAt = Date.now();
+      const receipt = delivery === "already queued" ? undefined : deliver(delivery);
+      messageId ??= receipt?.messageId;
+      if (!useWallClock) {
+        if (!handoffs.length) await vi.advanceTimersByTimeAsync(60_000);
+        // Observe the actual base retry too, so RED has a measured delay, not just a timeout.
+        if (!handoffs.length) await vi.advanceTimersByTimeAsync(failedAt + 120_000 - Date.now());
+      }
+      await bounded(request.promise, "real HTTP request after the port reopened", useWallClock ? 60_000 : 2_000);
+      await bounded(recovered.promise, "successful Pi settlement");
+      expect(body).toContain("resume queued work");
+      expect(handoffs.map(handoff => handoff.ids)).toEqual([[messageId]]);
+      const elapsed = handoffs[0]!.at - restoredAt;
+      console.info(`connection recovered (${delivery}, ${useWallClock ? "wall clock" : "controlled deadline"}): handoff ${elapsed} ms after reopen, HTTP ${requestAt - restoredAt} ms; ${receipt?.reason ?? "no new hold receipt"}`);
+      if (delivery === "already queued") expect(elapsed).toBeLessThanOrEqual(60_000);
+      else if (useWallClock) expect(receipt?.triggered).toBe(true);
+      else expect(elapsed).toBe(0);
+    } finally {
+      main?.closeFollowUpDrain();
+      vi.useRealTimers();
+      await bounded(session.abort(), "connection session teardown");
+      session.dispose();
+      server.closeAllConnections();
+      await closeServer();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, wallClock ? 70_000 : 15_000);
+});
+
 describe("new deliveries after the provider block notice in real Pi", () => {
   it.each([
     ["followUp", 0, "stop"], ["followUp", 3, "stop"], ["steer", 3, "stop"], ["followUp", 3, "error"],
@@ -194,7 +341,7 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       let receivedWork = false;
       f.faux.setResponses([
         error("Unstructured interruption"),
-        ...Array.from({ length: 1 + nativeRetries }, () => error("socket hang up")),
+        ...Array.from({ length: 1 + nativeRetries }, () => error("503 service unavailable")),
         context => {
           receivedWork = JSON.stringify(context.messages).includes("new actionable work");
           return deliveryOutcome === "error" ? error("Unstructured interruption") : fauxAssistantMessage("new delivery processed");
@@ -207,13 +354,14 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       expect(f.faux.state.callCount).toBe(2 + nativeRetries);
       const blocked = () => f.session.messages.filter(message => message.role === "custom" &&
         message.customType === "pi-fabric-provider-blocked");
-      expect(blocked()).toMatchObject([{ content: "BLOCKED: provider error: unclassified", display: true }]);
+      expect(blocked()).toMatchObject([{ content: "BLOCKED: provider error: 503", display: true }]);
       expect(f.main.info(f.main.bindingContext()).pendingMessages).toBe(false);
       expect(f.session.isIdle).toBe(true);
       const beforeDelivery = f.starts();
       const settledAt = Date.now();
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-      const receipt = f.main.deliverAgent({ from, message: "new actionable work", delivery, deliveryId: "blocked-wake" });
+      // A host delivery exercises the full backoff even though a new peer could expedite it.
+      const receipt = f.main.deliverAgent({ from, message: "new actionable work", delivery, deliveryId: "blocked-wake", source: "fabric-host" });
       expect(receipt).toMatchObject({ queued: true, triggered: false, pendingFollowUps: 1 });
       const deadline = Date.parse(receipt.reason!.replace("provider-backoff until ", ""));
       expect(deadline - f.failedAt()).toBeGreaterThanOrEqual(120_000);

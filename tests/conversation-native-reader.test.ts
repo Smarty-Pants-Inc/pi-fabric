@@ -2,8 +2,7 @@ import "./fixtures/conversation-host.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { compactTerminalRunLog } from "../src/worker/run-log.js";
-import { descriptorIdentity, fileIdentity, replaceGeneration, retainCompactionGeneration } from "./helpers/native-reader-file-generation.js";
+import { descriptorIdentity, fileIdentity, legacyElision, replaceEventGeneration, replaceGeneration } from "./helpers/native-reader-file-generation.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   NativeConversationReader,
@@ -480,8 +479,7 @@ describe("native conversation reader — paging and rollover", () => {
   });
 
   it.each([false, true])("reloads replacement coverage without old payload ghosts (follow=%s)", (follow) => {
-    const directory = fs.mkdtempSync(path.resolve(".native-replacement-"));
-    temporaryDirectories.push(directory);
+    const directory = makeWorkspace();
     const file = path.join(directory, "events.jsonl");
     const records = (prefix: string, padding: number) => Array.from({ length: 180 }, (_, index) => ({
       type: "message_end",
@@ -508,8 +506,7 @@ describe("native conversation reader — paging and rollover", () => {
   });
 
   it.each([false, true])("preserves loaded session pages but drops old run coverage on rollover (follow=%s)", (follow) => {
-    const directory = fs.mkdtempSync(path.resolve(".native-replacement-"));
-    temporaryDirectories.push(directory);
+    const directory = makeWorkspace();
     const session = writeSession(directory, [sessionHeader, ...Array.from({ length: 160 }, (_, index) => ({
       ...entryBase(`s${index}`, index ? `s${index - 1}` : null),
       type: "message", message: { role: "user", content: `session-${index}:${"s".repeat(4000)}`, timestamp: index },
@@ -574,7 +571,7 @@ describe("native conversation reader — paging and rollover", () => {
     reader.clear();
   });
 
-  it.each([false, true])("preserves 41 loaded messages through production compaction and reads the 54-message page (follow=%s)", (follow) => {
+  it.each([false, true])("preserves 41 loaded messages through a legacy elided generation and reads the 54-message page (follow=%s)", (follow) => {
     const file = path.join(makeWorkspace(), "events.jsonl");
     const events = Array.from({ length: 160 }, (_, index) => {
       const content = [{ type: "text", text: `body-${index}:${"x".repeat(9 * 1024)}` }];
@@ -592,8 +589,8 @@ describe("native conversation reader — paging and rollover", () => {
     const before = reader.loadOlder(2)!;
     expect(before.messages).toHaveLength(41);
     const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 160 });
+    replaceEventGeneration(file, events.map(event => event.type === "tool_execution_end"
+      ? { ...event, result: legacyElision(event.result) } : event));
     expect(fileIdentity(file)).not.toBe(inode);
     const after = reader.read(input, follow);
     expect(after.messages).toHaveLength(54);
@@ -643,7 +640,10 @@ describe("native conversation reader — paging and rollover", () => {
     reader.clear();
   });
 
-  it.each([false, true])("preserves pinned events coverage across production compaction with unread replacement (follow=%s)", (follow) => {
+  it.each([
+    { follow: false, replace: false }, { follow: true, replace: false },
+    { follow: false, replace: true }, { follow: true, replace: true },
+  ])("preserves pinned events coverage through settlement (follow=$follow, legacyReplacement=$replace)", ({ follow, replace }) => {
     const file = path.join(makeWorkspace(), "events.jsonl");
     const triplet = (index: number) => {
       const toolCallId = `unread-${index}`;
@@ -655,20 +655,24 @@ describe("native conversation reader — paging and rollover", () => {
         { type: "message_end", message: { role: "toolResult", toolCallId, toolName: "bash", content, details, isError: false, timestamp: index + 1 } },
       ];
     };
-    fs.writeFileSync(file, jsonl(Array.from({ length: 160 }, (_, i) => triplet(i)).flat()));
+    const events = Array.from({ length: 162 }, (_, i) => triplet(i));
+    fs.writeFileSync(file, jsonl(events.slice(0, 160).flat()));
     const reader = new NativeConversationReader();
-    const input = source({ eventsFile: file, status: "completed" });
+    const input = source({ eventsFile: file, status: "running" });
     reader.read(input, false);
     const before = reader.loadOlder(2)!;
     expect(before.messages).toHaveLength(41);
-    fs.appendFileSync(file, jsonl([...triplet(160), ...triplet(161)]));
     const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 162 });
-    expect(fileIdentity(file)).not.toBe(inode);
-    const compacted = fs.readFileSync(file, "utf8");
-    expect(compacted).toContain('"elided":true');
-    const after = reader.read(input, follow);
+    fs.appendFileSync(file, jsonl(events.slice(160).flat()));
+    if (replace) {
+      replaceEventGeneration(file, events.flatMap(([start, end, canonical]) => [
+        start, { ...end, result: legacyElision(end!.result) }, canonical,
+      ]));
+      expect(fileIdentity(file)).not.toBe(inode);
+    } else {
+      expect(fileIdentity(file)).toBe(inode);
+    }
+    const after = reader.read({ ...input, status: "completed" }, follow);
     expect(after.messages.filter((message) => message.timestamp >= 120 && message.timestamp <= 160)).toEqual(before.messages);
     expect(after.messages.at(-1)?.timestamp).toBe(follow ? 162 : 160);
     expect(after.hasNewer).toBe(!follow);
@@ -679,7 +683,9 @@ describe("native conversation reader — paging and rollover", () => {
     expect(tool).toMatchObject({ args: { index: 161 }, status: "completed", argsComplete: true, result: { details: { retained: 161 } } });
     expect(JSON.stringify(tool?.result)).toContain("body-161:");
     expect(reader.loadNewer()!.messages).toEqual(newer.messages);
-    expect(reader.loadOlder(4)!.messages).toHaveLength(162);
+    const history = reader.loadOlder(10)!;
+    expect(history.hasMore).toBe(false);
+    expect(history.messages).toEqual(events.map(trio => trio[2]!.message));
     reader.clear();
   });
   it.each(["session", "events"] as const)("rejects ambiguous %s replacement boundaries and reparses a restored generation", (kind) => {
@@ -709,7 +715,7 @@ describe("native conversation reader — paging and rollover", () => {
     reader.clear();
   });
 
-  it("keeps an unread durable canonical result pending after compacting a loaded execution end across suspension", () => {
+  it("keeps an unread durable canonical result pending after replacing a loaded execution end with a legacy marker across suspension", () => {
     const file = path.join(makeWorkspace(), "events.jsonl");
     const content = [{ type: "text", text: "full-result:" + "x".repeat(9 * 1024) }];
     const details = { exact: { audit: [1, 2, 3] } };
@@ -725,11 +731,9 @@ describe("native conversation reader — paging and rollover", () => {
     expect(before.streaming.tools[0]?.result).toEqual(result);
     expect(reader.suspend()).toBe(true);
     const canonical = { role: "toolResult", toolCallId: "boundary", toolName: "bash", content, details, isError: false, timestamp: 9 };
-    fs.appendFileSync(file, jsonl([{ type: "message_end", message: canonical }]));
-    const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 1 });
-    expect(fileIdentity(file)).not.toBe(inode);
+    const original = fs.readFileSync(file, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    replaceEventGeneration(file, [original[0], original[1], { ...original[2], result: legacyElision(result) },
+      { type: "message_end", message: canonical }]);
     const pinned = reader.read(input, false);
     expect(pinned.messages).toEqual([]);
     expect(pinned.hasNewer).toBe(true);
@@ -1106,7 +1110,7 @@ describe("native conversation reader — replacement read I/O", () => {
 });
 
 describe("native conversation reader — initial recovery generation", () => {
-  it.each(["missing", "initial EIO"] as const)("admits metadata-only pinned %s recovery before production replacement", (failure) => {
+  it.each(["missing", "initial EIO"] as const)("admits metadata-only pinned %s recovery before legacy replacement", (failure) => {
     const file = path.join(makeWorkspace(), "events.jsonl");
     const message = { ...toolResultMessage("metadata-only", "full-result:" + "x".repeat(9 * 1024), 9, true),
       metadata: { provenance: "canonical-only", nested: { retained: [1, 2, 3] } } };
@@ -1148,16 +1152,9 @@ describe("native conversation reader — initial recovery generation", () => {
     expect(metadataOnly.hasNewer).toBe(true);
     expect(reads).not.toHaveBeenCalled(); // identity observed, zero records consumed
     reads.mockRestore();
-    fs.appendFileSync(file, jsonl([{ type: "message_end", message }]));
-    const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    const compacted = compactTerminalRunLog(file, "failed");
-    expect(compacted).toMatchObject({ compacted: 1 });
-    expect(compacted.error).toBeUndefined();
-    expect(fileIdentity(file)).not.toBe(inode);
-    const records = fs.readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
-    expect(records[1].resultMetadata).toEqual({ customFlag: result.customFlag });
-    expect(records[2]).toEqual({ type: "message_end", message });
+    const [start, end] = prefix.trimEnd().split("\n").map(line => JSON.parse(line));
+    replaceEventGeneration(file, [start, { ...end, result: legacyElision(result), resultMetadata: { customFlag: result.customFlag } },
+      { type: "message_end", message }]);
     const completed = reader.loadNewer()!;
     expect(completed.messages).toEqual([message]);
     expect(completed.streaming.tools).toEqual([{ toolCallId: message.toolCallId, toolName: "bash", args,
@@ -1176,7 +1173,7 @@ describe("native conversation reader — initial recovery generation", () => {
   it.each([
     ["missing", true], ["missing", false], ["initial EIO", true], ["initial EIO", false],
     ["readable", true], ["readable", false], ["loadLatest EIO", true], ["loadLatest EIO", false],
-  ] as const)("consumes canonical after %s recovery and production replacement (follow=%s)", (failure, follow) => {
+  ] as const)("consumes canonical after %s recovery and legacy replacement (follow=%s)", (failure, follow) => {
     const file = path.join(makeWorkspace(), "events.jsonl");
     const toolCallId = "recovered-call";
     const args = { command: "model-free", nested: { keep: [1, 2] } };
@@ -1262,22 +1259,14 @@ describe("native conversation reader — initial recovery generation", () => {
       expect(failedLatest.streaming.tools[0]?.result).toEqual({ content, details });
     }
     if (!follow) expect(reader.read(input, false).streaming.tools).toEqual(recovered.streaming.tools);
-    fs.appendFileSync(file, jsonl([{ type: "message_end", message: canonical }]));
-    const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    const compacted = compactTerminalRunLog(file, "failed");
-    expect(compacted).toMatchObject({ compacted: 1 });
-    expect(compacted.error).toBeUndefined();
-    expect(fileIdentity(file)).not.toBe(inode);
+    const [start, update, end] = prefix.trimEnd().split("\n").map(line => JSON.parse(line));
+    replaceEventGeneration(file, [start, update, { ...end, result: legacyElision(result), resultMetadata: { customFlag: result.customFlag } },
+      { type: "message_end", message: canonical }]);
     const bytes = fs.readFileSync(file);
-    const lines = bytes.toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
-    expect(lines[2].resultMetadata).toEqual({ customFlag: result.customFlag });
-    expect(lines[2].result).toEqual({ elided: true, bytes: Buffer.byteLength(JSON.stringify(result)) });
-    expect(lines[3]).toEqual({ type: "message_end", message: canonical });
     const canonicalStart = bytes.indexOf(Buffer.from('{"type":"message_end"'));
     const consumed = Buffer.byteLength(prefix);
     // A stale byte cursor lands inside the canonical JSON, not at a boundary
-    // or beyond EOF. This is the reviewer geometry, produced by the real writer.
+    // or beyond EOF. This is the geometry left by the old writer.
     expect(canonicalStart).toBeGreaterThan(0);
     expect(canonicalStart).toBeLessThan(consumed);
     expect(consumed).toBeLessThan(bytes.length);

@@ -27,13 +27,12 @@ export const replaceGeneration = (replacement: string, file: string): void => {
   expect(fileIdentity(file)).not.toEqual(before);
 };
 
-// Keep the reader's actual original inode alive without an open handle across
-// the production compactor's destination replacement (Windows-safe). Linking
-// back preserves that identity; compactTerminalRunLog still performs the real
-// rewrite/atomic rename. Retained paths live in each suite's cleaned workspace.
-export const retainCompactionGeneration = (file: string): void => {
-  const before = fileIdentity(file);
-  const retained = retainGeneration(file);
-  fs.linkSync(retained, file);
-  expect(fileIdentity(file)).toEqual(before);
+// Reader fixtures can replay a replacement left by an older writer. Construct
+// the known on-disk records directly instead of running a writer in the test.
+export const replaceEventGeneration = (file: string, records: readonly unknown[]): void => {
+  const replacement = `${file}.new`;
+  fs.writeFileSync(replacement, records.map(record => `${JSON.stringify(record)}\n`).join(""));
+  replaceGeneration(replacement, file);
 };
+
+export const legacyElision = (result: unknown) => ({ elided: true, bytes: Buffer.byteLength(JSON.stringify(result)) });

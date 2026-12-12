@@ -29,13 +29,16 @@ const setup = (flushMs: number, journal = true) => {
   const emit = (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) fn(event, ctx); };
   // A classified retryable error (5xx): an unclassified one (no status or body) alarms on the third
   // in a row instead (smarty-dev#8742, tests/main-provider-dead.test.ts).
-  const fail = () => {
+  const fail = (errorMessage = "503 upstream connect error") => {
     emit("agent_start");
-    emit("turn_end", { message: { stopReason: "error", errorMessage: "503 upstream connect error" } });
+    emit("turn_end", { message: { stopReason: "error", errorMessage } });
     emit("agent_before_settle", { outcome: "error" });
     emit("agent_settled", { outcome: "error" });
   };
-  const deliver = (delivery: "steer" | "followUp" = "followUp", extra = {}) => main.deliverAgent({ from, message: "resume work", delivery, ...extra });
+  // Host deliveries may run when the timer expires but do not spend the early peer wake.
+  const deliver = (delivery: "steer" | "followUp" = "followUp", extra = {}) => main.deliverAgent({
+    from, message: "resume work", delivery, source: "fabric-host", ...extra,
+  });
   return { main, pi, ctx, emit, fail, deliver, sent, released, state, root };
 };
 
@@ -55,6 +58,46 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(sent).toHaveLength(1);
     expect(sent[0]!.options).toMatchObject({ deliverAs: delivery, triggerTurn: true });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["Connection error.", "read ECONNRESET"])("#25134 spends one early peer wake per failure streak: %s", error => {
+    const { fail, main, sent, emit } = setup(flushMs);
+    const peer = (deliveryId: string, delivery: "followUp" | "steer" = "followUp") =>
+      main.deliverAgent({ from, message: "new work", delivery, deliveryId });
+    fail(error);
+    expect(peer("first")).toMatchObject({ triggered: true });
+    expect(peer("first")).toMatchObject({ duplicate: true, triggered: false });
+    fail(error); // The early attempt failed; a different delivery cannot erase the next hold.
+    const delay = 30_000;
+    expect(peer("second", "steer")).toMatchObject({ triggered: false,
+      reason: `provider-backoff until ${new Date(Date.now() + delay).toISOString()}` });
+    vi.advanceTimersByTime(delay - 1);
+    expect(sent).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(sent).toHaveLength(2);
+    emit("turn_end", { message: { stopReason: "stop" } });
+    fail(error);
+    expect(peer("third", "steer")).toMatchObject({ triggered: true });
+    expect(sent).toHaveLength(3);
+  });
+
+  it("keeps HTTP 503 on its full backoff even when the error text names a connection fault", () => {
+    const { fail, main, sent, emit } = setup(flushMs);
+    const peer = (deliveryId: string, delivery: "followUp" | "steer") =>
+      main.deliverAgent({ from, message: "new work", delivery, deliveryId });
+    for (const [id, delivery, delay] of [["first", "followUp", 60_000], ["second", "steer", 120_000],
+      ["after recovery", "steer", 60_000]] as const) {
+      if (id === "after recovery") emit("turn_end", { message: { stopReason: "stop" } });
+      fail("503 upstream ECONNRESET");
+      const before = sent.length;
+      expect(peer(id, delivery)).toMatchObject({ triggered: false,
+        reason: `provider-backoff until ${new Date(Date.now() + delay).toISOString()}` });
+      expect(peer(id, delivery)).toMatchObject({ duplicate: true, triggered: false });
+      vi.advanceTimersByTime(delay - 1);
+      expect(sent).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(sent).toHaveLength(before + 1);
+    }
   });
 
   it.each(["followUp", "steer"] as const)("holds a %s inside backoff, journals it and releases once at expiry", delivery => {
@@ -95,7 +138,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     ]);
     expect(vi.getTimerCount()).toBe(0);
     expect(f.released).not.toHaveBeenCalled();
-    const wake = replacement.deliverAgent({ from, message: "fresh wake", delivery: "followUp", deliveryId: "fresh-wake" });
+    const wake = replacement.deliverAgent({ from, message: "fresh wake", delivery: "followUp", deliveryId: "fresh-wake", source: "fabric-host" });
     expect(wake).toMatchObject({ triggered: false, pendingFollowUps: 1 });
     expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(59_999);
@@ -121,7 +164,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
   it.each(["bytes", "provenance"])("keeps split %s batches behind the next consecutive failure deadline", split => {
     const f = setup(flushMs);
     if (split === "provenance") vi.spyOn(f.main, "supportsProvenance").mockReturnValue(true);
-    f.fail();
+    f.fail("429 rate limited");
     const first = f.main.deliverAgent({ from, message: split === "bytes" ? "a".repeat(40_000) : "first", delivery: "followUp", verification: "mesh" });
     const second = f.main.deliverAgent({ from: split === "provenance" ? { ...from, id: "session:other" } : from, message: split === "bytes" ? "b".repeat(40_000) : "second", delivery: "followUp", verification: "mesh" });
     vi.advanceTimersByTime(60_000);
@@ -144,6 +187,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     const f = setup(flushMs);
     if (split === "provenance") vi.spyOn(f.main, "supportsProvenance").mockReturnValue(true);
     f.fail();
+    f.state.idle = false; // Seed the existing backlog before Pi can accept an early wake.
     const first = f.main.deliverAgent({ from, message: split === "bytes" ? "a".repeat(40_000) : "first", delivery: "followUp", verification: "mesh" });
     const second = f.main.deliverAgent({ from: split === "provenance" ? { ...from, id: "session:other" } : from, message: split === "bytes" ? "b".repeat(40_000) : "second", delivery: "followUp", verification: "mesh" });
     vi.advanceTimersByTime(10_000);
@@ -190,7 +234,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
   it.each(["aborted operation", "missing signal", "owner halt"])("does not release split batches after compaction with %s", control => {
     const f = setup(flushMs);
     f.fail();
-    for (const message of ["a", "b"]) f.main.deliverAgent({ from, message: message.repeat(40_000), delivery: "followUp" });
+    for (const message of ["a", "b"]) f.deliver("followUp", { message: message.repeat(40_000) });
     f.state.idle = false;
     const operation = new AbortController();
     if (control !== "missing signal") f.emit("session_before_compact", { reason: "manual", signal: operation.signal });
@@ -243,7 +287,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
   it.each(["steer", "followUp"] as const)("holds a fresh %s racing expiry until preflight and other busy work both end", delivery => {
     const f = setup(flushMs);
     f.fail();
-    const oldest = f.main.deliverAgent({ from, message: "a".repeat(40_000), delivery: "followUp" });
+    const oldest = f.deliver("followUp", { message: "a".repeat(40_000) });
     f.state.idle = false;
     let preflight = true;
     Object.assign(f.ctx, { isPromptPending: () => preflight });
@@ -287,7 +331,7 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     "retains $control after an expired busy deadline through slow completion (preflight=$preflight)", ({ control, preflight: initialPreflight }) => {
       const f = setup(flushMs);
       f.fail();
-      for (const message of ["a", "b"]) f.main.deliverAgent({ from, message: message.repeat(40_000), delivery: "followUp" });
+      for (const message of ["a", "b"]) f.deliver("followUp", { message: message.repeat(40_000) });
       f.state.idle = false;
       let preflight = initialPreflight;
       Object.assign(f.ctx, { isPromptPending: () => preflight });

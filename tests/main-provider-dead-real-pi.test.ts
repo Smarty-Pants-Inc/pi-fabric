@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { MeshStore } from "../src/mesh/store.js";
+import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
 
 // smarty-dev#8742 / PR #841: the real path. A real Pi process in RPC mode loads the BUILT Fabric
 // (dist/index.js) and talks to a local stub anthropic-messages provider; no mocks of Pi or Fabric.
@@ -35,10 +36,15 @@ const run = async (mode: Mode) => {
     req.on("end", () => {
       const summarizer = body.includes("context summarization assistant");
       const poisoned = !summarizer && body.includes(POISON);
-      const status = !poisoned ? 200 : mode === "unclassified" ? 0
-        : mode === "retryable" || mode === "pi-no-retry" ? 503 : mode === "refusal" ? 200 : 409;
+      const status = !poisoned || mode === "unclassified" || mode === "refusal" ? 200
+        : mode === "retryable" || mode === "pi-no-retry" ? 503 : 409;
       requests.push({ who: summarizer ? "summarizer" : "main", poisoned, status });
-      if (poisoned && mode === "unclassified") { req.socket.destroy(); return; }       // no status, no body
+      if (poisoned && mode === "unclassified") {
+        // A native SSE error with no HTTP error status, structured body, or recognised transport fault.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end("event: error\ndata: Unstructured interruption\n\n");
+        return;
+      }
       if (poisoned && mode === "refusal") {
         const responseId = `refusal-${randomUUID()}`;
         refusalIds.push(responseId);
@@ -94,7 +100,7 @@ const run = async (mode: Mode) => {
     env: { PI_CODING_AGENT_DIR: agentDir, PI_FABRIC_AGENT_DIR: path.join(root, "exports"), PI_FABRIC_MESH_ROOT: meshRoot,
       PI_FABRIC_PROJECT_ROOT: project, PI_FABRIC_RUN_ROOT: path.join(root, "runs"), HERDR_PANE_ID: "", HERDR_SOCKET_PATH: "", PI_OFFLINE: "1" },
     args: ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--approve",
-      "--no-builtin-tools", "--thinking", "off", "--session-dir", path.join(root, "sessions"),
+      "--no-builtin-tools", "--thinking", "off", "--session-dir", createKeptTraceDirectory(`fabric-8742-${mode}`),
       ...(mode === "pi-no-retry" ? ["-e", noRetryFixture] : []), "-e", entry] });
   const events: RpcEvent[] = [];
   client.onEvent(event => { events.push(event as RpcEvent); });
@@ -203,7 +209,7 @@ describe.runIf(process.env.FABRIC_8742_REAL_PI === "1")("real Pi + stub provider
     expect(result.meshLeaks).toEqual([]);
   }, 150_000);
 
-  it("unclassified (connection reset, no status or body): alarms provider-dead (unclassified) after three failures", async () => {
+  it("unclassified (unstructured SSE error): alarms provider-dead after three failures", async () => {
     const result = await run("unclassified");
     expect(result.notices.filter(n => n.startsWith("provider-dead"))).toEqual([
       expect.stringMatching(/^provider-dead \(unclassified\): 3 provider failures in a row without an HTTP status or error body\./),

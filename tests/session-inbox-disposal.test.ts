@@ -239,6 +239,21 @@ describe("Main followUp drain retires its wake loops on a disposed session (smar
     expect(fs.readFileSync(h.journal, "utf8")).toContain(receipt.messageId);
   });
 
+  it("a new connection-backoff delivery after disposal only journals the wake", async () => {
+    const h = setup({ idle: true });
+    h.emit("agent_start", {}, h.ctx);
+    h.emit("turn_end", { message: { stopReason: "error", errorMessage: "Connection error." } }, h.ctx);
+    h.emit("agent_before_settle", { outcome: "error" }, h.ctx);
+    h.emit("agent_settled", { outcome: "error" }, h.ctx);
+    h.dispose();
+    const receipt = h.deliver();
+    expect(receipt).toMatchObject({ triggered: false, pendingFollowUps: 1 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.sendMessage).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fs.readFileSync(h.journal, "utf8")).toContain(receipt.messageId);
+  });
+
   it("a live successor ctx bound by a later event still wakes Main (counterexample)", async () => {
     const h = setup();
     h.deliver();

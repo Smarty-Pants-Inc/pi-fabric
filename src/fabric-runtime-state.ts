@@ -2650,6 +2650,10 @@ export class FabricRuntimeState {
     return this.#mainAgent?.ownsProviderRecovery() ?? false;
   }
 
+  mainProviderRetryHold(): ReturnType<MainAgentController["providerRetryHold"]> {
+    return this.#mainAgent?.providerRetryHold();
+  }
+
   /**
    * smarty-dev#8742: a provider-dead Main is loud. The ops event sits beside
    * provider-backoff-released; the ops.owner alarms reuse the inbox-age addressing and bridge.

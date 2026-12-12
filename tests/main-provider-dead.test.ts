@@ -186,7 +186,7 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
       h.emit("input", { source: "interactive" });
       h.state.idle = false;
       h.emit("agent_start", {});
-      h.emit("turn_end", errorTurn("Connection error."));
+      h.emit("turn_end", errorTurn("Unstructured interruption"));
       h.settleError();
     };
     try {
@@ -651,7 +651,7 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
   });
 
   /** One failed run with an error that carries no status, body or known token. */
-  const failRun = (h: ReturnType<typeof setup>, errorMessage = "Connection error.") => {
+  const failRun = (h: ReturnType<typeof setup>, errorMessage = "Unstructured interruption") => {
     h.state.idle = false;
     h.emit("agent_start", {});
     h.emit("turn_end", errorTurn(errorMessage));
@@ -660,8 +660,8 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
 
   it("alarms provider-dead (unclassified) on the third unclassified failure in a row and stops silent backoff", () => {
     const h = setup(flushMs);
-    failRun(h, `fetch failed: ${secret}`);
-    const first = h.main.deliverAgent({ from: from("lead"), message: "status?", delivery: "followUp" });
+    failRun(h, `unstructured interruption: ${secret}`);
+    const first = h.main.deliverAgent({ from: from("lead"), message: "status?", delivery: "followUp", source: "fabric-host" });
     expect(first.reason).toBe("provider-backoff until 2026-10-11T08:01:00.000Z");   // a blip: backoff, no alarm
     vi.advanceTimersByTime(60_000);
     expect(h.sent).toHaveLength(1);                                                  // the backoff retry
@@ -670,7 +670,7 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
     // Owner input is not success: it does not reset the count.
     h.emit("input", { source: "interactive" });
     h.main.deliverAgent({ from: from("peer"), message: "ping", delivery: "followUp" });
-    failRun(h, `socket hang up ${secret}`);
+    failRun(h, `unstructured response: ${secret}`);
     expect(h.alarms).toEqual([{ kind: "unclassified", cause: "unclassified-repeated", error: "unclassified", failures: 3,
       since: "2026-10-11T08:00:00.000Z", held: expect.any(Array) }]);
     expect(h.notify).toHaveBeenCalledWith(expect.stringMatching(/^provider-dead \(unclassified\): 3 provider failures in a row without an HTTP status or error body\. The provider's error text is in the session log\./), "warning");
@@ -991,7 +991,7 @@ describe.each([120_000, 0])("Main durable provider recovery across reload (flush
     try {
       // Keep both the earlier unclassified streak and the pending classified episode across restart.
       for (let attempt = 0; attempt < 2; attempt++) {
-        first.emit("turn_end", errorTurn("Connection error."));
+        first.emit("turn_end", errorTurn("Unstructured interruption"));
         first.settleError();
       }
       first.state.idle = false;
@@ -1285,7 +1285,7 @@ describe("Main provider recovery deadline and final settle fallback (smarty-dev#
     // Same-run success must clear the failed turn before an outcome-less final boundary.
     h.state.idle = false;
     h.emit("agent_start", {});
-    h.emit("turn_end", errorTurn("Connection error."));
+    h.emit("turn_end", errorTurn("Unstructured interruption"));
     h.emit("turn_end", okTurn);
     h.emit("agent_before_settle", {});
     expect(h.alarms).toHaveLength(0);
@@ -1296,7 +1296,7 @@ describe("Main provider recovery deadline and final settle fallback (smarty-dev#
     // Legacy aborts must not count the pending unclassified failure.
     h.state.idle = false;
     h.emit("agent_start", {});
-    h.emit("turn_end", errorTurn("Connection error."));
+    h.emit("turn_end", errorTurn("Unstructured interruption"));
     h.state.idle = true;
     h.emit("agent_settled", { aborted: true });
     expect(h.alarms).toHaveLength(0);
@@ -1305,7 +1305,7 @@ describe("Main provider recovery deadline and final settle fallback (smarty-dev#
     for (let run = 1; run <= 3; run++) {
       h.state.idle = false;
       h.emit("agent_start", {});
-      h.emit("turn_end", errorTurn("Connection error."));
+      h.emit("turn_end", errorTurn("Unstructured interruption"));
       h.emit("agent_before_settle", {});
       expect(h.alarms).toHaveLength(0);                  // never count before the final boundary
       h.state.idle = true;

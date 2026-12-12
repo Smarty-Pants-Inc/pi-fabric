@@ -2,12 +2,10 @@ import "./fixtures/conversation-host.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NativeConversationReader, type NativeConversationTranscript } from "../src/ui/conversation-native-reader.js";
 import { NativeReaderCheckpoint } from "../src/ui/conversation-native-reader-checkpoint.js";
-import { compactTerminalRunLog } from "../src/worker/run-log.js";
-import { descriptorIdentity, fileIdentity, replaceGeneration, retainCompactionGeneration } from "./helpers/native-reader-file-generation.js";
+import { descriptorIdentity, fileIdentity, legacyElision, replaceEventGeneration, replaceGeneration } from "./helpers/native-reader-file-generation.js";
 
 const directories: string[] = [];
 const workspace = () => {
@@ -133,8 +131,9 @@ describe("native reader identical-prefix paging", () => {
 });
 describe("native reader initial recovery suspension", () => {
   it.each([
-    ["missing", true], ["missing", false], ["initial EIO", true], ["initial EIO", false],
-  ] as const)("resumes canonical after %s recovery and production replacement (follow=%s)", (failure, follow) => {
+    ["missing", true, true], ["missing", false, true], ["initial EIO", true, true], ["initial EIO", false, true],
+    ["missing", true, false], ["missing", false, false], ["initial EIO", true, false], ["initial EIO", false, false],
+  ] as const)("resumes canonical after %s recovery (follow=%s, legacy replacement=%s)", (failure, follow, replace) => {
     const file = path.join(workspace(), "events.jsonl");
     const input = { id: "reader", status: "running", eventsFile: file };
     const toolCallId = "suspended-recovery";
@@ -195,44 +194,29 @@ describe("native reader initial recovery suspension", () => {
     expect(reader.suspend()).toBe(true);
     expect(reader.suspended).toBe(true);
     const checkpointDirectory = temporary.mock.results[0]!.value as string;
-    fs.appendFileSync(file, jsonl([{ type: "message_end", message: canonical }]));
+    const canonicalRecord = { type: "message_end", message: canonical };
     const inode = fileIdentity(file);
-    retainCompactionGeneration(file);
-    // This fixture requires real compaction/replacement, not its elapsed-work
-    // fallback. A scheduler pause or slow fsync can legitimately exhaust the
-    // production 500ms budget even for this tiny log. Control only that clock;
-    // keep all IO, generation checks and reader recovery/resume paths real.
-    // worker-run-log's clock-driven tests cover budget exhaustion separately.
-    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
-    let compacted: ReturnType<typeof compactTerminalRunLog>;
-    try {
-      compacted = compactTerminalRunLog(file, "failed");
-      expect(clock).toHaveBeenCalled();
-    } finally {
-      clock.mockRestore();
+    if (replace) {
+      const [start, update, end] = prefix.trimEnd().split("\n").map(line => JSON.parse(line));
+      replaceEventGeneration(file, [start, update, { ...end, result: legacyElision(result), resultMetadata: { customFlag: result.customFlag } }, canonicalRecord]);
+      const bytes = fs.readFileSync(file);
+      const canonicalStart = bytes.indexOf(Buffer.from('{"type":"message_end"'));
+      const consumed = Buffer.byteLength(prefix);
+      expect(canonicalStart).toBeGreaterThan(0);
+      expect(canonicalStart).toBeLessThan(consumed);
+      expect(consumed).toBeLessThan(bytes.length);
+      expect(() => JSON.parse(bytes.subarray(consumed).toString("utf8"))).toThrow();
+    } else {
+      fs.appendFileSync(file, jsonl([canonicalRecord]));
+      expect(fileIdentity(file)).toBe(inode);
     }
-    expect(compacted).toMatchObject({ compacted: 1 });
-    expect(compacted.error).toBeUndefined();
-    expect(compacted.compactionSkipped).toBeUndefined();
-    expect(fileIdentity(file)).not.toBe(inode);
-    const bytes = fs.readFileSync(file);
-    const lines = bytes.toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
-    expect(lines[2].resultMetadata).toEqual({ customFlag: result.customFlag });
-    expect(lines[2].result).toEqual({ elided: true, bytes: Buffer.byteLength(JSON.stringify(result)) });
-    expect(lines[3]).toEqual({ type: "message_end", message: canonical });
-    const canonicalStart = bytes.indexOf(Buffer.from('{"type":"message_end"'));
-    const consumed = Buffer.byteLength(prefix);
-    expect(canonicalStart).toBeGreaterThan(0);
-    expect(canonicalStart).toBeLessThan(consumed);
-    expect(consumed).toBeLessThan(bytes.length);
-    expect(() => JSON.parse(bytes.subarray(consumed).toString("utf8"))).toThrow();
     const resumed = reader.read({ ...input, status: "failed" }, follow);
     expect(reader.suspended).toBe(false);
     expect(fs.existsSync(checkpointDirectory)).toBe(false);
     if (!follow) {
       expect(resumed.messages).toEqual([]);
       expect(resumed.hasNewer).toBe(true);
-      expect.soft(resumed.streaming.tools[0]?.result).toBeUndefined(); // still reach the canonical-loss assertion
+      expect(resumed.streaming.tools[0]?.result).toEqual(replace ? undefined : { content, details });
       expect(resumed.streaming.tools[0]?.partial).toEqual(partial);
     }
     const completed = follow ? resumed : reader.loadNewer()!;

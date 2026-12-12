@@ -947,8 +947,8 @@ export class NativeConversationReader {
       return false;
     }
     try {
-      // Check identity even when pinned or size grew: terminal compaction can
-      // shorten the file OR grow a near-empty end into the compact marker.
+      // A replaced file can be shorter or longer. Check identity even when
+      // pinned or size grew before treating a change as an append.
       if (this.#replaceWindowIfNeeded(kind, opened, followLatest)) return true;
       window.size = opened.size;
       window.mtime = opened.mtime;

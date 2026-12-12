@@ -153,8 +153,12 @@ describe("WAL stays bounded without a maintainer (defect 1)", () => {
     const root = tempRoot("wal");
     const store = await openStore(root);
     let max = 0;
-    for (let n = 0; n < 1_500; n += 1) { // ~9 MB of commits, no maintainer, below the 64 MiB emergency threshold
-      await store.put({ key: `k${n % 50}`, value: { n, pad }, identity });
+    // Every commit appends whole pages to the WAL, so a short value keeps the property: with
+    // autocheckpoint off these 1,500 commits grow it past 18 MB. A 6,000-character value only
+    // added CPU in verified storage and timed the test out on loaded runners.
+    const walPad = "x".repeat(64);
+    for (let n = 0; n < 1_500; n += 1) { // no maintainer, below the 64 MiB emergency threshold
+      await store.put({ key: `k${n % 50}`, value: { n, pad: walPad }, identity });
       max = Math.max(max, walBytes(root));
     }
     expect(max).toBeLessThan(6 * 1024 * 1024);

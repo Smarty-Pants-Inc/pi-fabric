@@ -36,8 +36,9 @@ function retainedEvidenceRoot(): string {
 }
 
 function retainMeshFiles(root: string, evidence: string): void {
-  // Copy the durable artifacts, not the runtime socket, home, or disposable installs.
-  for (const file of ["hub/events.jsonl", "agent/events.jsonl", "cursor.json", "cursor.json.status.json", "cursor.json.last-stall-reason"]) {
+  // The event logs omit participant and lease transitions recorded in each peer's state journal.
+  const traces = ["hub", "agent"].flatMap(peer => [`${peer}/events.jsonl`, `${peer}/state.read-journal.jsonl`]);
+  for (const file of [...traces, "cursor.json", "cursor.json.status.json", "cursor.json.last-stall-reason"]) {
     const source = path.join(root, file);
     if (!fs.existsSync(source)) continue;
     const dest = path.join(evidence, file);

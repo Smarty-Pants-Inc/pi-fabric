@@ -128,6 +128,7 @@ const LOCK_RETRY_MAX_MS = 2_000;
 const BRIDGE_NOTIFICATION_WINDOW_MS = LOCK_RETRY_MIN_MS;
 /** Bound full observer scans, independently of the leading-edge/100 ms event wakes. */
 const BRIDGE_SCAN_WINDOW_MS = 1_000;
+const CAPTURE_DEFERRED_QUIET_MS = 60_000;
 // A WAL-cap refusal (FABRIC_MESH_STATE_WAL_CAP) can last until the operator rolls back: log it at most once a minute.
 const WAL_CAP_LOG_MS = 60_000;
 // A capped WAL stays capped until a reader lets go or the operator rolls back: back off 1 s doubling to 30 s,
@@ -1112,6 +1113,8 @@ export class StoreBridgeSide implements BridgeSide {
     let scanNext = false;
     let retryMs = LOCK_RETRY_MIN_MS;
     const deferredCapture = new BridgeRepeatWarning(line => log?.(line), () => Date.now());
+    let awaitingCaptureRecovery = false;
+    let captureQuietTimer: ReturnType<typeof setTimeout> | undefined;
     let baseline: ReturnType<typeof snapshot> | undefined;
     let baselineRevision: string | undefined;
     let baselineFiles: ReturnType<typeof files> | undefined;
@@ -1269,6 +1272,11 @@ export class StoreBridgeSide implements BridgeSide {
           return value;
         }
       }
+      if (captureQuietTimer !== undefined) {
+        clearTimeout(captureQuietTimer);
+        captureQuietTimer = undefined;
+      }
+      awaitingCaptureRecovery = true;
       const warning = `bridge ${this.peer}: capture deferred`;
       deferredCapture.note(warning, { firstLine: `${warning}: retry ${retryMs}ms` });
       return undefined;
@@ -1284,7 +1292,16 @@ export class StoreBridgeSide implements BridgeSide {
           retryMs = Math.min(retryMs * 2, LOCK_RETRY_MAX_MS);
           return;
         }
-        deferredCapture.end();
+        // One good retry is routine under churn. End the warning only after a clean
+        // window, even if no further notifications arrive; this timer never scans.
+        if (awaitingCaptureRecovery) {
+          awaitingCaptureRecovery = false;
+          captureQuietTimer = setTimeout(() => {
+            captureQuietTimer = undefined;
+            deferredCapture.end();
+          }, CAPTURE_DEFERRED_QUIET_MS);
+          captureQuietTimer.unref?.();
+        }
         retryMs = LOCK_RETRY_MIN_MS;
         // A reused snapshot's digest predates its cheap native renewal receipts. Topology
         // covers everything except host liveness (the updatedAt/expiresAt that settled() strips); compare that separately, both to emit
@@ -1391,6 +1408,7 @@ export class StoreBridgeSide implements BridgeSide {
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       if (burst !== undefined) clearTimeout(burst);
       if (eventBurst !== undefined) clearImmediate(eventBurst);
+      if (captureQuietTimer !== undefined) clearTimeout(captureQuietTimer);
       deferredCapture.end("unsubscribe");
       close();
     };

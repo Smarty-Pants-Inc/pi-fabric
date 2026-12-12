@@ -574,8 +574,10 @@ export class MainAgentController implements FabricMainAgentTarget {
   #providerFailed = false;
   #providerFailures = 0;
   #providerRetryAt = 0;
-  // turn_end and both settle notifications describe one failure, not three retries.
+  // Deduplicate the two settlement notifications. A failed turn previews the backoff
+  // without advancing it while Pi can still retry in the same run.
   #providerFailureRecorded = false;
+  #providerTurnFailed = false;
   #providerWake: ReturnType<typeof setTimeout> | undefined;
   #providerReleaseUntil: number | undefined;
   // Never place a second native continuation beyond a retry whose outcome is still unknown.
@@ -1619,6 +1621,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       // explicit halt()/stop() owns durable authority; this boundary is merely passive.
       if (ctx.signal?.aborted || reason === "aborted") {
         this.#suspended = true;
+        this.#providerTurnFailed = false;
         this.#runUnclassified = false;
         this.#runRecoverySuppressed = false;
         this.#providerStateDirty = true;
@@ -1630,6 +1633,7 @@ export class MainAgentController implements FabricMainAgentTarget {
           // The private refusal diagnostic is appended at message_end; never publish provider details.
           // Don't send the same refused context through provider backoff or the provider-dead counter.
           appendModelRefusalSessionDiagnostic(event.message);
+          this.#providerTurnFailed = false;
           this.#runUnclassified = false;
           this.#runRecoverySuppressed = true;
           this.#providerStateDirty = true;
@@ -1637,6 +1641,7 @@ export class MainAgentController implements FabricMainAgentTarget {
           this.#notify("The model declined this request. Resending the same context will likely be declined again.", "warning", ctx, "model-refusal");
         } else if (event.message?.recovery?.retryable === false) {
           // Pi's explicit veto applies to Main's compaction and continuation too.
+          this.#providerTurnFailed = false;
           this.#runUnclassified = false;
           this.#runRecoverySuppressed = true;
           this.#providerStateDirty = true;
@@ -1653,7 +1658,7 @@ export class MainAgentController implements FabricMainAgentTarget {
           if (failure && !failure.retryable) this.#recordNonRetryable(failure, ctx);
           // An unclassified incident's one post-compaction attempt failed the same way: hold again, no second alarm.
           else if (this.#runUnclassified && dead?.kind === "unclassified" && dead.phase === "probation") this.#raiseProviderDead("unclassified-repeated");
-          else this.#recordProviderFailure(true);
+          else this.#recordProviderFailure("turn");
         }
       } else if (reason !== undefined) {
         this.#runRecoverySuppressed = false;
@@ -1667,6 +1672,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (ctx.signal?.aborted || event.aborted === true || event.outcome === "aborted") {
         this.#suspended = true;
         this.#runRecoverySuppressed = false;
+        this.#providerTurnFailed = false;
         // Cancellation is not a failed provider attempt, including legacy settles
         // without outcome. Do not carry its pending unclassified failure forward.
         this.#runUnclassified = false;
@@ -1678,11 +1684,14 @@ export class MainAgentController implements FabricMainAgentTarget {
         if (finalSettle) this.#runRecoverySuppressed = false;
         return;
       }
+      // Older hosts omit the final outcome; use the last failed turn only if no success or cancel cleared it.
+      const failed = event.outcome === "error" ||
+        (finalSettle && event.outcome === undefined && this.#providerTurnFailed);
       // turn_end already classified a non-retryable failure: recover at idle, never back off.
-      if (event.outcome === "error" && this.#providerDead) { this.#runUnclassified = false; this.#armProviderDeadTimer(); }
+      if (failed && this.#providerDead) { this.#runUnclassified = false; this.#armProviderDeadTimer(); }
       // The third unclassified failure in a row raises provider-dead instead of more silent backoff.
-      else if (event.outcome === "error" && this.#countUnclassified()) { /* alarmed and held */ }
-      else if (event.outcome === "error") this.#recordProviderFailure();
+      else if (failed && this.#countUnclassified()) { /* alarmed and held */ }
+      else if (failed) this.#recordProviderFailure();
       else if (event.outcome === "completed") this.#recoverProvider();
       else if (finalSettle && event.outcome === undefined) this.#countUnclassified();
       // Older hosts omit outcome: only the final boundary counts an unclassified turn_end.
@@ -1737,7 +1746,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         // Another compaction failed during the incident, including a benign no-op: alarm, never back off.
         this.#raiseProviderDead("compaction-failed");
       } else if (!cancelled && !event.aborted && !event.willRetry && !benign) {
-        this.#recordProviderFailure(true);
+        this.#recordProviderFailure("compaction");
       }
       // A finished (failed) compaction is an idle edge for a recovery step that found Main compacting.
       if (!cancelled) this.#armProviderDeadTimer();
@@ -2132,19 +2141,27 @@ export class MainAgentController implements FabricMainAgentTarget {
     return this.#providerFailed && Date.now() < this.#providerRetryAt;
   }
 
-  #recordProviderFailure(newFailure = false): void {
+  #recordProviderFailure(stage: "turn" | "settle" | "compaction" = "settle"): void {
     // Late failures cannot lift a terminal alarmed hold. A human compaction can still earn probation.
     if (this.#providerDead?.phase === "alarmed") return;
     // A retryable failure (even after a non-retryable incident's compaction) is backoff again.
     this.#clearProviderDead();
     this.#providerAttemptInFlight = false;
     this.#stopProviderWake();
-    if (newFailure || !this.#providerFailureRecorded) {
-      // Saturate the exponent too: consecutive failures can continue indefinitely.
-      this.#providerFailures = Math.min(this.#providerFailures + 1, 6);
-      this.#providerRetryAt = Date.now() + Math.min(60_000 * 2 ** (this.#providerFailures - 1), 30 * 60_000);
-      this.#providerFailureRecorded = true;
+    if (stage !== "settle" || !this.#providerFailureRecorded) {
+      // Hold immediately, but native retries may emit several turn_end/agent_start events
+      // before one settlement. Refresh the same deadline from the latest failed request;
+      // only the failed run (or a failed compaction) spends a step of Main's backoff.
+      const failures = Math.min(this.#providerFailures + 1, 6);
+      if (stage !== "settle" || !this.#providerTurnFailed) {
+        this.#providerRetryAt = Date.now() + Math.min(60_000 * 2 ** (failures - 1), 30 * 60_000);
+      }
+      if (stage !== "turn") {
+        this.#providerFailures = failures;
+        this.#providerFailureRecorded = true;
+      }
     }
+    this.#providerTurnFailed = stage === "turn";
     this.#providerFailed = true;
     this.#stopWake();
     this.#scheduleProviderWake();
@@ -2166,6 +2183,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     }
     this.#providerRetryAt = 0;
     this.#providerFailureRecorded = false;
+    this.#providerTurnFailed = false;
     this.#stopProviderWake();
     if (changed) { this.#providerStateDirty = true; this.#trySave(true); }
   }
@@ -2184,6 +2202,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#providerAttemptInFlight = this.#providerDead?.attemptStarted === true;
     this.#providerFailed = this.#providerDead !== undefined;
     this.#providerRetryAt = 0;
+    this.#providerTurnFailed = false;
     this.#providerFailureRecorded = this.#providerDead !== undefined;
     this.#providerReleaseUntil = undefined;
     this.#stopProviderWake();
@@ -2263,6 +2282,7 @@ export class MainAgentController implements FabricMainAgentTarget {
    * enters backoff: compact once at idle, allow one attempt, then alarm.
    */
   #recordNonRetryable(failure: ProviderErrorClass, context = this.#context): void {
+    this.#providerTurnFailed = false;
     this.#providerAttemptInFlight = false;
     this.#stopProviderWake();
     const dead = this.#providerDead;
@@ -2466,6 +2486,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#stopProviderDeadTimer();
     this.#stopProviderDeadDeadline();
     dead.phase = "alarmed";
+    this.#providerTurnFailed = false;
     this.#providerAttemptInFlight = false;
     this.#providerFailed = true;
     this.#providerRetryAt = 0;

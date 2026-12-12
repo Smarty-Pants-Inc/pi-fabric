@@ -1575,7 +1575,7 @@ the backlog behind it (queue plus overflow) (smarty-dev#6337).
 Slow SQLite writer custody appends best-effort JSONL to `<mesh>/metrics/sqlite-holds.jsonl`
 (smarty-dev#16549). `PI_FABRIC_SQLITE_HOLD_MS` sets the hold threshold in milliseconds
 (default `2000`, `0` disables recording; invalid values use the default). Each line gives
-`v`, `at` (SQLite transaction end time), caller `tag`, holder `pid`, `release` (build SHA or package version),
+`v`, `at` (end of the measured work), caller `tag`, holder `pid`, `release` (build SHA or package version),
 `bridge` (this process hosts a bridge), `waitMs` (including async retries), `holdMs`,
 `commitMs` (the COMMIT call, including its fsync), `rollbackMs`, `outcome`, and `phases`
 with statement `tag`, `count`, `totalMs`, `changes` (from run results only), and `errors`.
@@ -1583,11 +1583,14 @@ Statement tags are the SQL verb, known table (when present), eight-digit fingerp
 never SQL or bound values; a connection caps SQL phase classes at 128 (overflow is `other`).
 A `bridge-notification-fence` row also has fixed `app:*` phases for ownership checks and the
 synchronous per-event append, including archive operations and conditional receipt and wake writes.
-For this tag, any nonzero threshold below 2,000 ms is raised to 2,000 ms. The app phases measure
+A `keyed-group-commit` row uses the same recorder while holding only the mesh `.lock`: it times
+per-event archive work and the shared directory and live-log barriers. `outcome: "close"` ends the
+sample, not the individual publication outcomes; there is no SQL, `commitMs` or `rollbackMs` time.
+For both tags, any nonzero threshold below 2,000 ms is raised to 2,000 ms. The app phases measure
 elapsed wall time, not CPU or device time, and may include SQL phase time; do not add them to the
 SQL phases. They contain no event metadata, identities or paths. Unmeasured time remains in `holdMs`.
-Only holds exceeding the threshold emit, in a microtask after the SQLite transaction and synchronous
-cleanup. If this process is acquiring, holding or releasing a
+Only holds exceeding the threshold emit, in a microtask after the transaction or grouped `.lock`
+hold and synchronous cleanup. If this process is acquiring, holding or releasing a
 migration/create fence, lines wait until all such scopes finish releasing `.lock` and `custody.lock`,
 even across awaits; the last scope schedules the flush. At most 128 lines wait in memory (excess
 lines are dropped), with no timer or polling. The current file and one rotated `.1` are each capped at

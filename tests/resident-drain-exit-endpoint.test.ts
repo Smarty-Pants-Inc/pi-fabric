@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { ActorDirectory } from "../src/actors/directory.js";
@@ -46,7 +46,7 @@ function watchJson<T>(file: string, accept: (value: T) => boolean = () => true):
     watcher.on("error", error => finish(error)); inspect();
   });
 }
-async function fixture() {
+async function fixture(retainedEvents = 0) {
   const privateTemp = residentDrainTemp("fabric-drain-exit-");
   const { root } = privateTemp;
   const a = path.join(root, "A"), b = path.join(root, "B");
@@ -66,6 +66,14 @@ async function fixture() {
     piBinary: process.execPath, claudeBinary: "exit-missing-claude", vedaBinary: "exit-missing-veda" };
   fs.mkdirSync(config.residencyRoot, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(config.residencyRoot, "config.json"), JSON.stringify(config), { mode: 0o600 });
+  if (retainedEvents) {
+    // Seed retained history before any mesh reader or writer starts.
+    const createdAt = Date.now();
+    const log = Array.from({ length: retainedEvents }, (_, i) => JSON.stringify({ id: `retained-${i + 1}`,
+      sequence: i + 1, createdAt, kind: "test", topic: "test.unrelated", from: identity }) + "\n").join("");
+    fs.writeFileSync(path.join(config.meshRoot, "events.jsonl"), log, { mode: 0o600 });
+    fs.writeFileSync(path.join(config.meshRoot, "sequence"), String(retainedEvents), { mode: 0o600 });
+  }
   const mesh = new MeshStore(config.meshRoot, config.mesh.maxEventBytes, config.mesh.maxReadEvents);
   const participants = new ParticipantDirectory(mesh, { enabled: true, hostId: identity.id, rootId: identity.id, identity });
   participants.registerSource(() => [{ format: 1, id: identity.id, kind: "root", rootId: identity.id,
@@ -148,6 +156,56 @@ describe.skipIf(process.platform !== "linux")("explicit graceful resident drain 
       expect(f.containment.joinAttemptExit).not.toHaveBeenCalled();
       expect(fs.existsSync(path.join(f.config.residencyRoot, "handover.json"))).toBe(false);
     } finally { release.resolve(); await f.close(); }
+  });
+
+  it.each([10_000, 10_001])("exits an idle resident with %i unrelated retained events", async retainedEvents => {
+    const f = await fixture(retainedEvents);
+    try {
+      expect(f.mesh.lastEventSequence()).toBe(retainedEvents);
+      expect(f.mesh.read({ topic: "fabric.control.command" })).toEqual([]);
+      expect(f.mesh.read({ topic: "fabric.control.ack" })).toEqual([]);
+      expect(f.host.actors.hasOwnedActors()).toBe(false);
+      expect(f.host.agents.listForUi()).toEqual([]);
+
+      const client = new ResidentActorClient(f.config.meshRoot, f.config.rootId, 2_000);
+      const response = await client.releaseDrain({ ...f.intent, exit: true });
+      expect(response).toMatchObject({ ok: true, drain: { phase: "held" } });
+      const receipt = await f.terminal(response.drain!);
+      expect(receipt.code, receipt.reason).toBe("DRAIN_EXITED");
+      expect(receipt).toMatchObject({ outcome: "exited", admissionHeld: true, checkpointReadback: true,
+        checkpoint: { control: { state: { localOutcomes: [], sharedClaims: [], acknowledgements: [] } } } });
+    } finally { await f.close(); }
+  });
+
+  it.each([
+    ["missing command", "Control outcome input disk readback is unavailable; retain A"],
+    ["missing ACK", "Control outcome ACK disk readback is unavailable; retain A"],
+    ["pending shared claim", "Control shared claim outcome disk readback is unconfirmed"],
+  ])("holds exit when control evidence has a %s", async (gap, reason) => {
+    const f = await fixture();
+    const { hostId, identity } = f.host;
+    const commandId = "retained-control", targetId = "agent:retained";
+    const key = "topology/control-seen/" + createHash("sha256").update(`${hostId}\0${commandId}`).digest("hex");
+    const seen = new MeshStore(path.join(f.mesh.root, "control-seen", createHash("sha256").update(hostId).digest("hex").slice(0, 32)),
+      f.mesh.maxEventBytes, f.mesh.maxReadEvents, { stateBackend: "file" });
+    try {
+      const claim = { format: 1, hostId, commandId, targetId, expiresAt: Date.now() + 60_000 };
+      await f.mesh.put({ key, identity, value: claim });
+      if (gap !== "pending shared claim") {
+        // Model retained evidence from earlier work without letting the live reader replay it.
+        f.host.control.pause();
+        const from = f.intent.caller.identity;
+        const command = gap === "missing ACK" ? await f.mesh.publish({ topic: "fabric.control.command", from, to: hostId,
+          data: { version: 1, commandId, targetId, operation: "stop", replyTo: from.id, requestedAt: Date.now() } }) : undefined;
+        await seen.put({ key, identity, value: { ...claim, sequence: command?.sequence ?? 1, acceptance: { accepted: true } } });
+      }
+      const response = await f.drain();
+      expect(response).toMatchObject({ ok: true, drain: { phase: "held" } });
+      const receipt = await f.terminal(response.drain!);
+      expect(receipt).toMatchObject({ code: "DRAIN_UNCERTAIN", outcome: "needs-operator", reason, admissionHeld: true });
+      expect(receipt.checkpointReadback).toBeUndefined();
+      expect(readResidentGenerationExit(f.config.residencyRoot, f.owner.token)).toBeUndefined();
+    } finally { seen.closeState(); await f.close(); }
   });
 
   it.each([undefined, false, "true"])("keeps the reversible default for exit=%s", async exit => {

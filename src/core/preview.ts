@@ -38,41 +38,44 @@ class SessionEntryBranchRefusalError extends Error {}
 
 /** Locate the gap for diagnostics only; no bytes from a malformed line enter the branch. */
 const locateSessionGap = async (file: string, firstId: string, missingParent: string) => {
-  const firstNeedle = JSON.stringify(firstId);
-  const parentNeedle = `"id":${JSON.stringify(missingParent)}`;
+  const firstNeedle = Buffer.from(JSON.stringify(firstId));
+  const parentNeedle = Buffer.from(`"id":${JSON.stringify(missingParent)}`);
+  const entryStart = Buffer.from('{"type":');
   let lineNumber = 0;
   let tornLine: number | undefined;
-  const inspect = (line: string): boolean => {
+  const inspect = (line: Buffer): boolean => {
     lineNumber += 1;
     const parentAt = line.indexOf(parentNeedle);
     if (parentAt === -1 && !line.includes(firstNeedle)) return false;
     try {
-      return sessionEntryId(JSON.parse(line)) === firstId;
+      return sessionEntryId(JSON.parse(line.toString())) === firstId;
     } catch {
-      // A later native append can leave a complete object at the end of a torn line.
-      const start = line.lastIndexOf('{"type":', parentAt);
-      if (parentAt >= 0 && start > 0) {
+      if (parentAt < 0) return false;
+      // A complete append can follow a torn record. Custom payloads can contain
+      // nested {"type":...} objects before the entry's own id, so try earlier starts too.
+      for (let start = line.lastIndexOf(entryStart, parentAt); start > 0; start = line.lastIndexOf(entryStart, start - 1)) {
         try {
-          const suffix: unknown = JSON.parse(line.slice(start));
+          const suffix: unknown = JSON.parse(line.subarray(start).toString());
           if (sessionEntryId(suffix) === missingParent && sessionParentId(suffix) !== undefined) tornLine = lineNumber;
-        } catch { /* The missing parent need not be recoverable from the file. */ }
+          break;
+        } catch { /* Not a complete suffix. */ }
       }
       return false;
     }
   };
-  const input = createReadStream(file, { encoding: "utf8" });
-  let pending = "";
-  // Count physical LF-delimited records, as Pi does, without scanning synchronously at startup.
-  for await (const chunk of input) {
-    pending += chunk;
+  // Split on physical LF bytes. Join a spanning record only once and decode only candidate lines.
+  const pending: Buffer[] = [];
+  for await (const chunk of createReadStream(file)) {
     let start = 0;
-    for (let end = pending.indexOf("\n"); end !== -1; end = pending.indexOf("\n", start)) {
-      if (inspect(pending.slice(start, end))) return { firstLine: lineNumber, tornLine };
+    for (let end = chunk.indexOf(0x0a); end !== -1; end = chunk.indexOf(0x0a, start)) {
+      const tail = chunk.subarray(start, end);
+      if (inspect(pending.length ? Buffer.concat([...pending, tail]) : tail)) return { firstLine: lineNumber, tornLine };
+      pending.length = 0;
       start = end + 1;
     }
-    pending = pending.slice(start);
+    if (start < chunk.length) pending.push(chunk.subarray(start));
   }
-  return pending && inspect(pending) ? { firstLine: lineNumber, tornLine } : undefined;
+  return pending.length && inspect(Buffer.concat(pending)) ? { firstLine: lineNumber, tornLine } : undefined;
 };
 
 const warnMissingParent = async (manager: SessionEntryCursorManager, firstId: string, missingParent: string): Promise<void> => {

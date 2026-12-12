@@ -125,6 +125,7 @@ export const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const DEFAULT_STOP_MS = 5_000;
 const LOCK_RETRY_MIN_MS = 100;
 const LOCK_RETRY_MAX_MS = 2_000;
+// ci probe (fv2, do not land): selects the bridge-affected tests on unchanged main code.
 const BRIDGE_NOTIFICATION_WINDOW_MS = LOCK_RETRY_MIN_MS;
 /** Bound full observer scans, independently of the leading-edge/100 ms event wakes. */
 const BRIDGE_SCAN_WINDOW_MS = 1_000;

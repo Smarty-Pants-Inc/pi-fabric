@@ -502,10 +502,7 @@ if (process.argv.includes('--descendant')) {
     const end = guardedEnds[0];
     const content = [{ type: "text", text: "Read image file [image/png]" }, stub];
     expect(end).toMatchObject({ toolCallId: "read-1", toolName: "read", isError: false });
-    // This ordinary, uniquely paired log is well within every work bound.
-    // A platform-wide durability failure must not masquerade as an accepted fallback.
-    expect(result.compactionSkipped).toBeUndefined();
-    // The projected result (image data stubbed) is small, so it stays inline (B72 small-result contract).
+    // The guarded end retains the image stub and text inline.
     expect(Buffer.byteLength(JSON.stringify({ content }), "utf8")).toBeLessThanOrEqual(8192);
     expect(end).toEqual({ type: "tool_execution_end", toolCallId: "read-1", toolName: "read",
       isError: false, result: { content } });

@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readJsonlPage, readJsonlPageFromDescriptor } from "../src/log-tail.js";
-import { compactTerminalRunLog } from "../src/worker/run-log.js";
 
 const roots: string[] = [];
 const logFile = (text: string): string => {
@@ -57,70 +56,6 @@ describe("generation-bound byte log cursors", () => {
     expect(() => boundPage(file, latest)).toThrowError(expect.objectContaining({ name: "cursor-stale" }));
     expect(read).not.toHaveBeenCalled();
     expect(indices(readJsonlPage(file, 2))).toEqual(size === "shorter" ? [1, 2] : size === "equal" ? [4, 5] : [8, 9]);
-  });
-
-  describe.each(["quiescent", "Windows EPERM denial", "Windows EBUSY denial", "POSIX held-FD replacement", "Windows native denial"])("terminal compaction: %s", (capability) => {
-    it.skipIf((capability.startsWith("POSIX") && process.platform === "win32") || (capability === "Windows native denial" && process.platform !== "win32"))("holds an agents.log byte cursor across actual terminal compaction", () => {
-      // This fixture exercises replacement, so its duplicate result exceeds
-      // the small-result inline compatibility threshold.
-      const content = [{ type: "text", text: "complete durable result ".repeat(400) }];
-      const events = [
-        { type: "tool_execution_start", toolCallId: "held", toolName: "bash", args: {} },
-        { type: "tool_execution_end", toolCallId: "held", toolName: "bash", result: { content }, isError: false },
-        { type: "message_end", message: { role: "toolResult", toolCallId: "held", toolName: "bash", content, isError: false } },
-        { type: "agent_end" },
-      ];
-      const original = events.map((event) => JSON.stringify(event)).join("\n") + "\n";
-      const file = logFile(original);
-      let held = capability === "quiescent" ? undefined : fs.openSync(file, "r");
-      try {
-        const latest = readJsonlPage(file, 2);
-        expect(boundPage(file, latest).lines.map((line) => (line.parsed as { type: string }).type)).toEqual(["tool_execution_start", "tool_execution_end"]);
-        if (capability.startsWith("Windows")) {
-          const code = capability === "Windows native denial" ? undefined : capability.includes("EPERM") ? "EPERM" : "EBUSY";
-          const rename = code === undefined ? undefined : vi.spyOn(fs, "renameSync").mockImplementation((_from, to) => {
-            expect(to).toBe(file);
-            const stat = fs.fstatSync(held!, { bigint: true });
-            expect(`${stat.dev}:${stat.ino}`).toBe(latest.generation);
-            throw Object.assign(new Error(`injected Windows ${code}: open destination`), { code });
-          });
-          // Bound retries without sleeping; the production 500ms bound is unchanged.
-          const sleep = code === undefined ? undefined : vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
-          try {
-            const outcome = compactTerminalRunLog(file, "completed");
-            expect(outcome).toMatchObject({ compacted: 0,
-              beforeBytes: Buffer.byteLength(original), afterBytes: Buffer.byteLength(original) });
-            if (code !== undefined) {
-              expect(outcome.error).toContain(code);
-              expect(rename).toHaveBeenCalledTimes(8);
-            } else {
-              expect(outcome.error ?? outcome.compactionSkipped).toMatch(/EPERM|EBUSY|EACCES|MAX_TERMINAL_LOG_WORK_MS=.*full log retained/);
-            }
-          } finally { rename?.mockRestore(); sleep?.mockRestore(); }
-          expect(fs.readFileSync(file, "utf8")).toBe(original);
-          // Failed replacement retains both names for the exact original inode.
-          expect(fs.readdirSync(path.dirname(file)).sort()).toEqual(["events.jsonl", "events.jsonl.original"]);
-          expect(fs.readFileSync(`${file}.original`, "utf8")).toBe(original);
-          expect(indices(boundPage(file, latest))).toEqual(indices(readJsonlPageFromDescriptor(held!, 2, latest.before)));
-          fs.closeSync(held!);
-          held = undefined;
-        }
-        const outcome = compactTerminalRunLog(file, "completed");
-        expect(outcome).toMatchObject({ compacted: 1 });
-        expect(outcome.error).toBeUndefined();
-        expect(outcome.compactionSkipped).toBeUndefined();
-        expect(() => boundPage(file, latest)).toThrowError(expect.objectContaining({ name: "cursor-stale" }));
-        if (held !== undefined) {
-          const oldPage = readJsonlPageFromDescriptor(held, 10, undefined, undefined, undefined, latest.generation);
-          expect(oldPage.lines.map((line) => line.raw).join("\n") + "\n").toBe(original);
-        }
-        expect(fs.readFileSync(`${file}.original`, "utf8")).toBe(original);
-        expect(readJsonlPage(file, 10).generation).not.toBe(latest.generation);
-        // A bare legacy offset cannot identify the replaced inode. It remains accepted,
-        // but its response carries only the current generation, not a safety claim.
-        expect(readJsonlPage(file, 2, latest.before).generation).not.toBe(latest.generation);
-      } finally { if (held !== undefined) fs.closeSync(held); }
-    });
   });
 
   it.skipIf(process.platform === "win32")("POSIX held-target rename: samples identity and reads the same opened FD even if the path changes during fstat", () => {

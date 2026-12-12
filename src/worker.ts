@@ -353,7 +353,7 @@ const main = async (): Promise<void> => {
   await custodyReady;
   assertWorkerRuntime();
   crossSpawn = (await import("cross-spawn")).default;
-  const [optionHelpers, loadedRunRecordHelpers, sessionExportHelpers, {parseStructuredValue, validateAgentResult}, { PiModelControl }, { PiEventProjection }, { PiRecoveryWatchdog, PI_PROVIDER_RESUME_DELAYS_MS, recoveryTimeScale }, { createRunLogWriter, compactTerminalRunLog, MAX_EVENT_LINE_CHARS }, { ToolCallStreamGuard }, { projectToolResultLogEvent }] = await Promise.all([
+  const [optionHelpers, loadedRunRecordHelpers, sessionExportHelpers, {parseStructuredValue, validateAgentResult}, { PiModelControl }, { PiEventProjection }, { PiRecoveryWatchdog, PI_PROVIDER_RESUME_DELAYS_MS, recoveryTimeScale }, { createRunLogWriter, MAX_EVENT_LINE_CHARS }, { ToolCallStreamGuard }, { projectToolResultLogEvent }] = await Promise.all([
     loadWorkerOptions(),
     loadWorkerRunRecord(),
     loadWorkerSessionExport(),
@@ -2994,16 +2994,7 @@ const main = async (): Promise<void> => {
   await new Promise<void>((resolve) =>
     sessionStream ? sessionStream.end(resolve) : resolve(),
   );
-  // Child close drained stdout/stderr, decoder tails and held log events above.
-  // The result is now terminal, including reply/schema validation. Compact only
-  // this quiescent source, before publishing terminal status: manager settlement
-  // and actor/residency retention can copy/remove the run as soon as it appears.
-  // Failure is best-effort and must never change or mask the original run result.
-  const logCompaction = compactTerminalRunLog(options.logFile, record.status);
-  if (logCompaction.compactionSkipped || logCompaction.error) {
-    record.compactionSkipped = logCompaction.compactionSkipped ??
-      `Terminal run-log compaction failed; full log retained: ${logCompaction.error}`;
-  }
+  // The run log stays append-only through terminal publication and settlement.
   try {
     activationSession?.retain();
   } catch (error) {

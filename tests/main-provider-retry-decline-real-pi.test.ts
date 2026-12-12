@@ -82,7 +82,7 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       const from = { id: "session:peer", name: "peer", kind: "main" as const };
       const deliver = (label: string) => main!.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,
-        delivery: "followUp", deliveryId: label });
+        delivery: "followUp", deliveryId: label, source: "fabric-host" });
       const oldest = deliver("oldest"), later = deliver("later");
       const deadline = Date.parse(oldest.reason!.replace("provider-backoff until ", ""));
       vi.advanceTimersByTime(5_000);
@@ -193,7 +193,7 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
   await session.bindExtensions({});
   const from = { id: "session:peer", name: "peer", kind: "main" as const };
   const deliver = (label: string) => main!.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,
-    delivery: "followUp", deliveryId: label });
+    delivery: "followUp", deliveryId: label, source: "fabric-host" });
   const persisted = () => fs.readFileSync(manager.getSessionFile()!, "utf8").trim().split("\n")
     .map(line => JSON.parse(line) as { type: string; customType?: string; details?: Details })
     .filter(entry => entry.type === "custom_message" && entry.customType === "pi-fabric-agent-message")

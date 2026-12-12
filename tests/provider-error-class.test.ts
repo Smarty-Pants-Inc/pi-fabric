@@ -143,9 +143,24 @@ describe("classifyProviderError (smarty-dev#8742)", () => {
     expect(classifyProviderError(failed(errorMessage))).toMatchObject({ retryable: true, basis: "default" });
   });
 
-  it("keeps a provider plan limit (Pi provider_limit diagnostic) on backoff", () => {
+  it("keeps a provider plan limit (Pi provider_limit diagnostic) on protected backoff", () => {
     expect(classifyProviderError(failed("429 smarty_limit", { diagnostics: [{ type: "provider_limit", timestamp: 1 }] })))
-      .toMatchObject({ retryable: true, basis: "diagnostic" });
+      .toMatchObject({ retryable: true, backoff: "rate-limit", basis: "diagnostic" });
+  });
+
+  it.each(["Connection error.", "getaddrinfo ENOTFOUND host.invalid", "getaddrinfo EAI_AGAIN host.invalid",
+    "connect ECONNREFUSED", "read ECONNRESET", "connect ETIMEDOUT", "Socket timed out", "socket hang up",
+  ])("#25134 classifies the bare transport failure %s without leaking its text", message => {
+    expect(classifyProviderError(failed(message))).toEqual({
+      retryable: true, backoff: "connection", basis: "text", short: "connection error",
+    });
+  });
+
+  it.each([429, 503])("#25134 protects the status and Retry-After of HTTP %s even if its body mentions a connection error", status => {
+    const message = `Server requested 90s retry delay (max: 60s). ${anthropic(status, "api_error", "upstream ECONNRESET")}`;
+    const verdict = classifyProviderError(failed(message));
+    expect(verdict).toMatchObject({ retryable: true, status, retryAfterMs: 90_000, short: `${status} api_error` });
+    expect(verdict?.backoff).toBe(status === 429 ? "rate-limit" : undefined);
   });
 
   it("keeps CLIProxyAPI's restart-time 400 retryable, as Pi does (smarty-dev#1856)", () => {
@@ -195,7 +210,7 @@ describe("classifyProviderError (smarty-dev#8742)", () => {
       [`openai API error (401): ${JSON.stringify({ type: "authentication_error", message: secret })}`, "401 authentication_error"],
       [`400 {"type":"error","error":{"type":"invalid_request_error","message":"${secret}... [truncated 9000 chars]`, "400 invalid_request_error"],
       [`Provider error: ${affinity}; ${secret}`, "compaction_affinity_missing"],
-      [`socket hang up: ${secret}`, "unclassified"],
+      [`socket hang up: ${secret}`, "connection error"],
       [`503 ${secret}`, "503"],
     ];
     for (const [errorMessage, short] of cases) {

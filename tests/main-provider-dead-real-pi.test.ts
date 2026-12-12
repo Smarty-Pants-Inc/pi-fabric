@@ -35,10 +35,15 @@ const run = async (mode: Mode) => {
     req.on("end", () => {
       const summarizer = body.includes("context summarization assistant");
       const poisoned = !summarizer && body.includes(POISON);
-      const status = !poisoned ? 200 : mode === "unclassified" ? 0
-        : mode === "retryable" || mode === "pi-no-retry" ? 503 : mode === "refusal" ? 200 : 409;
+      const status = !poisoned || mode === "unclassified" || mode === "refusal" ? 200
+        : mode === "retryable" || mode === "pi-no-retry" ? 503 : 409;
       requests.push({ who: summarizer ? "summarizer" : "main", poisoned, status });
-      if (poisoned && mode === "unclassified") { req.socket.destroy(); return; }       // no status, no body
+      if (poisoned && mode === "unclassified") {
+        // A native SSE error with no HTTP error status, structured body, or recognised transport fault.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end("event: error\ndata: Unstructured interruption\n\n");
+        return;
+      }
       if (poisoned && mode === "refusal") {
         const responseId = `refusal-${randomUUID()}`;
         refusalIds.push(responseId);
@@ -203,7 +208,7 @@ describe.runIf(process.env.FABRIC_8742_REAL_PI === "1")("real Pi + stub provider
     expect(result.meshLeaks).toEqual([]);
   }, 150_000);
 
-  it("unclassified (connection reset, no status or body): alarms provider-dead (unclassified) after three failures", async () => {
+  it("unclassified (unstructured SSE error): alarms provider-dead after three failures", async () => {
     const result = await run("unclassified");
     expect(result.notices.filter(n => n.startsWith("provider-dead"))).toEqual([
       expect.stringMatching(/^provider-dead \(unclassified\): 3 provider failures in a row without an HTTP status or error body\./),

@@ -9,6 +9,7 @@ import type {
   AgentWorkerOptions,
 } from "../agents/types.js";
 import { actorNameClass } from "../guards/sender-headers.js";
+import { lineageAttribution, readAgentLineage } from "../agents/child-env.js";
 import { shortTmpdirName } from "../agents/short-tmpdir.js";
 
 const MAX_RUN_ERROR_CHARS = 20_000;
@@ -59,6 +60,7 @@ export const createRunningRecord = (
   startedAt: number,
 ): AgentRunRecord => ({
   ...createRunRouteMetadata(options),
+  ...lineageAttribution(readAgentLineage(options.lineage ?? "")),
   id: options.id,
   name: options.name,
   ...(options.spawner ? { spawner: options.spawner } : {}),

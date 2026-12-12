@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { runAttribution } from "../../agents/work-item.js";
 import type { AgentRunRecord, AgentTransportAdapter, AgentTransportHandle, AgentTransportLaunch } from "../../agents/types.js";
 import { writeJsonAtomic } from "../../core/atomic-write.js";
 import { diagnostics } from "../../core/diagnostics.js";
@@ -315,6 +316,7 @@ export class SandboxTransport implements AgentTransportAdapter {
 
     const startedAt = this.#now();
     let base: AgentRunRecord = {
+      ...runAttribution(request.attribution),
       id: runId,
       name: request.name,
       task,

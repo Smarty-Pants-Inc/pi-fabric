@@ -23,7 +23,7 @@ describe("worker bootstrap diagnostics", () => {
     const carry = { turns: 3, toolCalls: 2, usage: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, cost: 0.1 } };
     writeWorkerStartupFailure(["node", "worker.js", "--id", "probe", "--status-file", file, "--task-file", path.join(root, "missing"), "--carry-over", JSON.stringify(carry)], new Error("missing module " + "x".repeat(30000)));
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
-    expect(record).toMatchObject({ id: "probe", status: "failed", task: "", ...carry });
+    expect(record).toMatchObject({ id: "probe", status: "failed", task: "", ...carry, parentRun: null, parentSession: null, workItem: null });
     expect(record.error).toContain("missing module");
     expect(record.error.length).toBeLessThanOrEqual(20000);
     expect(record.stderr.length).toBeLessThanOrEqual(20000);
@@ -31,7 +31,7 @@ describe("worker bootstrap diagnostics", () => {
     if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
-  it("persists validated prompt and current-input metadata before manager close", () => {
+  it("persists launch attribution and input metadata before manager close", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "worker-startup-"));
     roots.push(root);
     const statusFile = path.join(root, "status.json");
@@ -40,8 +40,10 @@ describe("worker bootstrap diagnostics", () => {
     fs.writeFileSync(taskFile, currentTask, "utf8");
     const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
     const originalPrompt = "original prompt";
+    const workItem = "https://github.com/example/project/issues/12";
     writeWorkerStartupFailure([
       "node", "worker.js", "--status-file", statusFile, "--task-file", taskFile,
+      "--lineage", JSON.stringify({ version: 1, rootSessionId: "root", runId: "child", parentSessionId: "caller", parentRunId: "caller-run", workItem }),
       "--prompt-sha256", digest(originalPrompt), "--prompt-bytes", String(Buffer.byteLength(originalPrompt)),
       "--prompt-path", taskFile, "--input-sha256", digest(currentTask),
       "--input-bytes", String(Buffer.byteLength(currentTask)),
@@ -49,7 +51,7 @@ describe("worker bootstrap diagnostics", () => {
 
     const record = JSON.parse(fs.readFileSync(statusFile, "utf8"));
     expect(record).toMatchObject({
-      task: currentTask,
+      task: currentTask, parentSession: "caller", parentRun: "caller-run", workItem,
       promptSha256: digest(originalPrompt),
       promptBytes: Buffer.byteLength(originalPrompt),
       promptPath: taskFile,

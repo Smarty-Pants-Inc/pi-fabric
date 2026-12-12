@@ -381,8 +381,6 @@ export interface AgentRunRecord extends Partial<RunAttribution> {
   compaction?: AgentCompactionStatus;
   /** Unconsumed outcome retained for its exact bound Main root/session. */
   completionDelivery?: { status: "undelivered"; addressedTo: string; redeliveredFrom?: string };
-  /** Terminal event-log optimization was skipped; the full original log remains. */
-  compactionSkipped?: string;
   /** Settlement diff summary of a worktree: true run; `worktree` stays the path. */
   worktreeResult?: AgentWorktreeResult;
   /** Hosted runs: the adapter locator, persisted before the run is submitted. */
@@ -450,8 +448,6 @@ export interface AgentHandleInfo extends Partial<RunAttribution> {
   /** Host-stamped model class admission; absent until admission. */
   modelPolicy?: ModelClassAdmission;
   spawner?: AgentSpawner;
-  /** Present on terminal status snapshots when the full log was retained. */
-  compactionSkipped?: string;
   id: string;
   name: string;
   /** Exact original spawn brief metadata; never contains prompt text. */

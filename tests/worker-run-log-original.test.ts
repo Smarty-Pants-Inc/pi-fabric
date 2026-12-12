@@ -1,180 +1,37 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { compactTerminalRunLog } from "../src/worker/run-log.js";
+import { afterEach, describe, expect, it } from "vitest";
 import { canRemoveTerminalRun, compactTerminalRunEvents, isSettledTerminalRun, pruneActorRunArchives, removeRunTreeAndShortTmpdir,
   removeUnreferencedRun, runTreeExitVeto, runTreeRemovalVeto, runTreeResourceVeto } from "../src/storage/retention.js";
 import { ResidentRequestRetention, sweepResidentRuns } from "../src/residency/retention.js";
 
 const roots: string[] = [];
 afterEach(() => {
-  vi.restoreAllMocks();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-// Data-safety regression: equal parsed results do not prove equal raw log bytes.
-// All payloads here are synthetic; escapes, spacing and CRLF must survive too.
-const fixture = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "run-log-original-"));
-  roots.push(root);
-  const content = [{ type: "text", text: `λ${"x".repeat(9 * 1024)}` }];
-  const result = { content, details: { count: 7 }, opaque: { keep: true } };
-  const end = { type: "tool_execution_end", toolCallId: "synthetic-call", toolName: "synthetic", result, isError: false };
-  const canonical = { type: "message_end", message: { role: "toolResult", toolCallId: end.toolCallId,
-    toolName: end.toolName, content, details: result.details, isError: false } };
-  const rawEnd = JSON.stringify(end).replaceAll("λ", "\\u03bb").replaceAll(":", ": ");
-  const original = Buffer.from(`${rawEnd}\r\n${JSON.stringify(canonical)}\n`);
-  const file = path.join(root, "events.jsonl");
-  fs.writeFileSync(file, original, { mode: 0o600 });
-  return { root, file, original };
-};
-
-describe("terminal run-log raw-byte preservation", () => {
-  it.each(["completed", "failed", "stopped", "timed_out"])("keeps every original byte after a %s rewrite", status => {
-    const { root, file, original } = fixture();
-    const outcome = compactTerminalRunLog(file, status);
-    expect(outcome.error).toBeUndefined();
-    expect(outcome.compactionSkipped).toBeUndefined();
-    expect(outcome.compacted).toBe(1);
-    const rewritten = fs.readFileSync(file);
-    expect(rewritten.equals(original)).toBe(false);
-    expect(JSON.parse(rewritten.toString().split("\n")[0]!).result.elided).toBe(true);
-    // Old code loses this exact encoding even though canonical values are equal.
-    const copies = fs.readdirSync(root).map(name => fs.readFileSync(path.join(root, name)));
-    expect(copies.some(bytes => bytes.equals(original)), "original bytes must remain recoverable after rewrite").toBe(true);
-    expect(fs.readFileSync(`${file}.original`)).toEqual(original);
-    expect(fs.statSync(`${file}.original`).mode & 0o777).toBe(fs.statSync(file).mode & 0o777);
-    expect(compactTerminalRunLog(file, status).compacted).toBe(0);
-    expect(fs.readFileSync(`${file}.original`)).toEqual(original);
-  });
-
-  it("retains the reader-facing log when preserving the source fails", () => {
-    const { file, original, root } = fixture();
-    const link = vi.spyOn(fs, "linkSync").mockImplementation(() => {
-      throw Object.assign(new Error("injected unsupported hard link"), { code: "ENOTSUP" });
-    });
-    const rename = vi.spyOn(fs, "renameSync");
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 0,
-      error: expect.stringContaining("unsupported hard link") });
-    expect(link).toHaveBeenCalledTimes(1);
-    expect(rename).not.toHaveBeenCalled();
-    expect(fs.readFileSync(file)).toEqual(original);
-    expect(fs.readdirSync(root)).toEqual(["events.jsonl"]);
-  });
-
-  it("never overwrites an existing original or a symlink at its name", () => {
-    const { file, original } = fixture();
-    const prior = Buffer.from("older retained original\n");
-    fs.writeFileSync(`${file}.original`, prior);
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 0,
-      error: expect.stringContaining("EEXIST") });
-    expect(fs.readFileSync(`${file}.original`)).toEqual(prior);
-    expect(fs.readFileSync(file)).toEqual(original);
-    fs.unlinkSync(`${file}.original`);
-    fs.symlinkSync(file, `${file}.original`);
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 0,
-      error: expect.stringContaining("EEXIST") });
-    expect(fs.lstatSync(`${file}.original`).isSymbolicLink()).toBe(true);
-    expect(fs.readFileSync(file)).toEqual(original);
-  });
-
-  it("does not reuse an unrelated original whose wide file ID rounds to the source ID", () => {
-    const { file, original } = fixture();
-    const other = Buffer.alloc(original.length, 0x79);
-    fs.writeFileSync(`${file}.original`, other);
-    const seconds = Math.floor(Date.now() / 1000);
-    for (const name of [file, `${file}.original`]) fs.utimesSync(name, seconds, seconds);
-    const wide = 2n ** 54n;
-    expect(Number(wide + 1n)).toBe(Number(wide));
-    const fstat = fs.fstatSync;
-    const lstat = fs.lstatSync;
-    // Model only the wide IDs; use real files, bytes, timestamps and replacement I/O.
-    vi.spyOn(fs, "fstatSync").mockImplementation((fd, options) => {
-      const stat = fstat(fd, options);
-      Object.defineProperty(stat, "ino", { value: options?.bigint ? wide : Number(wide) });
-      return stat;
-    });
-    vi.spyOn(fs, "lstatSync").mockImplementation((name, options) => {
-      const stat = lstat(name, options);
-      const id = String(name) === `${file}.original` ? wide + 1n : wide;
-      Object.defineProperty(stat, "ino", { value: options?.bigint ? id : Number(id) });
-      return stat;
-    });
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 0,
-      error: expect.stringContaining("EEXIST") });
-    expect(fs.readFileSync(file)).toEqual(original);
-    expect(fs.readFileSync(`${file}.original`)).toEqual(other);
-  });
-
-  it("keeps events.jsonl readable and the original complete before publishing", () => {
-    const { file, original } = fixture();
-    const rename = fs.renameSync;
-    const spy = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      expect(to).toBe(file);
-      expect(fs.readFileSync(file)).toEqual(original);
-      expect(fs.readFileSync(`${file}.original`)).toEqual(original);
-      rename(from, to);
-    });
-    expect(compactTerminalRunLog(file, "completed").compacted).toBe(1);
-    expect(spy).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("retained-original namespace durability", () => {
-  it.skipIf(process.platform === "win32")("syncs the retained link's directory before publishing the compacted view", () => {
-    const { file, original } = fixture();
-    const sync = fs.fsyncSync;
-    const rename = fs.renameSync;
-    let directorySynced = false;
-    vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
-      if (fs.fstatSync(fd).isDirectory()) {
-        expect(fs.readFileSync(`${file}.original`)).toEqual(original);
-        directorySynced = true;
-      }
-      sync(fd);
-    });
-    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      expect(directorySynced).toBe(true);
-      rename(from, to);
-    });
-    expect(compactTerminalRunLog(file, "completed").compacted).toBe(1);
-  });
-
-  it.skipIf(process.platform === "win32")("retains both full-log names when the directory barrier fails", () => {
-    const { file, original } = fixture();
-    const sync = fs.fsyncSync;
-    vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
-      if (fs.fstatSync(fd).isDirectory()) throw new Error("synthetic directory sync failure");
-      sync(fd);
-    });
-    const rename = vi.spyOn(fs, "renameSync");
-    expect(compactTerminalRunLog(file, "completed")).toMatchObject({ compacted: 0,
-      error: "synthetic directory sync failure" });
-    expect(rename).not.toHaveBeenCalled();
-    expect(fs.readFileSync(file)).toEqual(original);
-    expect(fs.readFileSync(`${file}.original`)).toEqual(original);
-    expect(fs.statSync(file).nlink).toBe(2);
-    expect(fs.statSync(`${file}.original`).ino).toBe(fs.statSync(file).ino);
-  });
-});
-
-// Exercise the actual filesystem retention entry points, not mock call counts.
-// The positive control proves terminal/exit custody would otherwise permit collection.
 describe("retention of original run logs", () => {
   const day = 24 * 60 * 60 * 1000;
   const now = Date.now();
   const retained = () => {
-    const { root, file, original } = fixture();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "run-log-original-"));
+    roots.push(root);
     const runs = path.join(root, "runs");
     const run = path.join(runs, "history");
     fs.mkdirSync(run, { recursive: true, mode: 0o700 });
     const events = path.join(run, "events.jsonl");
-    fs.renameSync(file, events);
+    const result = { content: [{ type: "text", text: "λ" + "x".repeat(9 * 1024) }] };
+    const end = { type: "tool_execution_end", toolCallId: "synthetic", toolName: "bash", result };
+    const canonical = { type: "message_end", message: { role: "toolResult", toolCallId: end.toolCallId,
+      toolName: end.toolName, content: result.content } };
+    const original = Buffer.from(`${JSON.stringify(end).replaceAll("λ", "\\u03bb")}\r\n${JSON.stringify(canonical)}\n`);
+    fs.writeFileSync(events, `${JSON.stringify({ ...end, result: { elided: true, bytes: Buffer.byteLength(JSON.stringify(result)) } })}\n${JSON.stringify(canonical)}\n`, { mode: 0o600 });
     fs.writeFileSync(path.join(run, "status.json"), JSON.stringify({ status: "completed",
       transport: "process", sessionId: "2147483647", finishedAt: now - 8 * day }));
     expect(canRemoveTerminalRun(run)).toBe(true);
-    expect(compactTerminalRunLog(events, "completed").compacted).toBe(1);
+    // Existing runs may have a compacted view and a separate preserved inode.
+    fs.writeFileSync(`${events}.original`, original, { mode: 0o600 });
     fs.utimesSync(run, (now - 8 * day) / 1000, (now - 8 * day) / 1000);
     return { root, runs, run, events, original };
   };

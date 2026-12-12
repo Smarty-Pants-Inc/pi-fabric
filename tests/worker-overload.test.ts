@@ -92,7 +92,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
-const setup = async (mode: "burst" | "forever" | "resume" | "400" | "429" | "disconnect" | "controls" | "queue-modes" | "held-follow-up" | "delayed-follow-up", retry?: Record<string, unknown>) => {
+const setup = async (mode: "burst" | "forever" | "resume" | "400" | "429" | "disconnect" | "controls" | "queue-modes" | "held-follow-up" | "delayed-follow-up" | "shutdown", retry?: Record<string, unknown>) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-overload-")); roots.push(dir);
   let firstRequestAt = 0;
   let releaseOverload!: () => void;
@@ -120,7 +120,8 @@ const setup = async (mode: "burst" | "forever" | "resume" | "400" | "429" | "dis
         choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       const finish = () => {
-        chunk({ role: "assistant", content: "survived overload" }); chunk({}, "stop");
+        chunk(mode === "shutdown" ? { role: "assistant" } : { role: "assistant", content: "survived overload" });
+        chunk({}, "stop");
         response.end("data: [DONE]\n\n");
       };
       // Keep the resumed turn streaming while native steering/follow-up arrive.
@@ -143,12 +144,23 @@ const setup = async (mode: "burst" | "forever" | "resume" | "400" | "429" | "dis
   fs.writeFileSync(settingsFile, settings);
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   vi.stubEnv("PI_OFFLINE", "1");
-  vi.stubEnv("PI_FABRIC_TEST_RECOVERY_TIME_SCALE", String(SCALE));
+  // The shutdown regression needs the actual 30 s retry vs. the finishing deadline.
+  vi.stubEnv("PI_FABRIC_TEST_RECOVERY_TIME_SCALE", mode === "shutdown" ? "1" : String(SCALE));
+  const nativePi = path.resolve(process.env.FABRIC_OVERLOAD_TEST_PI_BINARY ?? "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+  const piBinary = mode === "shutdown" ? path.join(dir, "native-launcher.mjs") : nativePi;
+  if (mode === "shutdown") {
+    // Use native RPC without Fabric's SDK final-answer fence: there is only the
+    // ordinary native settlement and worker/tree-close path to settle the run.
+    fs.writeFileSync(piBinary, `import { pathToFileURL } from 'node:url';
+      process.argv[1] = ${JSON.stringify(nativePi)};
+      await import(pathToFileURL(process.argv[1]).href);`);
+  }
   const manager = new AgentManager(dir, { ...DEFAULT_FABRIC_CONFIG.agents, timeoutMs: 120_000 }, {
     workerPath: path.resolve(process.env.FABRIC_OVERLOAD_TEST_WORKER ?? "src/worker.ts"),
-    piBinary: path.resolve(process.env.FABRIC_OVERLOAD_TEST_PI_BINARY ?? "node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
+    piBinary,
     runRoot: path.join(dir, "runs"),
-    ...(mode === "delayed-follow-up" ? { fabricExtensionPath: path.join(dir, "delay.ts") } : {}),
+    ...(mode === "delayed-follow-up" ? { fabricExtensionPath: path.join(dir, "delay.ts") }
+      : mode === "shutdown" ? { fabricExtensionPath: path.join(dir, "fixture.ts") } : {}),
   });
   managers.push(manager);
   const spawn = () => manager.spawn({ task: "Finish ORIGINAL_TASK, preserving completed work.", model: "overload-test/offline", tools: [], extensions: false, transport: "process" });
@@ -198,6 +210,36 @@ describe("native backoff evidence wait", () => {
 });
 
 describe("real Pi process provider recovery (offline localhost)", () => {
+  it.each([
+    ["scope-digits", "Running as unit: fabric-task-42-aa507aa.scope"],
+    ["scope-alpha", "Running as unit: fabric-task-42-aabefaa.scope"],
+    ["http-in-stderr", "Extension setup diagnostic: HTTP 503"],
+  ])("completes an empty native turn despite %s in stderr", async (name, diagnostic) => {
+    const s = await setup("shutdown", { maxRetries: 0 });
+    fs.writeFileSync(path.join(s.dir, "fixture.ts"), `export default function(pi) {
+      pi.on('session_start', () => { process.stderr.write(${JSON.stringify(diagnostic + "\n")}); });
+      pi.on('session_shutdown', async () => { await new Promise(r => setTimeout(r, 1250)); });
+    }`);
+    const handle = await s.manager.spawn({ task: "Return no answer text", model: "overload-test/offline", tools: [], extensions: true, transport: "process" });
+    const result = await s.manager.wait(handle.id); evidence(name, result);
+    const log = events(result);
+    expect(log.some(e => e.type === "worker_stderr" && e.text.includes(diagnostic)), explain(result)).toBe(true);
+    expect(log.some(e => e.type === "message_end" && e.message?.role === "assistant" && e.message.stopReason === "stop"), explain(result)).toBe(true);
+    const settledAt = log.findIndex(e => e.type === "agent_settled" && e.aborted !== true);
+    expect(settledAt, explain(result)).toBeGreaterThanOrEqual(0);
+    expect(log.some(e => e.type === "fabric_final_answer"), explain(result)).toBe(false);
+    expect(result, explain(result)).toMatchObject({ status: "completed", text: "", exitCode: 0 });
+    // Newer native Pi versions report a typed shutdown deadline; older SDKs
+    // wait for the cooperative fixture to return and emit only stderr above.
+    const warningAt = log.findIndex(e => e.type === "extension_error" && e.extensionPath === "<runtime>" && e.event === "session_shutdown");
+    if (warningAt !== -1) {
+      expect(warningAt).toBeGreaterThan(settledAt);
+      expect(result.warnings).toContain(log[warningAt]!.error);
+    }
+    expect(log.some(e => e.type === "fabric_provider_resume")).toBe(false);
+    expect(s.requests).toHaveLength(1);
+  }, 45_000);
+
   it("keeps the native child alive through delayed follow-up input admission, without an early receipt", async () => {
     const s = await setup("delayed-follow-up", { maxRetries: 0 });
     const held = path.join(s.dir, "input-held");

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { lineageAttribution, readAgentLineage } from "../agents/child-env.js";
 import type { AgentRunRecord } from "../agents/types.js";
 import { writeCrashRunRecord } from "./run-record.js";
 
@@ -30,6 +31,7 @@ export const writeWorkerStartupFailure = (argv: readonly string[], error: unknow
   const inputBytes = inputBytesSource === undefined ? undefined : Number(inputBytesSource);
   const usage = carried?.usage as Record<string, unknown> | undefined;
   const record: AgentRunRecord = {
+    ...lineageAttribution(readAgentLineage(args.get("--lineage") ?? "")),
     id: args.get("--id") ?? "unknown",
     name: args.get("--name") ?? "Fabric worker",
     task,

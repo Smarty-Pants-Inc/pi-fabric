@@ -606,11 +606,13 @@ describe("a slow mirror degrades, not disconnects (#10068)", () => {
     vi.spyOn(Date, "now").mockImplementation(f.now);
     const far = new MeshStore(path.join(f.store.root, "far"), 64 * 1024, 100);
     const agent = new StoreBridgeSide(far, "ryzen1", f.now);
-    vi.spyOn(agent, "presence").mockImplementation(async () => {
-      const at = f.now() - 60_000;
-      return { ...f.presence, hosts: [{ ...f.presence.hosts[0]!, observedAt: at, expiresAt: at + 13_000,
-        record: { ...f.presence.hosts[0]!.record, updatedAt: at - 2_000, expiresAt: at + 13_000 } }] };
-    });
+    // The receiver clock advances while the mirror is held, but the silent source
+    // returns the same sample even if the independent ingress lane asks for it.
+    let sourceAt = f.now() - 60_000;
+    vi.spyOn(agent, "presence").mockImplementation(async () => ({ ...f.presence, hosts: [{
+      ...f.presence.hosts[0]!, observedAt: sourceAt, expiresAt: sourceAt + 13_000,
+      record: { ...f.presence.hosts[0]!.record, updatedAt: sourceAt - 2_000, expiresAt: sourceAt + 13_000 },
+    }] }));
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     let mirrors = 0;
@@ -634,6 +636,7 @@ describe("a slow mirror degrades, not disconnects (#10068)", () => {
     expect(failure).toBeUndefined();
     expect(f.directory.get(rootId, f.now())).toMatchObject({ bridgeStale: true });
     expect(f.local.holds(rootId)).toBe(false);
+    sourceAt = f.now() - 60_000;
     release();
     await vi.waitFor(() => expect(mirrors > 1 && f.local.holds(rootId)).toBe(true));
     expect(ended).toBe(false);

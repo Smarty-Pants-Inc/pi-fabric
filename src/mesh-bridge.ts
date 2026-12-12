@@ -135,7 +135,7 @@ const runAgent = async (flags: Map<string, string>): Promise<void> => {
   // Resolve at this CLI entry, not a shared chunk or a mutable installed-generation alias.
   const worker = new Worker(new URL(import.meta.url.endsWith(".ts")
     ? "./mesh/bridge-agent-worker.ts" : "./mesh/bridge-agent-worker.js", import.meta.url), { workerData });
-  await serveBridgeAgentWorker(worker, process.stdin, process.stdout, ownBridgeRelease());
+  await serveBridgeAgentWorker(worker, process.stdin, process.stdout, logLevel === "debug" ? log : undefined, ownBridgeRelease());
 };
 
 /** Grace period after clean stdin EOF before terminating a stuck transport child. */

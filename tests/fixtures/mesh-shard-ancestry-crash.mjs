@@ -1,12 +1,12 @@
 // Real isolated keyed publisher, SIGKILLed at one named point around the archive sequence-index
-// barriers. Loaded from source; it only touches the private fixture directory its parent test made.
+// barriers. Loaded from source; it only touches the private scratch and trace paths its parent test made.
 // No network or live mesh. Process death keeps the kernel page cache: this is not a power cut.
 import fs from "node:fs";
 import path from "node:path";
 import { createJiti } from "jiti";
 
-const [root, packet, cut] = process.argv.slice(2);
-if (!root || !path.isAbsolute(root) || !packet || !cut) throw new Error("invalid fixture arguments");
+const [root, packet, cut, traceFile] = process.argv.slice(2);
+if (!root || !path.isAbsolute(root) || !packet || !cut || !traceFile || !path.isAbsolute(traceFile)) throw new Error("invalid fixture arguments");
 const jiti = createJiti(import.meta.url);
 const { MeshStore } = await jiti.import("../../src/mesh/store.ts");
 const { MeshArchive } = await jiti.import("../../src/mesh/archive.ts");
@@ -23,8 +23,8 @@ const trace = [];
 const held = () => fs.existsSync(path.join(root, ".lock"));
 let renames = 0, afterRename = false, indexRootPrepared = false;
 const die = at => {
-  // Evidence only, beside (not inside) the mesh root and archive.
-  fs.writeFileSync(path.join(path.dirname(root), "cut.json"), JSON.stringify({ cut, at, common, trace }));
+  // Write the raw cut and barrier trace before death, outside the disposable scratch tree.
+  fs.writeFileSync(traceFile, JSON.stringify({ cut, at, common, trace }));
   process.kill(process.pid, "SIGKILL");
   throw new Error("SIGKILL unexpectedly returned");
 };
@@ -50,7 +50,9 @@ fs.fsyncSync = fd => {
     indexRootPrepared = true;
     if (cut === "preparing") die(`preparing:${file}`); // First shard-parent barrier paid, the rest not yet.
   }
-  if (!lock && indexRootPrepared && file === common && cut === "prepared") die(`prepared:${file}`);
+  // The shard preparation's last fsync: the archive root (the common directory is the receipt
+  // preparation's, which the shard preparation does not repeat while it provably holds).
+  if (!lock && indexRootPrepared && file === archive.dir && cut === "prepared") die(`prepared:${file}`);
   if (lock && afterRename) {
     afterRename = false; // The first directory barrier after an index rename is its shard leaf.
     if (cut === `leaf-${renames}`) die(`leaf:${file}`);

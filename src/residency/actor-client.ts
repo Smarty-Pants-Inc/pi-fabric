@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readCallerWorkItem } from "../agents/child-env.js";
+import { parseWorkItem } from "../agents/work-item.js";
 import { requireActorRunner } from "../agents/runner-registry.js";
 import type { ResidentDrainIntent } from "./drain.js";
 import { ResidentRequestExpiredError } from "./request-expiry.js";
@@ -59,6 +61,7 @@ const readJson = <T>(filePath: string): T | undefined => {
 export class ResidentActorClient {
   readonly #rootId: string;
   readonly #toolCeiling = readChildToolAllowlist();
+  readonly #callerWorkItem = readCallerWorkItem();
   readonly #requestsPath: string;
   readonly #responsesPath: string;
   readonly #ownerPath: string;
@@ -142,6 +145,7 @@ export class ResidentActorClient {
 
   async createActor(request: FabricActorCreateRequest, signal?: AbortSignal, caller?: ResidentActorCaller, onDispatched?: () => void, routerCaller?: ResidentRouterCaller): Promise<FabricActorInfo> {
     const { idempotencyKey, ...creationRequest } = request;
+    const workItem = parseWorkItem(request.workItem) ?? this.#callerWorkItem;
     // Providers pin the runner before forwarding. Legacy unpinned callers use
     // the resident's configured default, which it validates at creation.
     const runnerModule = request.runner === undefined ? undefined : requireActorRunner(request.runner, "durable").residentModule;
@@ -151,7 +155,7 @@ export class ResidentActorClient {
       ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
       requestId: randomUUID(),
       rootId: this.#rootId,
-      request: creationRequest,
+      request: { ...creationRequest, ...(workItem === null ? {} : { workItem }) },
       ...(runnerModule ? { runnerModule } : {}),
       ...(caller ? { caller } : {}),
       ...(routerCaller ? { routerCaller: { ...routerCaller } } : {}),

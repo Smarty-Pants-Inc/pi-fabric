@@ -77,8 +77,13 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   `mirrorLease`.
   Presence is refreshed on every bridge (re)connect before startup completes, then on store notifications
   and actual lease deadlines, not a periodic poll. Each pass reads the current native records, including file-only roots in
-  `participants/`, and does not replay a saved projection set. A lapsed mirror is refreshed
-  and revalidated once before an event is refused. A source that stops renewing can remain mirrored
+  `participants/`, and does not replay a saved projection set. While an outbound mirror is
+  pending, a capable stdio peer can serve one coalesced, read-only ingress sample on a separate
+  lane. After a complete inbound install, this can renew due lease files for unchanged direct
+  owners; it cannot install membership, withdraw a root, or hand off authority. Partial or changed
+  membership still requires the serialized full pass. The lease clock starts before the request,
+  and the current owner, custody, and exact-version checks still apply at install. Older peers
+  keep the serialized path. A lapsed mirror is refreshed and revalidated once before an event is refused. A source that stops renewing can remain mirrored
   for at most twice its TTL from its last renewal (at most one extra capped TTL after the last live
   observation). Without a fresh bridge sample, roots remain discoverable with `bridgeStale: true`
   for a precise routing error, but do not authorize bridged traffic. Traffic retains its stricter
@@ -286,9 +291,10 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   renewal health. Increasing age alone does not trigger a line. Partial-sync, capture-deferred, and
   tracked work-topic `not allowed` warnings report the first occurrence. Continued repeats get a
   count every 600 s. A warning that occurred more than once also gets a final tally when the
-  episode ends or on clean shutdown. Work warnings end after 600 s of quiet. Partial-sync reminders
-  show the current drop count. A change in that count keeps the episode open until both mirrors
-  complete a full sync. A shutdown tally does not imply recovery.
+  episode ends or on clean shutdown. Capture warnings stay open until 60 s after a successful
+  retry; another deferral cancels that quiet window. Work warnings end after 600 s of quiet.
+  Partial-sync reminders show the current drop count. A change in that count keeps the episode
+  open until both mirrors complete a full sync. A shutdown tally does not imply recovery.
   This does not throttle alarm or link lifecycle lines.
 - A read page stays under 8 MiB of events, so it always fits one 16 MiB frame. An event that alone
   is over the budget is skipped and logged with its id and sequence, and the cursor moves on.

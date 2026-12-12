@@ -75,7 +75,7 @@ interface Ledger {
   dev: string; ino: string; groups: number[]; unconfirmed: boolean;
 }
 
-const code = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
+const code = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
 /** Process start in clock ticks since boot (field 22 of /proc/<pid>/stat). */
 const startTicks = (pid: number): number | undefined => {
   try {
@@ -145,8 +145,13 @@ const quiescent = (exported: string, real: string, since: number, groups: Iterab
 
 /** The child gets this as its real TMPDIR, so nested run traces can be anywhere in it. */
 const archiveTemp = (dir: string, expected: Pick<fs.BigIntStats, "dev" | "ino" | "uid">): void => {
-  retainCleanupRoot(dir, path.join(path.dirname(dir), ".pi-fabric-trace-archive"), path.basename(dir),
-    "Landlock fallback TMPDIR", undefined, expected);
+  try {
+    retainCleanupRoot(dir, path.join(path.dirname(dir), ".pi-fabric-trace-archive"), path.basename(dir),
+      "Landlock fallback TMPDIR", undefined, expected);
+  } catch (error) {
+    console.warn(`[pi-fabric] Landlock TMPDIR archive failed for ${dir}: ${code(error) ?? String(error)}; no delete fallback`);
+    throw error;
+  }
   fs.rmSync(`${dir}${LEDGER}`, { force: true });
 };
 

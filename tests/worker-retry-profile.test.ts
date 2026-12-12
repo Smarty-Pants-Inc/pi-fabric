@@ -165,6 +165,27 @@ describe("Pi-equivalent transient provider classification", () => {
   it.each(["503 server_is_overloaded", "502 Bad Gateway", "429 Too Many Requests", "500 internal error", "fetch failed", "other side closed", "terminated", "stream ended before a terminal response event", "socket hang up", "400 invalid_request_error", "401 unauthorized", "insufficient_quota", "Monthly usage limit reached", "billing exhausted"])("classifies %s like Pi", errorMessage => {
     expect(retryableProviderError(errorMessage)).toBe(isRetryableAssistantError({ stopReason: "error", errorMessage } as AssistantMessage));
   });
+  // Four recorded resume errors had the same line shapes. Keep only those
+  // shapes, the typed diagnostic, and each 5xx-like substring in its position.
+  it.each(["aaaaaaa507aaaaaa", "a553aaaaaaaaaaaa", "aaaaaaaaaaaa582a", "aaaaaa556aaa573a"])(
+    "does not treat launcher scope suffix %s as provider overload", suffix => {
+      const error = [
+        `test-launcher: private task cgroup found; no changes made; keeping limits (test cgroup /example.slice/task.slice/fabric-task-42-${suffix}.scope)`,
+        "[test-fabric] test.phase did finish: using /placeholder/root/.test/runs/test-task-example; key=value; key=value",
+        '{"event":"test.extension-example-action-failed","detail":"placeholder"}',
+        "test-launcher-cleanup: skipped: test-local task result retained",
+        "",
+        "INPUT_ADMISSION_SHUTDOWN: session_shutdown cleanup incomplete: deadline exceeded 1000 ms",
+      ].join("\n");
+      expect(retryableProviderError(error.replace(suffix, "a".repeat(suffix.length)))).toBe(false);
+      expect(retryableProviderError(error)).toBe(false);
+    });
+  it.each(["fabric-task-42-aabefaa.scope", "/tmp/jobs/503/report", "build status 503.log", "HTTP 502-upstream", "path/status-503.txt", "status 5030", "version 503"])(
+    "does not use a non-status number in %s", error => expect(retryableProviderError(error)).toBe(false));
+  it.each([
+    "HTTP 502", "HTTP/1.1 502 Bad Gateway", "status 503", "status: 504", '{"status":503}',
+    "503 Service Unavailable", "offline API error (502): bad gateway", "Provider request failed (503)", "Provider request failed (429)",
+  ])("recognizes a delimited provider status in %s", error => expect(retryableProviderError(error)).toBe(true));
   it("does not retry context overflow or deterministic 400 errors with retry-like text", () => {
     expect(retryableProviderError("400 invalid request: 503 tokens")).toBe(false);
     expect(retryableProviderError("maximum context length exceeded, service unavailable")).toBe(false);

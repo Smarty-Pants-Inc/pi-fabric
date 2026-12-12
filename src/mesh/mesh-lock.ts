@@ -199,6 +199,13 @@ export function withInitialMeshLockAcquisition<T>(root: string, acquire: () => P
   });
 }
 
+/** Whether this async context carries a live held-ingress admission for `root`. Such a publication's
+ * acquisition and replay belong to its own caller, so it never joins another caller's lock hold. */
+export function initialMeshLockAdmissionActive(root: string): boolean {
+  const admission = initialAdmissionScope.getStore();
+  return !!admission?.active && admission.root === root;
+}
+
 /** Irreversible BEFORE any possible append/recovery effect, including a batch's first prefix.
  * Effects anywhere in the root-bound operation (including appendLocked schedule release) disarm
  * replay. The acquisition designation only gates ticket borrowing, not this effect boundary.

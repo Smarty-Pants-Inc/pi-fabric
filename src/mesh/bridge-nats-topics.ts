@@ -35,7 +35,7 @@ import { FABRIC_MESH_OUTAGE_ALARM_TOPIC, isMeshAlarmTarget, type MeshIdentity } 
  */
 const OWNER_KINDS: ReadonlySet<string> = new Set([
   "inbox.age.alarm", "bridge.lease.alarm", "bridge.lease.recovered", "bridge.delivery-age.alarm", "bridge.delivery-age.recovered",
-  "bridge.legacy-baseline.alarm", "bridge.legacy-baseline.recovered",
+  "bridge.release.alarm", "bridge.legacy-baseline.alarm", "bridge.legacy-baseline.recovered",
 ]);
 /** Text over this is cut, with a marker: a followUp is a turn, and the full event stays in the file mesh. */
 export const NATS_TOPIC_MAX_TEXT_BYTES = 32 * 1024;

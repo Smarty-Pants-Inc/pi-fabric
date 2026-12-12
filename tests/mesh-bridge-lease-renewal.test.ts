@@ -79,10 +79,33 @@ describe("lease-only mirror renewal", () => {
     f.advance(1_000);
     await f.side.renewMirroredLeases([f.host(13_000, "owner-2")], f.now());
     expect(f.lease()).toEqual(prior);
+    const replayedToken = f.host(13_000);
+    replayedToken.record.startedAt += 1;
+    await f.side.renewMirroredLeases([replayedToken], f.now());
+    expect(f.lease()).toEqual(prior);
     await f.side.mirror({ hosts: [], participants: [] }, f.now());
     await f.side.renewMirroredLeases([f.host(13_000)], f.now());
     expect(readHostLease(f.store.root, ROOT)).toBeUndefined();
     expect(f.store.get(key("topology/hosts/"), { fresh: true })).toBeUndefined();
+  });
+
+  it("keeps newer file authority against delayed observations and regressed source versions", async () => {
+    const f = await fixture();
+    const oldAnchor = f.now();
+    const old = f.host(13_000);
+    f.advance(1_000);
+    const current = f.host(13_000);
+    await f.side.renewMirroredLeases([current], f.now());
+    const prior = f.lease();
+    expect(prior.mirror?.observedAt).toBe(f.now());
+    expect(prior.mirror?.sourceUpdatedAt).toBe(current.record.updatedAt);
+    // A late response cannot move the observation clock back even with a live source.
+    await f.side.renewMirroredLeases([current], oldAnchor);
+    expect(f.lease()).toEqual(prior);
+    // Nor can a newer RPC anchor make an older native version current.
+    f.advance(1_000);
+    await f.side.renewMirroredLeases([old], f.now());
+    expect(f.lease()).toEqual(prior);
   });
 
   it("does not overwrite a native participant claim or native lease authority", async () => {
@@ -101,6 +124,16 @@ describe("lease-only mirror renewal", () => {
     writeHostLease(g.store.root, native);
     await g.side.renewMirroredLeases([g.host(13_000)], g.now());
     expect(g.lease()).toEqual(native);
+  });
+
+  it("rechecks a pending sample's membership witness under the lease gate", async () => {
+    const f = await fixture();
+    const prior = f.lease();
+    f.advance(1_000);
+    let checks = 0;
+    await f.side.renewMirroredLeases([f.host(13_000)], f.now(), () => ++checks === 1);
+    expect(checks).toBe(2);
+    expect(f.lease()).toEqual(prior);
   });
 
   it("does not renew after a fence, including a renewal queued just before the fence", async () => {

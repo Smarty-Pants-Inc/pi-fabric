@@ -409,9 +409,12 @@ agent). An agent installed outside `<releases>/<sha>` always appears as `unknown
 A hub with a known release warns and attempts to raise an alarm on every such link start.
 
 The hub publishes the warning to its mesh as an `ops.owner` event of kind `bridge.release.alarm`,
-addressed through `PI_FABRIC_MESH_ALARM_TO` using the same recipient selection as stall alarms.
-Restarts produce only one alarm per dedupe key `bridge-release:<local>:<remote>:<hub>:<agent>`,
-where the last two fields are release SHAs or `unknown` for an unversioned agent.
+addressed through `PI_FABRIC_MESH_ALARM_TO` with `SMARTY_LEAD_SESSION` as the fallback.
+The dedupe key is `bridge-release:<local>:<remote>:<hub>:<agent>:<to>`, where `<hub>` and
+`<agent>` are release SHAs (`unknown` for an unversioned agent) and `<to>` is the recipient.
+A new Main gets its own alarm on the next link start. Dedupe receipts expire after seven days
+by default. If the same drift clears and returns within that window, the same Main gets no
+repeat alarm, but the hub still logs the warning.
 A live Main on a spoke can receive this alarm just like a delivery-age alarm. If an older agent
 does not accept this event kind, the warning and alarm remain on the hub and the link continues
 forwarding other traffic. Without a configured recipient, the warning is still logged.

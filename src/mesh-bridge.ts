@@ -351,7 +351,7 @@ export const runBridge = async (
         // A contended alarm write must not delay startup or affect the transport.
         if (to) releaseAlarm = local.store.publish({ topic: "ops.owner", kind: "bridge.release.alarm",
           from: { id: `bridge:${localName}`, name: "mesh-bridge", kind: "main" }, to, text: warning, data: status,
-          dedupeKey: `bridge-release:${localName}:${remoteName}:${hubRelease}:${agentRelease ?? "unknown"}` })
+          dedupeKey: `bridge-release:${localName}:${remoteName}:${hubRelease}:${agentRelease ?? "unknown"}:${to}` })
           .then(() => undefined, () => log(`could not publish bridge release alarm for ${localName} <-> ${remoteName}`));
       }
       if (process.platform === "linux") {

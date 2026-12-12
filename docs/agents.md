@@ -2049,7 +2049,7 @@ if (page?.hasMore) {
 return newest;
 ```
 
-Terminal run-log compaction can replace the file atomically. A stale generation, or a public call with a bare `before` and no generation, returns the named `cursor-stale` error and reads no wrong bytes. Re-read from the start without the cursor pair, or supply the generation returned with that cursor. This deliberately tightens the old numeric-only paging contract. Same-file appends do not invalidate a bound cursor; internal descriptor readers remain compatible.
+Worker run logs stay append-only through terminal settlement. A cursor bound to a replaced file, or a public call with a bare `before` and no generation, returns the named `cursor-stale` error and reads no wrong bytes. Re-read from the start without the cursor pair, or supply the generation returned with that cursor. This deliberately tightens the old numeric-only paging contract. Same-file appends do not invalidate a bound cursor; internal descriptor readers remain compatible.
 
 ## Global actor templates
 

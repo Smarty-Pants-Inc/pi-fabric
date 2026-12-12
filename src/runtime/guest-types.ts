@@ -376,8 +376,6 @@ interface FabricAgentHandle {
   promptRetentionMismatch?: boolean;
   /** Immediate spawning participant, distinct from rootId. */
   spawner?: { id: string; kind: "main" | "agent" | "actor"; runId?: string };
-  /** Present on terminal status snapshots when the full log was retained. */
-  compactionSkipped?: string;
   /** One-based FIFO admission position; present only while queued. */
   queuePosition?: number;
   /** Resolved Fabric kernel, absent for non-Fabric runners. */
@@ -426,8 +424,6 @@ interface FabricAgentResult extends FabricAgentHandle {
   via?: string;
   /** Canonical launch selection when via is present; may differ from observed model. */
   selectedModel?: string;
-  /** Terminal event-log optimization was skipped; the full original log remains. */
-  compactionSkipped?: string;
   task: string;
   startedAt: number;
   finishedAt?: number;

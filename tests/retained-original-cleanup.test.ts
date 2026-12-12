@@ -12,6 +12,7 @@ import { canRemoveTerminalRun, isSettledTerminalRun } from "../src/storage/reten
 // Keep reason: PR #1726 data-safety and real cleanup/actor lifecycle regression.
 // Native git removal is hosted-only. Substitute only that boundary with an
 // owned synthetic directory; worker, exit, settlement and actor cleanup are real.
+const workerPath = path.resolve("tests/fixtures/legacy-run-worker.mjs");
 const roots: string[] = [];
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -29,7 +30,7 @@ const setup = (retainRuns: boolean) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retained-original-cleanup-"));
   roots.push(root);
   const agents = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, retainRuns, model: "fixture/model" }, {
-    workerPath: path.resolve("tests/fixtures/retained-original-worker.mjs"), runRoot: path.join(root, "runs"),
+    workerPath, runRoot: path.join(root, "runs"),
   });
   closers.push(() => agents.close());
   return { root, agents };
@@ -133,7 +134,7 @@ describe("settlement and cleanup with a retained original", () => {
   it("keeps originals through managed-temp unsuccessful-prompt pruning on close", async () => {
     const { root } = setup(false);
     const agents = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, retainRuns: false, model: "fixture/model" }, {
-      workerPath: path.resolve("tests/fixtures/retained-original-worker.mjs"),
+      workerPath,
     });
     closers.push(() => agents.close());
     const result = await agents.run({ task: "SYNTHETIC_FAILURE", transport: "process" });

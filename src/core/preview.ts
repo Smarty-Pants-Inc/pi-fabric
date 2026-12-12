@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { diagnostics } from "./diagnostics.js";
 
 // ponytail: V8 slices retain their parent strings; copy the bounded preview.
@@ -10,7 +11,9 @@ export interface SessionEntryCursorManager {
   getLeafEntry?: () => unknown;
   getEntry?: (id: string) => unknown;
   getEntries?: () => readonly unknown[];
+  getBranch?: () => readonly unknown[];
   getSessionId?: () => string;
+  getSessionFile?: () => string | undefined;
 }
 
 const sessionEntryFields = (value: unknown): { id?: unknown; parentId?: unknown } | undefined =>
@@ -26,28 +29,80 @@ const sessionParentId = (value: unknown): string | null | undefined => {
 
 let sessionBranchFallbackCount = 0;
 const diagnosedFallbackManagers = new WeakSet<object>();
+const diagnosedMissingParentManagers = new WeakSet<object>();
 
 /** Diagnostic count of anomalous active-branch reads recovered through a full session snapshot. */
 export const getSessionBranchFallbackCount = (): number => sessionBranchFallbackCount;
 
 class SessionEntryBranchRefusalError extends Error {}
 
-const fullActiveBranchRead = (
+/** Locate the gap for diagnostics only; no bytes from a malformed line enter the branch. */
+const locateSessionGap = async (file: string, firstId: string, missingParent: string) => {
+  const firstNeedle = JSON.stringify(firstId);
+  const parentNeedle = `"id":${JSON.stringify(missingParent)}`;
+  let lineNumber = 0;
+  let tornLine: number | undefined;
+  const inspect = (line: string): boolean => {
+    lineNumber += 1;
+    const parentAt = line.indexOf(parentNeedle);
+    if (parentAt === -1 && !line.includes(firstNeedle)) return false;
+    try {
+      return sessionEntryId(JSON.parse(line)) === firstId;
+    } catch {
+      // A later native append can leave a complete object at the end of a torn line.
+      const start = line.lastIndexOf('{"type":', parentAt);
+      if (parentAt >= 0 && start > 0) {
+        try {
+          const suffix: unknown = JSON.parse(line.slice(start));
+          if (sessionEntryId(suffix) === missingParent && sessionParentId(suffix) !== undefined) tornLine = lineNumber;
+        } catch { /* The missing parent need not be recoverable from the file. */ }
+      }
+      return false;
+    }
+  };
+  const input = createReadStream(file, { encoding: "utf8" });
+  let pending = "";
+  // Count physical LF-delimited records, as Pi does, without scanning synchronously at startup.
+  for await (const chunk of input) {
+    pending += chunk;
+    let start = 0;
+    for (let end = pending.indexOf("\n"); end !== -1; end = pending.indexOf("\n", start)) {
+      if (inspect(pending.slice(start, end))) return { firstLine: lineNumber, tornLine };
+      start = end + 1;
+    }
+    pending = pending.slice(start);
+  }
+  return pending && inspect(pending) ? { firstLine: lineNumber, tornLine } : undefined;
+};
+
+const warnMissingParent = async (manager: SessionEntryCursorManager, firstId: string, missingParent: string): Promise<void> => {
+  let session = "unknown";
+  let location: Awaited<ReturnType<typeof locateSessionGap>>;
+  try {
+    session = manager.getSessionId?.() ?? session;
+    const file = manager.getSessionFile?.();
+    if (file) location = await locateSessionGap(file, firstId, missingParent);
+  } catch { /* Journal location is best-effort; Pi's branch has already been verified. */ }
+  const line = location?.tornLine ?? location?.firstLine ?? "unknown";
+  const from = location?.tornLine ? ` from journal line ${location.firstLine}` : "";
+  diagnostics.warn("src/core/preview.ts", `[pi-fabric] active session ${session} journal line ${line}: missing parent ${missingParent}; using Pi's surviving branch${from}`);
+};
+
+interface ActiveBranchSnapshot {
+  entries: unknown[];
+  gap?: { firstId: string; missingParent: string };
+}
+
+const readActiveBranchSnapshot = (
   manager: SessionEntryCursorManager,
   leaf: unknown,
   maxEntries: number | undefined,
-  reason: string,
-): unknown[] => {
-  sessionBranchFallbackCount += 1;
-  if (!diagnosedFallbackManagers.has(manager)) {
-    diagnosedFallbackManagers.add(manager);
-    try { diagnostics.warn("src/core/preview.ts", `[pi-fabric] active session ancestry required a full-read fallback #${sessionBranchFallbackCount}: ${reason}`); } catch {}
-  }
+): ActiveBranchSnapshot => {
   if (typeof manager.getEntries !== "function") {
     throw new SessionEntryBranchRefusalError("Active session ancestry is incomplete and no full session read is available");
   }
   const entries = manager.getEntries();
-  if (maxEntries === 0) return [];
+  if (maxEntries === 0) return { entries: [] };
   const byId = new Map<string, unknown>();
   for (const entry of entries) {
     const id = sessionEntryId(entry);
@@ -56,7 +111,7 @@ const fullActiveBranchRead = (
   }
   const leafId = sessionEntryId(leaf) ?? manager.getLeafId?.() ?? null;
   if (leafId === null) {
-    if (entries.length === 0) return [];
+    if (entries.length === 0) return { entries: [] };
     throw new SessionEntryBranchRefusalError("Full session read cannot identify the active leaf");
   }
   let current = byId.get(leafId);
@@ -73,9 +128,44 @@ const fullActiveBranchRead = (
     if (parent === null) break;
     if (parent === undefined) throw new SessionEntryBranchRefusalError("Full session read contains incomplete active ancestry");
     current = byId.get(parent);
-    if (!current) throw new SessionEntryBranchRefusalError("Full session read is missing an active ancestor");
+    if (!current) {
+      // Pi stops at a missing parent. Accept only that exact active path, not a partial
+      // or unfiltered snapshot that could hide or misattribute branch-local receipts.
+      const surviving = reverse.reverse();
+      const selected = manager.getBranch?.();
+      if (!selected || selected.length !== surviving.length || !surviving.every((entry, index) =>
+        sessionEntryId(entry) === sessionEntryId(selected[index]) && sessionParentId(entry) === sessionParentId(selected[index]))) {
+        throw new SessionEntryBranchRefusalError("Full session read is missing an active ancestor");
+      }
+      return { entries: surviving, gap: { firstId: id, missingParent: parent } };
+    }
   }
-  return reverse.reverse();
+  return { entries: reverse.reverse() };
+};
+
+const fullActiveBranchRead = (
+  manager: SessionEntryCursorManager,
+  leaf: unknown,
+  maxEntries: number | undefined,
+  reason: string,
+): unknown[] => {
+  const count = ++sessionBranchFallbackCount;
+  let gap: ActiveBranchSnapshot["gap"];
+  try {
+    const snapshot = readActiveBranchSnapshot(manager, leaf, maxEntries);
+    gap = snapshot.gap;
+    return snapshot.entries;
+  } finally {
+    if (gap) {
+      if (!diagnosedMissingParentManagers.has(manager)) {
+        diagnosedMissingParentManagers.add(manager);
+        void warnMissingParent(manager, gap.firstId, gap.missingParent).catch(() => {});
+      }
+    } else if (!diagnosedFallbackManagers.has(manager)) {
+      diagnosedFallbackManagers.add(manager);
+      try { diagnostics.warn("src/core/preview.ts", `[pi-fabric] active session ancestry required a full-read fallback #${count}: ${reason}`); } catch {}
+    }
+  }
 };
 
 /**

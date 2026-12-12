@@ -8,11 +8,11 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
 
 - `fabric.control.command` and `fabric.control.ack`, well-formed `fleet.work.<name>` topics,
   `ops.owner` with kind `pr.wake`, the session-addressed delivery-age and legacy-baseline
-  alarm/recovery events, and the versioned `fabric.alarm.bridge-stall` alarm when addressed to a
-  canonical live session on the other side. A legacy peer without an acknowledged complete
-  presence baseline is paged after more than two minutes using monotonic elapsed time; a transient
-  publish failure is retried after one second, alarm/recovery publishes are bounded to 15 seconds,
-  and an acknowledged complete baseline emits recovery. Partial-presence-capable
+  alarm/recovery events, `bridge.release.alarm`, and the versioned `fabric.alarm.bridge-stall`
+  alarm when addressed to a canonical live session on the other side. A legacy peer without an
+  acknowledged complete presence baseline is paged after more than two minutes using monotonic
+  elapsed time; a transient publish failure is retried after one second, alarm/recovery publishes
+  are bounded to 15 seconds, and an acknowledged complete baseline emits recovery. Partial-presence-capable
   peers are not paged; without a configured mesh-alarm recipient the structured mesh-outage journal
   records the episode. A well-formed work topic is at most 128 characters of dot-separated,
   non-empty ASCII segments of `[A-Za-z0-9_-]` (a dot-led repo such as `.github` is the one
@@ -405,12 +405,16 @@ The agent's `hello` reports the 40-character lowercase hex SHA of the physical F
 it runs from, not the hub's release or an environment override. On a mismatch, the hub prints
 one `WARN` per link start: `remote agent release X differs from hub release Y`. A hub with a
 known release also warns when the agent does not report a usable SHA (for example, an older
-agent). The hub publishes the same message to its mesh as an `ops.owner` event of kind
-`bridge.release.alarm`, addressed through `PI_FABRIC_MESH_ALARM_TO` using the same recipient
-selection as stall alarms. A live Main on a spoke can receive this alarm just like a delivery-age
-alarm. If an older agent does not accept this event kind, the warning and alarm remain on the
-hub and the link continues forwarding other traffic. Without a configured recipient, the warning
-is still logged.
+agent). An agent installed outside `<releases>/<sha>` always appears as `unknown` to the hub.
+A hub with a known release warns and attempts to raise an alarm on every such link start.
+
+The hub publishes the warning to its mesh as an `ops.owner` event of kind `bridge.release.alarm`,
+addressed through `PI_FABRIC_MESH_ALARM_TO` using the same recipient selection as stall alarms.
+Restarts produce only one alarm per dedupe key `bridge-release:<local>:<remote>:<hub>:<agent>`,
+where the last two fields are release SHAs or `unknown` for an unversioned agent.
+A live Main on a spoke can receive this alarm just like a delivery-age alarm. If an older agent
+does not accept this event kind, the warning and alarm remain on the hub and the link continues
+forwarding other traffic. Without a configured recipient, the warning is still logged.
 
 Use the same cursor path as `run` to inspect the most recent compatible handshake:
 

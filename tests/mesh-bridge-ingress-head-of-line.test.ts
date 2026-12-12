@@ -59,11 +59,14 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
   const touch = (name: string) => fs.writeFileSync(path.join(dir, name), "");
   const exists = (name: string) => fs.existsSync(path.join(dir, name));
   const mark = (stage: string) => { const row = { at: Date.now(), stage }; stages.push(row); evidence(row); return row.at; };
+  const inheritedEnv = () => Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(PI_FABRIC_|FABRIC_|PI_)/i.test(key)));
   const start = (name: string, args: string[]) => {
     const child = spawn(process.execPath, [path.join(bundle, `${name}.js`), ...args], {
       cwd: dir, stdio: ["ignore", "ignore", "pipe"],
-      env: { HOME: dir, USERPROFILE: dir, XDG_RUNTIME_DIR: dir, PATH: process.env.PATH,
-        SystemRoot: process.env.SystemRoot, FIXTURE_STAGE_DIR: dir },
+      // Inherit the platform environment (Windows children need more than PATH and SystemRoot, e.g. for the
+      // state store's ACL probe), but not this process's Fabric settings; the overrides isolate the store.
+      env: { ...inheritedEnv(), HOME: dir, USERPROFILE: dir, XDG_RUNTIME_DIR: dir, FIXTURE_STAGE_DIR: dir },
     });
     const stderr = child.stderr!;
     let stderrTail = "";

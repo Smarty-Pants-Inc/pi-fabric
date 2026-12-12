@@ -76,7 +76,7 @@ Exit codes:
 ### 3. Expected output
 
 `dry-run.json` is one `BridgeNatsDryRunReport` (`src/mesh/bridge-nats-identity.ts`, `bridgeNatsDryRun`).
-With the PR 1 canary allow-list (one Ryzen 1 lead, Paul's seat on the file side, one supervisor actor,
+With the PR 1 canary allow-list (one Ryzen 1 lead, the product owner's seat on the file side, one supervisor actor,
 one moved lead and Kate's seat on v2), the shape is:
 
 ```json
@@ -88,8 +88,8 @@ one moved lead and Kate's seat on v2), the shape is:
   "rows": [
     { "side": "file", "key": "session:<lead uuid>", "kind": "root", "mirrorTo": "nats",
       "send": ["followUp", "steer"], "receive": ["followUp", "steer"], "status": "live", "id": "session:<lead uuid>" },
-    { "side": "file", "key": "session:<Paul org uuid>", "kind": "root", "principal": "Paul", "mirrorTo": "nats",
-      "send": ["followUp"], "receive": ["followUp", "cancel"], "status": "live", "id": "session:<Paul org uuid>" },
+    { "side": "file", "key": "session:<product owner org uuid>", "kind": "root", "principal": "Sam", "mirrorTo": "nats",
+      "send": ["followUp"], "receive": ["followUp", "cancel"], "status": "live", "id": "session:<product owner org uuid>" },
     { "side": "file", "key": "actor:session:<lead uuid>/supervisor", "kind": "actor", "mirrorTo": "nats",
       "send": ["steer", "followUp"], "receive": [], "status": "live", "id": "<32 hex>" },
     { "side": "nats", "key": "session:<moved lead uuid>", "kind": "root", "mirrorTo": "file",
@@ -190,5 +190,5 @@ is written, so the rollback is:
 
 - The systemd unit name `smarty-nats-link@<link>.service` and the config path
   `~/.config/smarty/nats-link/<link>.json` are proposals; ops-lead owns the unit.
-- **Credentials:** the `ryzen1-bridge` machine credential (Paul's access item) and Ryzen 1 to broker
+- **Credentials:** the `ryzen1-bridge` machine credential (the product owner's access item) and Ryzen 1 to broker
   reachability. Without them, run the same steps against the test-org broker.

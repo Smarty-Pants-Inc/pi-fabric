@@ -491,8 +491,8 @@ export async function createMixedHarness(options: MixedHarnessOptions): Promise<
     const seat = (name: string, session: string) => ({ name, orgInstance: { herdrAgent: `org-${name.toLowerCase()}`,
       herdrWorkspaceLabel: `Org ${name}`, fabricSession: session } });
     const orgJson = path.join(root, "org.json");
-    fs.writeFileSync(orgJson, JSON.stringify({ productOwner: { name: "Paul" },
-      principals: [seat("Paul", OWNER_SEAT_SESSION), ...(options.seat ? [seat(SEAT_PRINCIPAL, NATS_PEER_SESSION)] : [])] }), { mode: 0o600 });
+    fs.writeFileSync(orgJson, JSON.stringify({ productOwner: { name: "Sam" },
+      principals: [seat("Sam", OWNER_SEAT_SESSION), ...(options.seat ? [seat(SEAT_PRINCIPAL, NATS_PEER_SESSION)] : [])] }), { mode: 0o600 });
     // Integrator note 6: a test never reads a real org.json.
     const home = fs.realpathSync.native(os.homedir());
     if (orgJson === home || orgJson.startsWith(`${home}${path.sep}`)) throw new Error(`fixture org.json must not be under $HOME: ${orgJson}`);

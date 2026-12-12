@@ -63,7 +63,7 @@ export class FabricModelExceptionDeniedError extends Error {
   constructor(input: { denial: ModelExceptionDenial; ref?: string | undefined; model: string; role: string; detail?: string }) {
     super(`model ${input.model} (role ${input.role}) requires modelReason (host-approved model exception) ` +
       `(${input.ref ?? "missing reference"}: ${input.denial}${input.detail ? `; ${input.detail}` : ""}); ` +
-      "Paul's Opus-only org/leads rule (smarty-dev#2264): every Fabric-created agent is nonlead; " +
+      "The product owner's Opus-only org/leads rule (smarty-dev#2264): every Fabric-created agent is nonlead; " +
       "modelReason must cite a ref listed in the host model-exceptions.json; no worker started");
     this.name = "FabricModelExceptionDeniedError";
     this.denial = input.denial;

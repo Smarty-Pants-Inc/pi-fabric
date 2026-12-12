@@ -88,7 +88,7 @@ the lead's decisions on it. Section 11 has the detail. Docs only: nothing is imp
   name); the only `owner.<agent>` writer is a new `custodian` role (slice 2+), each user scoped to the agents
   handed to its engine (#8639); exact allows and denies; a
   token-count proof that these subjects are disjoint from mesh-root subjects. T2 and T14 use the values. 1.4, 11.2.
-- **Break-glass approval (P1) ADOPT; O-8 resolved.** Paul approves through a recorded `PAUL:` inbox item; the
+- **Break-glass approval (P1) ADOPT; O-8 resolved.** The product owner approves through a recorded `PAUL:` inbox item; the
   approver cannot mint; the audit record is a GitHub comment on the tracking issue, linked in the mint log; mint
   refuses a missing or mismatched reference. T18. Section 11.3.
 - **Claim-record trust anchor (P1) ADOPT; O-9 resolved.** The issuer signs a claim record with the operator signing
@@ -401,9 +401,9 @@ prerequisite"); monitoring from Ryzen 1 on 8222. No test server binds a non-loop
 | T13 `nats-auth-compaction` | agent compaction publishes without purge; the job purges below the snapshot |
 | T14 `nats-auth-custody-leader` | values of 11.2. `STREAM.INFO.KV_FABRIC_CUSTODY`: `allow_direct: false`, no `max_age`, no per-message TTL, configured replicas; `STREAM.INFO.KV_FABRIC_LEASES`: every field of the 11.2 table (file, configured replicas, history 1, `max_age` and `subject_delete_marker_ttl` = the maximum lease, `allow_msg_ttl: true`, `allow_direct: false`, no mirror or source), and a bucket that differs in any of them fails to open; both stream names are what `@nats-io/kv` creates for the buckets; ownership reads use `$JS.API.STREAM.MSG.GET.KV_FABRIC_CUSTODY`; a custodian CAS write to `$KV.FABRIC_CUSTODY.owner.<agent key>` on a stale revision fails; a lapsed `$KV.FABRIC_LEASES.<host key>` leaves `owner.<agent key>` unchanged; a stream whose subjects overlap `$KV.FABRIC_CUSTODY.>` or a `FABRIC_MESH_<hex>` subject is refused at create; maintainer `STREAM.PURGE` and `STREAM.DELETE` on `<CUS>` and on `<LIVE>` refused while maintainer mesh-root operations pass (control); a `<CUS>` whose replicas, `allow_direct` or expiry differ from the configuration fails to open, no ownership read decides and no owner write is sent, and nothing is lowered; normal maintainer `STREAM.UPDATE` (and `CREATE`) on `<CUS>` and on `<LIVE>` refused while maintainer mesh-root operations pass (control); after a `<CUS>` change made while an engine is disconnected, its reconnect recheck refuses (10.1) |
 | T15 `nats-auth-key-rotation` | for each scoped key (agent, principal, maintainer, break-glass): add a new key and mint with it; a user signed by the retiring key still connects until its own `exp` (at most 1 h after slice 2+, 11.1; slice 1's longer defaults run with a short test `exp`); the key is removed only after that, or after its users were reissued and revoked; after removal a user signed by the old key is refused and new-key users are unaffected (10.4) |
-| T16 `nats-auth-revoke-restart` | one node (`{nodes: 1}`): stop, `revoke` a user, start: the node accepts no client until its resolver account JWT hash matches the latest, and the revoked user's connect is refused before any mesh request; a stale or missing resolver JWT keeps the node from accepting clients; fleet configuration: the same check on each of the 3 node starts (10.3). *Amended (11.4)*, in both profiles (`{nodes: 1}` with the local record file; `{nodes: 3}` with the per-node SSH pull from Ryzen 1): a valid record starts the node; a record with a bad signature, another operator or account, `exp` in the past, or a `seq` below the node's highest seen is refused; the issuer unreachable or the record missing: no client listener; `--claim-override --approval <item> --reason`, with a matching unreserved Paul approval naming this node, account, `seq` and the caller's principal, starts only with the newest verified record and its matching resolver file and logs who, when, why and the record's `seq` and age; a record that changes between the two fetches is checked again, three changes fail closed; `--claim-override` without an approval, with an unanswered or mismatched approval (other node, account, `seq` or operator principal), run from a session whose principal is not the one the approval names, or with an already reserved approval is refused and the node starts no listener; after an override start and a power cut (or reboot) the same approval is still reserved and a second override with it is refused |
+| T16 `nats-auth-revoke-restart` | one node (`{nodes: 1}`): stop, `revoke` a user, start: the node accepts no client until its resolver account JWT hash matches the latest, and the revoked user's connect is refused before any mesh request; a stale or missing resolver JWT keeps the node from accepting clients; fleet configuration: the same check on each of the 3 node starts (10.3). *Amended (11.4)*, in both profiles (`{nodes: 1}` with the local record file; `{nodes: 3}` with the per-node SSH pull from Ryzen 1): a valid record starts the node; a record with a bad signature, another operator or account, `exp` in the past, or a `seq` below the node's highest seen is refused; the issuer unreachable or the record missing: no client listener; `--claim-override --approval <item> --reason`, with a matching unreserved product owner approval naming this node, account, `seq` and the caller's principal, starts only with the newest verified record and its matching resolver file and logs who, when, why and the record's `seq` and age; a record that changes between the two fetches is checked again, three changes fail closed; `--claim-override` without an approval, with an unanswered or mismatched approval (other node, account, `seq` or operator principal), run from a session whose principal is not the one the approval names, or with an already reserved approval is refused and the node starts no listener; after an override start and a power cut (or reboot) the same approval is still reserved and a second override with it is refused |
 | T17 `nats-auth-partition-expiry` | `{nodes: 3, replicas: 3}`, test lifetime 120 s, renewal every 30 s (the same code with short values). An R3 stream has no quorum on a minority node (2.4), so the access observed is what the node itself serves: a test-only R1 stream `FABRIC_MESH_<test hex>` placed on node C (bound to U and W by their `mesh:` tag), and `$SYS.REQ.USER.INFO`, which C answers locally. U, W and X are raw nats.js clients with creds (no Fabric cutoff), so the server's own expiry is what is observed; Fabric's `exp − 5 min` cutoff is T19's. Users U and W connect to node C, X to node A. Cut C's routes (6222) while its client port stays reachable. `revoke U`: `partial`, naming C. Through U's real client on C: before `exp`, U's `USER.INFO`, its publish to that stream's `.state` and its `$JS.API.STREAM.MSG.GET` on it succeed (the window); at U's `exp` plus at most 30 s, C closes U's connection with `User Authentication Expired`, those three calls fail, a reconnect to C with that JWT is refused, and no renewal for U arrives. Control: C also closes W at its `exp` (no renewal crosses the partition); X on A keeps access over 3 renewals; after the routes heal W renews and U stays refused on every node (11.1) |
-| T18 `nats-auth-breakglass-approval` | each case exits 2 and mints nothing: no `--approval`; unknown item; item not answered or answered `ignore`; answered by a person other than Paul; answered over 24 h ago; item already reserved; org, stream or config SHA-256 differs (one byte changed in `--config`); mint run from a session whose principal is Paul (a command-line name is ignored); no `--audit`; the audit comment is on another issue, by another author, created before Paul's answer, or lacks the item id or the SHA-256. Two concurrent mints with one item: exactly one mints. A crash injected after the reservation and before the signature: the item stays reserved, no credential exists, a retry is refused. Positive: everything matches: one 1 h user; the mint record holds the comment snapshot (id, author, `created_at`, body SHA-256); after an edit or deletion of that comment the runbook's audit check reports the mismatch (11.3) |
+| T18 `nats-auth-breakglass-approval` | each case exits 2 and mints nothing: no `--approval`; unknown item; item not answered or answered `ignore`; answered by a person other than the product owner; answered over 24 h ago; item already reserved; org, stream or config SHA-256 differs (one byte changed in `--config`); mint run from a session whose principal is the product owner (a command-line name is ignored); no `--audit`; the audit comment is on another issue, by another author, created before the product owner's answer, or lacks the item id or the SHA-256. Two concurrent mints with one item: exactly one mints. A crash injected after the reservation and before the signature: the item stays reserved, no credential exists, a retry is refused. Positive: everything matches: one 1 h user; the mint record holds the comment snapshot (id, author, `created_at`, body SHA-256); after an edit or deletion of that comment the runbook's audit check reports the mismatch (11.3) |
 | T19 `nats-auth-renewal` | a renewed JWT has the same `sub`, name, tags and permissions, a later `iat` and `exp`, and `exp − iat` at most 3660 s; a JWT for another key, from a key outside the account, with other permissions, an older `iat` (a replay of an earlier valid JWT), `exp − iat` over 3660 s (slice 1's 7-day form included), or `exp` over 1 h 90 s ahead is ignored; a `revoke` that runs while the renewal job is signing: no JWT for the revoked key is signed after R, and every JWT signed for it is refused by an up node after the push; the client reconnects once in the last 20 min and continues; with the job stopped (test lifetime 10 min), Fabric fails closed at `exp − 5 min` and the node closes at `exp`; a revoked user gets no renewal; a principal's 1Password `jwt` field is updated and its seed field is not touched (11.1) |
 | T20 `nats-auth-custody-handoff` | the issuer grants a `custody:<agent key>` tag only to the unique current engine: (a) first placement grants one tag to one engine; (b) a second engine that asks for the same agent while the first is live or its termination is unconfirmed gets no tag, and its CAS write to `$KV.FABRIC_CUSTODY.owner.<agent key>` gets `Permissions Violation`; (c) after the #8639 confirmed-termination handoff the successor gets the tag and the predecessor's custodian user is revoked, so its write is refused; (d) an unconfirmed termination (timeout, unknown) grants nothing. The handoff proof is smarty-dev#8639's own acceptance test (https://github.com/Smarty-Pants-Inc/smarty-dev/issues/8639) (G-12, 11.2) |
 
@@ -443,7 +443,7 @@ chart (nats-io/k8s) and NACK (nats-io/nack), same config shape and creds split. 
 - **D1 (C2)** Children inherit the parent's user; a per-child user needs an issuer reachable from lane hosts (a daemon
   or a host key). Recommend: accept inheritance for R1; per-child users in phase C.
 - **D2 (C4)** If T2 cannot bind exact streams. Recommend: block the fleet switch, try the whole-name tag, and only
-  then ask Paul to accept org-wide agent trust as a recorded trade-off.
+  then ask the product owner to accept org-wide agent trust as a recorded trade-off.
 - **D3 (C3)** Self-hosted signing keys on the user's disk. Recommend: accept as a documented self-hosting mode.
 - **D4 (C9)** Encoder: own ~80 lines vs `@nats-io/jwt` 0.0.10-5 (pre-1.0) vs a Go helper on nats-io/jwt/v2.
   Recommend: own encoder, tested against `nsc describe` and nats-server, after G-7 inspects `@nats-io/jwt`.
@@ -456,7 +456,7 @@ chart (nats-io/k8s) and NACK (nats-io/nack), same config shape and creds split. 
 
 - **F1 (secret, fleet).** NATS node TLS key `~/.local/share/smarty/nats/tls/<host>.key` on Ryzen 2, Intel 1,
   qs32729 only. File 0600, dir 0700, owner `paul`. Writer: `tailscale cert` on that host (never sent). Rotation:
-  90 days, host timer; deleted at decommission. Approver: chief-of-staff; FYI and veto to Paul.
+  90 days, host timer; deleted at decommission. Approver: chief-of-staff; FYI and veto to the product owner.
 - **F2-F4 (not secret).** Resolver dir `~/.local/share/smarty/nats/jwt/` (3 nodes, dir 0700, writer nats-server);
   server config `~/.local/share/smarty/nats/nats-server.conf` (3 nodes, 0644, operator JWT and `SYS` public key);
   `~/.config/systemd/user/fabric-nats-compact@<org>.{service,timer}` (Ryzen 1, 0644). Owner `paul`; the deploy step
@@ -489,8 +489,8 @@ chart (nats-io/k8s) and NACK (nats-io/nack), same config shape and creds split. 
 The design is accepted as the R1 basis. A named security pass on this note runs next, in place of the skipped challenge round 2. No fleet traffic and no 1Password items are created before it passes.
 
 - **D1 accepted.** Children inherit the parent's user in R1; per-child users move to phase C.
-- **D2 accepted.** If T2 can't bind exact streams: block the fleet switch, try the whole-name tag, and only then take the org-wide trust trade-off to Paul.
-- **D3 accepted.** Self-hosted keys on the user's own disk, as a documented product mode (S1, approver fabric-store; Paul's own words: "scale all the way down to a single machine"). It is never a fleet file class.
+- **D2 accepted.** If T2 can't bind exact streams: block the fleet switch, try the whole-name tag, and only then take the org-wide trust trade-off to the product owner.
+- **D3 accepted.** Self-hosted keys on the user's own disk, as a documented product mode (S1, approver fabric-store; the product owner's own words: "scale all the way down to a single machine"). It is never a fleet file class.
 - **D4: the encoder is decided at G-7, leaning toward the recommendation.** The own encoder (~80 lines over `@nats-io/nkeys`) wins only if its output matches `nsc describe` and nats-server accepts it, in a test. The `ponytail:` comment says why `@nats-io/jwt` (pre-1.0) is not used. If G-7 finds `@nats-io/jwt` sound and maintained, it is used instead.
   *Amended 10-13 (Amendment B, 10.6, lead):* decided: a small own encoder over `@nats-io/nkeys` 2.0.3, no
   `@nats-io/jwt`; the oracle is a nats-server we host in the test accepting its output; an `nsc` cross-check is
@@ -637,7 +637,7 @@ security review of the frozen text follow; this note does not claim them.
   every-role denies: no `DIRECT.GET` on `<CUS>`, no purge or delete of `<CUS>`/`<LIVE>`. No `MSG.GET`, no mesh
   root, no state subject, no attach (9.3), no agent grant. 1.4 says why the normal-role deny does not block it.
 - Mint: only an explicit `fabric nats mint --break-glass --org <org>` run by a person after explicit prior approval
-  of that change; never a launcher, job, timer or deployment. *Amended (11.3):* the approver is Paul through a
+  of that change; never a launcher, job, timer or deployment. *Amended (11.3):* the approver is the product owner through a
   recorded `PAUL:` inbox item, the approver cannot mint, and mint checks the approval and its GitHub audit comment
   before it signs. `exp` 1 h. The mint logs public metadata only (user
   public key, name, org, signing key public key, `iat`, `exp`, the user JWT's SHA-256, approval reference); never the
@@ -913,16 +913,16 @@ no write without the tag.
 
 ### 11.3 Break-glass approval and audit (Astra P1, break-glass; resolves O-8)
 
-- **Approver: the product owner, Paul, only.** The approval is an item in Paul's inbox (to `paul`, kind `risk`)
+- **Approver: the product owner only.** The approval is an item in the product owner's inbox (to `paul`, kind `risk`)
   whose title starts `PAUL: break-glass <org> <stream> <config sha256>`. It names the exact target: org, stream
-  (`KV_FABRIC_CUSTODY` or `KV_FABRIC_LEASES`) and the SHA-256 of the requested stream configuration file. Paul
+  (`KV_FABRIC_CUSTODY` or `KV_FABRIC_LEASES`) and the SHA-256 of the requested stream configuration file. The product owner
   answers `accept`. The item id is the approval reference.
 - **Separation of duties.** The minter is the Fabric principal of the session that runs mint, read from that
   session's participant record (owner principal and `session:<id>`), never from a command-line name; the user name
   `break-glass/<org>/<principal>/<run-id>` (1.1) and the mint record carry it. Mint refuses when that principal is
-  the approver (Paul), so Paul approves and an agent session mints. Residual: on one UID a same-UID process can
+  the approver (the product owner), so the product owner approves and an agent session mints. Residual: on one UID a same-UID process can
   impersonate another session; that is the accepted same-UID trust domain of 10.2 (smarty-dev#11465), and the
-  approval itself stays Paul's own inbox answer.
+  approval itself stays the product owner's own inbox answer.
 - **Durable audit record.** Before the mint, a comment on the tracking issue the item names (default
   smarty-dev#7504), posted by the fleet write App, with the item id, org, stream, config SHA-256, minter and planned
   window. Mint takes `--approval <item id> --audit <comment URL> --config <file>`. Its append-only mint record
@@ -933,12 +933,12 @@ no write without the tag.
   so the audit check of the runbook detects it. After runbook step 4 (recheck) the operator posts the
   `STREAM.INFO` result as a reply on the same issue.
 - **Mint refuses** (exit 2, nothing signed) unless all of these hold:
-  1. The item exists, its recipient is `paul`, it is answered `accept` by Paul (`unverified:` that the inbox
+  1. The item exists, its recipient is `paul`, it is answered `accept` by the product owner (`unverified:` that the inbox
      records who answered; T18 checks), and the answer is under 24 h old.
   2. The item's org, stream and config SHA-256 equal `--org`, the target stream and the SHA-256 of `--config`.
   3. The session principal (from its participant record, never a command-line name) is not the approver.
   4. `--audit` resolves, through a GitHub REST read with the fleet App, to a comment on the named issue, by the
-     fleet write App, created after Paul's answer and before this mint, that carries the same item id and SHA-256.
+     fleet write App, created after the product owner's answer and before this mint, that carries the same item id and SHA-256.
   5. (slice 2+) The approval is reserved atomically before anything is signed: mint creates `consumed/<item id>` in the
      issuer's state dir with an exclusive create (`O_EXCL`), fsyncs it and its directory, and refuses when it
      exists. Two concurrent mints cannot both pass. A crash after the reservation leaves the item consumed and no
@@ -970,12 +970,12 @@ no write without the tag.
   the node's last. Such a replay can admit only a user revoked within the last hour, whose JWT 11.1 already
   expires within 1 h.
 - **Issuer unavailable at start: fail closed.** The node starts no client listener. Explicit operator override, for
-  one start: `fabric nats node start --claim-override --approval <item id> --reason "<text>"`. It needs Paul's
+  one start: `fabric nats node start --claim-override --approval <item id> --reason "<text>"`. It needs the product owner's
   approval, checked as in 11.3 (an inbox item `PAUL: claim-override <node> <account> <seq> <operator principal>`,
-  answered `accept` by Paul within 24 h, reserved once with an exclusive create in the node's `claims-seen/` dir;
+  answered `accept` by the product owner within 24 h, reserved once with an exclusive create in the node's `claims-seen/` dir;
   the reservation file and that directory are fsynced before the server starts, so a power loss cannot make it
   reusable).
-  The caller's session principal (as in 11.3) must be the operator the approval names, and it is not Paul.
+  The caller's session principal (as in 11.3) must be the operator the approval names, and it is not the product owner.
   Same-UID impersonation is the accepted 10.2 residual. It starts only with the
   node's newest verified record (expired allowed) and the resolver file that matches it. Before it starts the server
   it logs the approval, the session principal that ran it, the reason, and the record's seq and age to the node

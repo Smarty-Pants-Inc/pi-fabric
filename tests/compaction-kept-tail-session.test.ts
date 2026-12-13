@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type Provider, type ThinkingLevel } from "@earendil-works/pi-ai";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type SessionBeforeCompactEvent,
+  type ExtensionContext, type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { expect, it } from "vitest";
@@ -17,16 +17,23 @@ const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 
 const ordinarySummary = "## Goal\nFinish the ordinary task.\n## Progress\nThe requested tool ran.\n## Next Steps\nAnswer the user.";
 
 it.each([
-  { size: 2_700_000, register: registerLazyCompactionHook, label: "2.7 MB lazy" },
-  { size: 3 * 1024 * 1024, register: registerCompactionHook, label: "3 MiB synchronous registration" },
-])("recovers a kept-tail tool result through native summary and one retry ($label)", async ({ size, register }) => {
+  { size: 2_700_000, register: registerLazyCompactionHook, owner: "absent" },
+  { size: 3 * 1024 * 1024, register: registerCompactionHook, owner: "absent" },
+  { size: 100_000, register: registerLazyCompactionHook, owner: "fabric" },
+  { size: 100_000, register: registerLazyCompactionHook, owner: "declined" },
+  { size: 100_000, register: registerLazyCompactionHook, owner: "checkpoint" },
+  { size: 100_000, register: registerCompactionHook, owner: "cancel" },
+])("handles a kept-tail tool result with a native extension ($owner, $size bytes)", async ({ size, register, owner }) => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "fabric-kept-tail-session-"));
   const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
   const settingsManager = SettingsManager.inMemory({
     defaultProjectTrust: "never", compaction: { enabled: true, keepRecentTokens: 1000, reserveTokens: 1024 }, retry: { enabled: false },
   });
-  const huge = "X".repeat(size);
-  const projectedContent = [{ type: "text" as const, text: huge }];
+  // A guarded preview can fit the 50 KiB text budget but exceed it when JSON-escaped.
+  const spillPath = owner === "absent" ? undefined : path.join(cwd, "sessions", "guard output.json");
+  const huge = spillPath ? "X".repeat(10_000) + '"'.repeat(size - 10_000) : "X".repeat(size);
+  const preview = spillPath ? `${huge.slice(0, 45_000)} Full output saved to: ${JSON.stringify(spillPath)}` : huge;
+  const projectedContent = [{ type: "text" as const, text: preview }];
   const serializedBytes = Buffer.byteLength(JSON.stringify(projectedContent), "utf8");
   const requestKinds: string[] = [];
   const summaryInputs: string[] = [];
@@ -36,6 +43,8 @@ it.each([
   const cuts: string[] = [];
   let prefixBeforeCompaction: Buffer | undefined;
   let emittedTool = false;
+  let offered: SessionBeforeCompactEvent | undefined;
+  let toolRuns = 0;
   let giantId: string | undefined;
   const loader = new DefaultResourceLoader({
     cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true,
@@ -43,7 +52,11 @@ it.each([
     extensionFactories: [pi => {
       pi.registerTool({
         name: "giant_fixture", label: "Giant fixture", description: "Return a large fixture.", parameters: Type.Object({}),
-        async execute() { return { content: projectedContent, details: { originalBytes: size } }; },
+        async execute() {
+          toolRuns++;
+          if (spillPath) await writeFile(spillPath, JSON.stringify({ result: huge }));
+          return { content: projectedContent, details: spillPath ? { toolContextGuard: { spillPath } } : { originalBytes: size } };
+        },
       });
       // Capture the native prepared cut before the guard claims the result.
       pi.on("session_before_compact", async event => {
@@ -55,7 +68,7 @@ it.each([
         expect(manager.getBranch().slice(rawCut).some(entry => entry.id === giantId)).toBe(true);
         prefixBeforeCompaction = await readFile(manager.getSessionFile()!);
       });
-      register(pi, { getEngine: () => "pi" });
+      register(pi, { getEngine: () => owner === "fabric" ? "fabric" : "pi" });
       const provider: Provider = {
         id: "offline-kept-tail-session", name: "Offline kept-tail fixture",
         auth: { apiKey: { name: "Offline", check: async () => ({ type: "api_key", source: "fixture" }), resolve: async () => ({ auth: {} }) } },
@@ -65,7 +78,7 @@ it.each([
         streamSimple(model, context, options) {
           const request = JSON.stringify(context.messages);
           const isSummary = request.includes("context summarization assistant");
-          const hasGiant = request.includes("X".repeat(100_000));
+          const hasGiant = !request.includes("Server checkpoint") && request.includes("X".repeat(10_000));
           const kind = isSummary ? "native-summary" : hasGiant ? "provider-overflow" : emittedTool ? "retry-answer" : "tool-call";
           requestKinds.push(kind);
           const message: AssistantMessage = {
@@ -95,6 +108,22 @@ it.each([
         },
       };
       pi.registerProvider(provider);
+    }, pi => {
+      if (owner === "absent") return;
+      pi.events.on("pi:private-native-compaction:v1", data => {
+        const { event, ctx, claim } = data as { event: SessionBeforeCompactEvent; ctx: ExtensionContext; claim(): void };
+        if (ctx.model?.id !== "fixture" || ctx.sessionManager.getSessionId() !== manager.getSessionId()) return;
+        offered = event;
+        if (owner !== "declined") claim();
+      });
+      pi.on("session_before_compact", event => {
+        if (event.signal !== offered?.signal || owner === "declined") return;
+        if (owner === "cancel") return { cancel: true };
+        return { compaction: {
+          summary: "Server checkpoint", details: { checkpoint: "cmp_1" },
+          firstKeptEntryId: event.preparation.firstKeptEntryId, tokensBefore: event.preparation.tokensBefore,
+        } };
+      });
     }],
   });
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
@@ -108,8 +137,30 @@ it.each([
     session.setThinkingLevel("high");
     expect(session.thinkingLevel).toBe("high");
     await session.prompt("Run the fixture tool, then answer the ordinary task after recovery.");
-    expect(requestKinds).toEqual(["tool-call", "provider-overflow", "native-summary", "retry-answer"]);
     expect(reasons).toEqual(["overflow"]);
+    expect(toolRuns).toBe(1);
+    if (spillPath) expect(JSON.parse(await readFile(spillPath, "utf8")).result).toEqual(huge);
+    if (owner === "fabric") expect(offered).toBeUndefined();
+    else if (owner !== "absent") expect(offered?.reason).toBe("overflow");
+    if (owner === "checkpoint" || owner === "cancel") {
+      expect(summaryInputs).toHaveLength(0);
+      expect(manager.getBranch().some(entry => entry.type === "custom" && entry.customType === "fabric.kept-tail-boundary")).toBe(false);
+      const checkpoints = manager.getBranch().filter(entry => entry.type === "compaction");
+      if (owner === "cancel") {
+        expect(requestKinds).toEqual(["tool-call", "provider-overflow"]);
+        expect(checkpoints).toHaveLength(0);
+      } else {
+        expect(requestKinds).toEqual(["tool-call", "provider-overflow", "retry-answer"]);
+        expect(checkpoints).toMatchObject([{ firstKeptEntryId: cuts[0], details: { checkpoint: "cmp_1" }, fromHook: true }]);
+        expect(retryInputs[0]!.split(JSON.stringify(preview))).toHaveLength(2);
+        expect(retryInputs[0]).not.toContain("omitted; raw entry");
+      }
+      const restored = SessionManager.open(manager.getSessionFile()!);
+      expect(restored.buildSessionContext().messages.filter(message => message.role === "toolResult"))
+        .toMatchObject([{ toolCallId: "giant-call", content: projectedContent }]);
+      return;
+    }
+    expect(requestKinds).toEqual(["tool-call", "provider-overflow", "native-summary", "retry-answer"]);
     expect(session.getLastAssistantText()).toBe("Recovered answer.");
     const compact = [...manager.getBranch()].reverse().find(entry => entry.type === "compaction");
     expect(compact).toBeDefined();
@@ -117,18 +168,19 @@ it.each([
     const rawBranch = manager.getBranch();
     expect(rawBranch.findIndex(entry => entry.id === compact.firstKeptEntryId)).toBeGreaterThan(rawBranch.findIndex(entry => entry.id === giantId));
     expect(compact.firstKeptEntryId).not.toBe(cuts[0]);
-    const omission = `[tool reply of ${serializedBytes} bytes from giant_fixture omitted; raw entry ${giantId} kept in the session file]`;
+    const reference = spillPath ? `; tool call "giant-call"; Full output saved to: ${JSON.stringify(spillPath)}` : "";
+    const omission = `[tool reply of ${serializedBytes} bytes from giant_fixture omitted; raw entry ${giantId} kept in the session file${reference}]`;
     expect(compact.summary).toContain(ordinarySummary);
     expect(compact.summary).toContain(omission);
     expect(compact.usage).toEqual(usage);
     expect(summaryInputs).toHaveLength(1);
     expect(summaryReasoning).toEqual(["high"]);
-    expect(summaryInputs[0]).toContain(omission);
+    expect(summaryInputs[0]).toContain(JSON.stringify(omission).slice(1, -1));
     expect(summaryInputs[0]).toContain("answer the ordinary task");
     expect(Buffer.byteLength(summaryInputs[0]!, "utf8")).toBeLessThan(16_000);
     expect(retryInputs).toHaveLength(1);
     expect(retryInputs[0]).toContain(JSON.stringify(ordinarySummary).slice(1, -1));
-    expect(retryInputs[0]).toContain(omission);
+    expect(retryInputs[0]).toContain(JSON.stringify(omission).slice(1, -1));
     expect(retryInputs[0]).not.toContain("X".repeat(1000));
     expect(retryInputs[0]).not.toContain("ABANDONED_OVERFLOW_ATTEMPT");
     const finalFile = await readFile(manager.getSessionFile()!);
@@ -138,6 +190,7 @@ it.each([
     const restored = SessionManager.open(manager.getSessionFile()!);
     expect(restored.buildSessionContext()).toEqual(manager.buildSessionContext());
     expect(JSON.stringify(restored.buildSessionContext())).not.toContain("X".repeat(1000));
+    if (spillPath) expect(JSON.stringify(restored.buildSessionContext())).toContain(JSON.stringify(omission).slice(1, -1));
   } finally {
     session?.dispose();
     await rm(cwd, { recursive: true, force: true });

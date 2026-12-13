@@ -390,6 +390,33 @@ also protects dialogue available in that supplied path, but the existing typed
 branch envelope does not carry arbitrary assistant responses. This patch does
 not extend decision retention across abandoned branches lacking raw dialogue.
 
+## Native server compaction with the Pi engine
+
+With `compaction.engine: "pi"`, Fabric offers each `session_before_compact`
+operation to a native server compactor before running its kept-tail guard or
+threshold veto. An extension such as pi-better-compaction can listen on
+`pi.events.on("pi:private-native-compaction:v1", ...)`. The payload is
+`{ event, ctx, claim }`: Pi's original event and context, and a synchronous
+`claim(): void` callback. Check eligibility for the current session and model
+and call `claim()` during dispatch, before any `await`. Claims apply only to
+that operation (`event.signal`), not to subsequent turns, models or sessions.
+
+On a claim, Fabric returns nothing, sends no summary request and leaves the
+projected tool exchanges and retained output references untouched. The owner
+must return a native checkpoint from its own `session_before_compact` handler
+or explain the failure and return `{ cancel: true }`. If the next request
+would still exceed the input limit, also call `ctx.abort()` to stop the turn:
+a compaction veto alone need not stop dispatch. Returning nothing on a claimed
+failure would let Pi use a different summary. Load Fabric before the claiming
+extension so it receives the offer before its handler runs.
+
+Without a claim (including an absent or disabled extension), the existing
+kept-tail guard still handles tool replies over 50 KiB of serialized projected
+content. A preview that fits a tool context guard's text limit can still cross
+this limit after JSON escaping. When `details.toolContextGuard.spillPath`
+identifies a saved result, Fabric keeps the tool call ID and that path in the
+summary notice alongside the raw entry ID. It does not read or rewrite the file.
+
 ## pi-vcc precedence
 
 Precedence remains:
@@ -401,7 +428,7 @@ Precedence remains:
 Fabric marks claimed events with `_fabricCompaction`. If an earlier pi-vcc
 handler marked `_piVccOverriding` and Fabric has nothing to compact, Fabric
 returns no cancellation that would erase the pi-vcc result. With engine
-`"pi"`, Fabric lets the event proceed without a claim or cancellation.
+`"pi"`, Fabric does not compete with a claimed native compaction as described above.
 
 Pi's public extension contract runs `session_before_*` handlers in extension
 load order and keeps the latest non-cancelling result. An unrelated handler

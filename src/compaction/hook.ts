@@ -13,6 +13,7 @@ import { acceptCompactionCut, acceptSummaryBounds } from "../verified/policy.js"
 import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, estimateTokens } from "../core/token-math.js";
 import { applyContextEdits, buildSessionContext, sessionEntryToContextMessages } from "../core/session-context.js";
 import { clipUtf8, MAX_SUMMARY_BYTES, utf8Bytes } from "./bounds.js";
+import { nativeCompactionClaimed } from "./native-owner.js";
 import { modelCompactionKey } from "./threshold.js";
 import { recordCompactionDecline } from "./cancellation.js";
 import { NO_BUILTIN_ENRICHERS, runEnrichers, type CompactionEnricher } from "./enrichers.js";
@@ -883,9 +884,15 @@ const oversizedToolReply = (message: AgentMessage, entryId: string): OmittedTool
   if (message.role !== "toolResult") return;
   const bytes = utf8Bytes(JSON.stringify(message.content));
   if (bytes <= KEPT_TAIL_TOOL_RESULT_MAX_BYTES) return;
+  // A context guard preview may exceed the serialized limit even when its text
+  // fits. The raw entry then holds only the preview, not the complete result.
+  const guard = isRecord(message.details) ? message.details.toolContextGuard : undefined;
+  const reference = isRecord(guard) && !guard.saveError && typeof guard.spillPath === "string" && guard.spillPath
+    ? `; tool call ${JSON.stringify(message.toolCallId)}; Full output saved to: ${JSON.stringify(guard.spillPath)}`
+    : "";
   return {
     message,
-    notice: `[tool reply of ${bytes} bytes from ${message.toolName} omitted; raw entry ${entryId} kept in the session file]`,
+    notice: `[tool reply of ${bytes} bytes from ${message.toolName} omitted; raw entry ${entryId} kept in the session file${reference}]`,
   };
 };
 
@@ -1208,7 +1215,9 @@ export const handleFabricBeforeTree = (
 
 // Keep the synchronous entrypoint for callers that already use the compaction engine.
 export const registerCompactionHook = (pi: ExtensionAPI, options: CompactionHookOptions): void => {
-  pi.on("session_before_compact", (event, context) =>
-    handleKeptTailBeforeCompact(event, context, pi) ?? handleFabricBeforeCompact(event, context, options, pi));
+  pi.on("session_before_compact", (event, context) => {
+    if (nativeCompactionClaimed(pi, event, context, options)) return;
+    return handleKeptTailBeforeCompact(event, context, pi) ?? handleFabricBeforeCompact(event, context, options, pi);
+  });
   pi.on("session_before_tree", (event, context) => handleFabricBeforeTree(event, context, options));
 };

@@ -25,7 +25,7 @@ import {
 import { validateMeshStateKey } from "./state-sqlite.js";
 import { MeshLockTimeoutError } from "../core/atomic-write.js";
 import { MeshSyncNotDurableError } from "./not-durable.js";
-import { MESH_STATE_OUTCOME_UNKNOWN } from "./state-outcome.js";
+import { MESH_STATE_OUTCOME_UNKNOWN, type MeshPublishReceipt, type MeshPublishResolution } from "./state-outcome.js";
 
 // ------------------------------------------------------------------ the JetStream port
 
@@ -59,7 +59,7 @@ export interface JetStreamPort {
    * `replicas` (smarty-dev#11373): the stream's num_replicas on create; an existing stream whose num_replicas differs is
    * refused (MeshStateNatsRefusedError) before anything is changed, never lowered or raised. Omitted: the real client
    * uses the replicas it was connected with (explicit, else the agent fabric.json layer's mesh.nats.replicas). */
-  ensureStream(stream: string, subjects: string[], options: { maxMsgSize: number; replicas?: number }): Promise<{ lastSeq: number; maxMsgSize?: number }>;
+  ensureStream(stream: string, subjects: string[], options: { maxMsgSize: number; replicas?: number }): Promise<{ created?: string; lastSeq: number; maxMsgSize?: number }>;
   /** The stream's last sequence now (leader). */
   lastSequence(stream: string): Promise<number>;
   /** The stream's first stored sequence now (above 1 after a purge). */
@@ -514,6 +514,7 @@ export class NatsStateBackend implements StateBackend {
   readonly readCacheRemainingMs = 0;
   readonly #options: NatsStateBackendOptions;
   readonly #streamId = randomUUID();
+  #streamCreated: string | undefined;
   #snapshot: NatsSnapshot = EMPTY;
   /** The highest sequence this process knows the stream holds (acks and deliveries). */
   #knownSeq = 0;
@@ -556,12 +557,13 @@ export class NatsStateBackend implements StateBackend {
   static async open(options: NatsStateBackendOptions): Promise<NatsStateBackend> {
     const backend = new NatsStateBackend(options);
     try {
-      const { lastSeq, maxMsgSize } = await options.port.ensureStream(options.stream, [options.subject, options.snapshotSubject],
+      const { created, lastSeq, maxMsgSize } = await options.port.ensureStream(options.stream, [options.subject, options.snapshotSubject],
         { maxMsgSize: backend.#limits.maxMessageBytes, ...(options.replicas === undefined ? {} : { replicas: options.replicas }) });
       // The server enforces the message cap too (pi-fabric#907): a stream with no limit, or a larger one, is refused.
       if (maxMsgSize === undefined || maxMsgSize <= 0 || maxMsgSize > backend.#limits.maxMessageBytes) {
         throw new MeshStateNatsLimitError(`the stream ${options.stream} allows messages of ${maxMsgSize === undefined || maxMsgSize <= 0 ? "any size" : `${maxMsgSize} bytes`} (limit ${backend.#limits.maxMessageBytes}); set its max_msg_size`);
       }
+      backend.#streamCreated = created;
       backend.#knownSeq = lastSeq;
       await backend.#startProjector();
       const head = backend.#knownSeq;
@@ -1026,10 +1028,41 @@ export class NatsStateBackend implements StateBackend {
   stateStamp(): string | undefined { return `nats:${this.#streamId}:${this.#snapshot.seq}`; }
   cachedStateStamp(): string | undefined { return this.stateStamp(); }
 
+  /** A missing slot can still accept the original. On recovery only, contend for that one vacancy
+   * with an inert CAS batch. Never resend the operation, advance to another slot, or infer absence
+   * from a timeout, a purge, or the latest value. Even a successful fence is checked by reading back. */
+  async resolvePublish(receipt: MeshPublishReceipt): Promise<MeshPublishResolution> {
+    const { stream, subject, port, lockTimeoutMs = 5_000 } = this.#options;
+    const { seq, digest } = receipt;
+    if (!this.#streamCreated || receipt.stream !== stream || receipt.created !== this.#streamCreated ||
+        !Number.isSafeInteger(seq) || seq < 1 || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) return "unknown";
+    const deadline = Date.now() + lockTimeoutMs;
+    const active = () => !this.#closed && this.#failure === undefined && this.#snapshot.status === "ready" &&
+      this.#snapshot.epoch === receipt.epoch && Date.now() < deadline;
+    const read = () => port.getMessage(stream, seq, { deadline, active });
+    try {
+      if (!active()) return "unknown";
+      let stored = await read();
+      if (!stored && active() && this.#snapshot.seq === seq - 1) {
+        const id = randomUUID();
+        const fence = encode({ format: 1, type: "batch", id, base: seq - 1, highWater: this.#snapshot.highWater, changes: [] });
+        try { await port.publish(subject, fence, { expectLastSequence: seq - 1, msgID: id, timeoutMs: deadline - Date.now() }); }
+        catch { /* A race or lost fence ACK still requires reading the slot. */ }
+        if (!active()) return "unknown";
+        stored = await read();
+      }
+      if (!active() || stored?.seq !== seq) return "unknown";
+      await this.#appliedThrough(seq, deadline - Date.now());
+      if (!active()) return "unknown";
+      return createHash("sha256").update(stored.data).digest("hex") === digest ? "applied" : "not-applied";
+    } catch { return "unknown"; }
+  }
+
   async put(input: StateBackendPutInput): Promise<MeshStateEntry> {
     // The head may have moved again before the acknowledgement arrived. Return our commit, not a later one.
     let entry: MeshStateEntry | undefined;
     await singleWriteContract(this.writeBatch({ identity: input.identity, ...(input.signal && { signal: input.signal }),
+      ...(input.beforePublish && { beforePublish: input.beforePublish }),
       ops: [{ kind: "put", key: input.key, value: input.value,
         ...(input.ifVersion === undefined ? {} : { ifVersion: input.ifVersion }) }],
       afterCommit: view => { entry = view.get(input.key); } }));
@@ -1081,22 +1114,28 @@ export class NatsStateBackend implements StateBackend {
       }
       signal?.throwIfAborted();
       const seq = snapshot.seq + 1;
+      if (input.beforePublish) {
+        if (!this.#streamCreated) throw new MeshStateNatsRefusedError("cannot journal a publish without the stream creation time");
+        input.beforePublish({ stream: this.#options.stream, created: this.#streamCreated, epoch: snapshot.epoch, seq,
+          digest: createHash("sha256").update(data).digest("hex") });
+      }
       const pending = { seq, data, applied: undefined as NatsSnapshot | undefined };
       this.#publishing.set(id, pending);
       try {
         const ack = await this.#publish(data, snapshot.seq, id, deadline, signal);
-        if (ack !== undefined) {
+        if (typeof ack === "number") {
           if (ack !== seq) throw new MeshStateNatsOutcomeUnknownError(id, `unexpected acknowledgement sequence ${ack}`);
           this.#knownSeq = Math.max(this.#knownSeq, seq);
         }
         // Even a duplicate ACK proves only a message ID. Check the exact applied operation, including its CAS
         // base, before running any effects. Never give a late delivery a fresh projector budget.
         const remaining = deadline - performance.now();
-        if (remaining > 0 && !this.#closed) {
+        if (ack !== "expired" && remaining > 0 && !this.#closed) {
           try { await this.#appliedThrough(seq, remaining, false, signal); }
-          catch { throw new MeshStateNatsOutcomeUnknownError(id, `could not observe stream sequence ${seq}`); }
+          catch { /* Decide from the last observation below; never start another wait. */ }
         }
-        if (!pending.applied || signal?.aborted || this.#closed || performance.now() >= deadline) {
+        // A timer (or a late ACK continuation) ends the wait; it cannot undo an exact observation.
+        if (!pending.applied || signal?.aborted || this.#closed || this.#failure !== undefined) {
           throw new MeshStateNatsOutcomeUnknownError(id, `batch not confirmed at stream sequence ${seq} within the write budget`);
         }
       } catch (error) {
@@ -1124,26 +1163,26 @@ export class NatsStateBackend implements StateBackend {
    * A CAS refusal after a lost reply must reconcile against the original slot, never re-plan. If it was not stored and
    * nothing else was, the retry stores it. Each attempt's native timeout is min(remaining budget,
    * NATS_PUBLISH_ATTEMPT_TIMEOUT_MS) so one silent request cannot eat the whole budget; no attempt starts past the
-   * deadline. Past it with no answer, the outcome is unknown: not a retryable busy error, the caller must re-read.
+   * deadline. At expiry check only the already applied projection; 10158 can still wait for its remainder.
    */
-  async #publish(data: Uint8Array, base: number, msgID: string, deadline: number, signal?: AbortSignal): Promise<number | undefined> {
+  async #publish(data: Uint8Array, base: number, msgID: string, deadline: number, signal?: AbortSignal): Promise<number | "expired" | undefined> {
     let lostAck = false;
     for (;;) {
       const remaining = deadline - performance.now();
       // nats-core rejects timeouts below 1ms; never round up beyond the remaining write budget.
       if (remaining < 1) {
-        if (lostAck) throw new MeshStateNatsOutcomeUnknownError(msgID, "the write budget expired without a publish answer");
+        if (lostAck) return "expired";
         throw new MeshStateNatsBusyError("the write budget expired before the publish");
       }
       const timeoutMs = Math.min(remaining, NATS_PUBLISH_ATTEMPT_TIMEOUT_MS);
       const active = () => !this.#closed && !signal?.aborted && performance.now() < deadline;
       const unknown = () => new MeshStateNatsOutcomeUnknownError(msgID, `publish unresolved at stream sequence ${base + 1}`);
-      if (!active()) throw unknown();
+      if (!active()) return "expired";
       try {
         const request = this.#options.port.publish(this.#options.subject, data, { expectLastSequence: base, msgID, timeoutMs });
         return (await this.#reply(request, deadline, signal, msgID)).seq;
       } catch (error) {
-        if (!active()) throw unknown();
+        if (!active() || error instanceof MeshStateNatsOutcomeUnknownError) return "expired";
         if (error instanceof NatsWrongLastSequenceError) {
           if (!lostAck) throw error;
           // The duplicate window may have expired. A missing, foreign or unreadable slot is not a refusal.
@@ -1153,6 +1192,7 @@ export class NatsStateBackend implements StateBackend {
             const stored = await this.#reply(request, deadline, signal, msgID);
             if (stored?.seq === base + 1 && Buffer.compare(stored.data, data) === 0) return stored.seq;
           } catch { /* No positive proof. */ }
+          if (!active()) return "expired";
           throw unknown();
         }
         if ((error as { publishInProgress?: unknown })?.publishInProgress === true) return undefined;
@@ -1161,7 +1201,7 @@ export class NatsStateBackend implements StateBackend {
           throw unknown();
         }
         // The SDK timer rounds down fractional milliseconds. A final timeout is not a new retry budget.
-        if (timeoutMs === remaining && (error as Error).name === "TimeoutError") throw unknown();
+        if (timeoutMs === remaining && (error as Error).name === "TimeoutError") return "expired";
         lostAck = true;
       }
     }

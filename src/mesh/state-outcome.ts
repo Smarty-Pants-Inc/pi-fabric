@@ -1,5 +1,16 @@
 import type { MeshIdentity, MeshStore } from "./store.js";
 
+/** Private journal evidence, bound to a stream incarnation and the whole encoded CAS operation. */
+export interface MeshPublishReceipt {
+  stream: string;
+  created: string;
+  epoch: number;
+  seq: number;
+  digest: string;
+}
+
+export type MeshPublishResolution = "applied" | "not-applied" | "unknown";
+
 /** NOT a refusal. Callers must not retry, compensate, or report that this write did not happen. */
 export const MESH_STATE_OUTCOME_UNKNOWN = "FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN";
 export const isMeshStateOutcomeUnknown = (error: unknown): boolean =>

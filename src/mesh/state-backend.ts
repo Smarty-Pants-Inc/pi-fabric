@@ -38,6 +38,7 @@ import { bindPrefixObservation, PrefixObservationCache, type PrefixObservation, 
 export type { DeepReadonly, PrefixEntries, PrefixObservation, PrefixWitness } from "./prefix-observation.js";
 import { isMeshStateBackendKind, MESH_STATE_BACKEND_KIND_LIST, type MeshStateBackendKind } from "./state-backend-kinds.js";
 import type { MeshStoreContext } from "./mesh-lock.js";
+import type { MeshPublishReceipt, MeshPublishResolution } from "./state-outcome.js";
 import { preparedNatsStateBackend } from "./state-backend-nats.js";
 import { admitExistingStateRoot } from "./state-gate.js";
 import { bracketFileRead, FILE_READ_CHANGED, jsonClone, MeshStateFileReadChangedError, StateFile, type MeshBatchOperation, type MeshBatchResult,
@@ -130,6 +131,8 @@ export interface MeshCommitEffects {
  *    replayable from state. A throw rejects the `writeBatch` promise, but the commit stands.
  */
 export interface StateBackendBatchInput {
+  /** NATS only: durably journal this plan before the first send. A definitive CAS re-plan replaces it. */
+  beforePublish?: (receipt: MeshPublishReceipt) => void;
   /** NATS: aborting after a send stops waiting, not the server-side commit. */
   signal?: AbortSignal;
   identity: MeshIdentity;
@@ -151,6 +154,7 @@ export interface StateBackendBatchInput {
 }
 
 export interface StateBackendPutInput {
+  beforePublish?: StateBackendBatchInput["beforePublish"];
   signal?: AbortSignal;
   key: string;
   value: unknown;
@@ -246,6 +250,8 @@ export interface StateBackend {
   readonly backgroundReadCacheMs: number;
   readonly readCacheRemainingMs: number;
 
+  /** Reconcile an interrupted NATS publish. A still-vacant slot needs a CAS fence, not an absence test. */
+  resolvePublish?(receipt: MeshPublishReceipt): Promise<MeshPublishResolution>;
   put(input: StateBackendPutInput): Promise<MeshStateEntry>;
   delete(input: StateBackendDeleteInput): Promise<{ deleted: boolean; version?: number }>;
   writeBatch(input: StateBackendBatchInput): Promise<MeshBatchResult[]>;

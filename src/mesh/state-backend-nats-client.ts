@@ -362,7 +362,7 @@ export const connectJetStream = async (servers: string[], options: ConnectJetStr
           : { deadline: placementDeadline, unavailable: placementUnavailable };
         const ready = await waitForStreamLeader(stream, configured, created ?? info, readiness);
         streamReadiness.set(stream, { deadline: readiness.deadline, fresh: true });
-        return { lastSeq: ready?.state.last_seq ?? (created ?? info)!.state.last_seq,
+        return { created: (ready ?? created ?? info)!.created, lastSeq: ready?.state.last_seq ?? (created ?? info)!.state.last_seq,
           maxMsgSize: ready?.config.max_msg_size ?? (created ?? info)!.config.max_msg_size };
       }
       // smarty-dev#11373: an existing stream with other replicas is refused BEFORE any update (or a later publish or
@@ -377,7 +377,7 @@ export const connectJetStream = async (servers: string[], options: ConnectJetStr
       const readiness = { deadline: Date.now() + STREAM_LEADER_TIMEOUT_MS };
       const ready = await waitForStreamLeader(stream, configured, info, readiness);
       streamReadiness.set(stream, { deadline: readiness.deadline, fresh: false });
-      return { lastSeq: ready?.state.last_seq ?? info.state.last_seq, maxMsgSize: ready?.config.max_msg_size ?? info.config.max_msg_size };
+      return { created: (ready ?? info).created, lastSeq: ready?.state.last_seq ?? info.state.last_seq, maxMsgSize: ready?.config.max_msg_size ?? info.config.max_msg_size };
     },
     streamExists: async (stream) => {
       try { await retryTransientRead(() => jsm.streams.info(stream)); return true; }

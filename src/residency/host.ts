@@ -98,7 +98,7 @@ import { MeshStore, meshOutageAlarmSink, RUNTIME_MESH_READ_CACHE_MS, type MeshBa
 import { CommitOutbox, withStateFence } from "../mesh/commit-outbox.js";
 import { MeshBackgroundQueue, MeshBackgroundRetry } from "../core/atomic-write.js";
 import { isMeshWriteDeferred } from "../core/atomic-write.js";
-import { isMeshStateOutcomeUnknown } from "../mesh/state-outcome.js";
+import { isMeshStateOutcomeUnknown, type MeshPublishReceipt } from "../mesh/state-outcome.js";
 import { FabricControlPlane, controlOwnerIncarnation, controlActorBindingOptions, type FabricControlAcceptance, type FabricControlCommand } from "../topology/control-plane.js";
 import { MeshConsumptionPausedError, assertMeshConsumption } from "../topology/mesh-consumption.js";
 import { ParticipantDirectory } from "../topology/participant-directory.js";
@@ -327,6 +327,7 @@ export class ResidentHost {
   // (smarty-dev#6477 R11); a crash in between leaves its row for the next flush to replay.
   #deliveryCommits!: CommitOutbox;
   #deliveryCommitsRecovered = false;
+  readonly #routingDeliveries = new Set<string>();
   #flushingDeliveries: Promise<unknown> | undefined;
   readonly #token = residentGenerationToken();
   /** The owner token this host publishes in owner.json: its generation (smarty-dev#7950). */
@@ -1628,20 +1629,28 @@ export class ResidentHost {
       // The plan is this call's own: concurrent deliveries never run each other's effect or
       // read each other's result (on SQLite another batch can commit before this afterCommit).
       let chosen = false;
+      let selected: ResidentDeliveryRecord;
       const plan = this.#deliveryCommits.plan();
+      this.#routingDeliveries.add(id);
       try {
         await this.mesh.writeBatch({ identity: this.identity, ops: [],
           lockTiming: { operation: "resident-delivery-route" },
-          prepare: () => plan.stage([], [{ kind: "delivery", key: id, payload: record(rootId()) }], { durable: true }),
+          prepare: () => {
+            selected = record(rootId());
+            return plan.stage([], [{ kind: "delivery", key: id, payload: selected }], { durable: true });
+          },
+          // A NATS send can outlive this process. Hold this very ID locally but do not publish it
+          // to either mailbox until the route is settled. The normal effect replaces the pending file.
+          beforePublish: pendingRoute => writeJsonAtomic(path.join(this.#deliveryOutboxPath, `${id}.json`),
+            { ...selected, pendingRoute }, { durable: true }),
           afterCommit: view => { chosen = plan.run(view) === 1; } });
         await this.#deliveryCommits.retire().catch(() => undefined);
       } catch (error) {
-        // An unresolved route can still materialize in the durable outbox. Never choose a second mailbox.
         if (isMeshStateOutcomeUnknown(error)) {
           this.#deliveryCommitsRecovered = false;
-          throw error;
+          throw error; // existing maintenance/restart flush owns the pending file
         }
-      }
+      } finally { this.#routingDeliveries.delete(id); }
       if (!chosen) persist(this.config.rootId); // Unknown custody keeps the original mailbox.
     } else persist(rootId);
     this.#scheduleIdleCheck();
@@ -1683,9 +1692,18 @@ export class ResidentHost {
     if (!fs.existsSync(this.#deliveryOutboxPath)) return;
     for (const entry of fs.readdirSync(this.#deliveryOutboxPath).filter(entry => entry.endsWith(".json")).slice(0, 32)) {
       const file = path.join(this.#deliveryOutboxPath, entry);
-      const record = readJson<ResidentDeliveryRecord>(file);
-      if (!record || record.format !== RESIDENT_HOST_FORMAT || `${record.id}.json` !== entry) {
+      const item = readJson<ResidentDeliveryRecord & { pendingRoute?: MeshPublishReceipt }>(file);
+      if (!item || item.format !== RESIDENT_HOST_FORMAT || `${item.id}.json` !== entry) {
         throw new Error(`Invalid resident delivery outbox item: ${file}`);
+      }
+      if (this.#routingDeliveries.has(item.id)) continue;
+      const { pendingRoute, ...record } = item;
+      if (pendingRoute) {
+        const outcome = await this.mesh.stateBackendHandle.resolvePublish?.(pendingRoute);
+        if (outcome !== "applied" && outcome !== "not-applied") continue;
+        if (outcome === "not-applied") record.rootId = this.config.rootId;
+        else this.#deliveryCommitsRecovered = false; // the row may have landed after the last replay pass
+        writeJsonAtomic(file, record, { durable: true });
       }
       // Actor output is owned by the host that produced it. Older hosts could have
       // persisted an inferred successor root; never replay that stale target.

@@ -7,13 +7,15 @@ import { createConnection, createServer, type AddressInfo, type Socket } from "n
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, describe, expect } from "vitest";
-import { closeNatsStateBackend, MeshStateNatsOutcomeUnknownError, natsStreamName, openNatsStateBackend } from "../src/mesh/state-backend-nats.js";
+import { afterEach, describe, expect, vi } from "vitest";
+import { closeNatsStateBackend, MeshStateNatsOutcomeUnknownError, NatsStateBackend, natsStreamName, openNatsStateBackend } from "../src/mesh/state-backend-nats.js";
 import { connectJetStream } from "../src/mesh/state-backend-nats-client.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { MeshProvider } from "../src/providers/mesh-provider.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
+import { ResidentHost } from "../src/residency/host.js";
+import { RESIDENT_HOST_FORMAT, residentDeliveryPrefix, type ResidentHostConfig } from "../src/residency/protocol.js";
 import { SchemaController } from "../src/schema/controller.js";
 import { ParticipantDirectory } from "../src/topology/participant-directory.js";
 import { RootInbox } from "../src/topology/root-inbox.js";
@@ -32,8 +34,8 @@ const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
 // Only the writer connects through the gate. Hold the first publish or its projection, or lose its reply.
-async function fixture(fault: "request" | "delivery" | "ack" | "stall" | "both", ackIndex = 0) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-publish-"));
+async function fixture(fault: "request" | "delivery" | "ack" | "stall" | "both", ackIndex = 0, match?: string) {
+  const root = fs.mkdtempSync(path.join(process.env.FABRIC_NATS_PUBLISH_ROOT!, "mesh-"));
   const stream = natsStreamName(root);
   const subject = `${stream}.state`;
   await prepareNatsStream(root);
@@ -51,18 +53,21 @@ async function fixture(fault: "request" | "delivery" | "ack" | "stall" | "both",
       socket.on("close", () => { client.destroy(); upstream.destroy(); });
     }
     NatsWireFaults.pipe(client, upstream, true, (frame, release) => {
-      if (frame.subject !== subject) return true;
+      if (frame.subject !== subject || (match && !frame.body.includes(match))) return true;
       sends.push(frame.body);
       replies.push(frame.reply!);
+      if (sends.length <= ackIndex) return true;
       events.emit("request", release);
-      return fault !== "stall" && (fault !== "request" || sends.length !== 1);
+      return fault !== "stall" && (fault !== "request" || sends.length !== ackIndex + 1);
     });
     NatsWireFaults.pipe(upstream, client, false, (frame, release) => {
       if (frame.subject === replies[ackIndex]) {
         events.emit("ack", JSON.parse(frame.body.toString()));
         if (fault === "ack" || fault === "both") return false;
       }
-      if ((fault === "delivery" || fault === "both") && frame.reply && parseJsAck(frame.reply)?.stream === stream) {
+      const delivery = frame.reply && parseJsAck(frame.reply);
+      if ((fault === "delivery" || fault === "both") && delivery && delivery.stream === stream &&
+          delivery.streamSequence > ackIndex && (!match || frame.body.includes(match))) {
         events.emit("delivery", release);
         return false;
       }
@@ -149,6 +154,48 @@ describe("NATS mesh publish proof", () => {
     expect(own).toMatchObject({ value: 43, version: 1 });
   }, 30_000);
 
+  it("uses the applied slot when an ACK continuation crosses the deadline", async () => {
+    const { port, stream, subject } = await fixture("ack");
+    const { value: backend, consumer } = await captureNatsConsumer(natsServerUrl!, stream, () => NatsStateBackend.open({
+      port, stream, subject, snapshotSubject: `${stream}.snapshot`, maxEventBytes: 64 * 1024, lockTimeoutMs: 400,
+    }));
+    cleanup.push(() => backend.close());
+    await waitForNatsConsumerReady(natsServerUrl!, stream, consumer);
+    const applied = new Promise<void>(resolve => backend.subscribeStateChanges(resolve));
+    const publish = port.publish;
+    let crossed = false;
+    port.publish = async (...args) => {
+      const ack = await publish(...args);
+      await applied;
+      // Suspend only this worker after both real observations, before its ACK continuation and timers.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 410);
+      crossed = true;
+      return ack;
+    };
+    const result = await backend.put({ key: "deadline", value: 43, identity }).catch(error => error);
+    expect(crossed).toBe(true);
+    expect(backend.get("deadline")?.value).toBe(43);
+    expect(result).toMatchObject({ value: 43, version: 1 });
+  }, 30_000);
+
+  for (const projected of [true, false]) {
+    it(`at the final ACK timeout, exact projection=${projected} decides the outcome`, async () => {
+      const f = await fixture(projected ? "ack" : "both");
+      const store = await f.open(400);
+      const ack = f.wait("ack");
+      const effects: string[] = [];
+      const write = store.writeBatch({ identity, ops: [{ kind: "put", key: "deadline", value: 43 }],
+        afterCommit: () => effects.push("after"), commitOutbox: () => effects.push("outbox") }).catch(error => error);
+      expect((await ack)[0].seq).toBe(1);
+      const result = await write;
+      expect(f.sends).toHaveLength(1);
+      expect(store.get("deadline")?.value).toBe(projected ? 43 : undefined);
+      expect.soft(effects).toEqual(projected ? ["after", "outbox"] : []);
+      if (projected) expect(result).toMatchObject([{ applied: true, version: 1 }]);
+      else expect(result).toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
+    }, 30_000);
+  }
+
   it("the projector has only the remainder of the original budget after an ACK timeout", async () => {
     const f = await fixture("both");
     const store = await f.open(1_500);
@@ -199,7 +246,7 @@ describe("NATS mesh publish proof", () => {
   }
 
   it("does not publish a transition rejection or roll back on an uncertain head write", async () => {
-    const f = await fixture("ack");
+    const f = await fixture("both");
     const store = await f.open(400);
     const result = await new StateStore(store).transition({ label: "pending", to: "next", summary: "proposal" }, identity).catch(error => error);
     expect.soft(store.read({ topic: STATE_TOPIC }).map(e => e.kind)).toEqual(["transition"]);
@@ -225,10 +272,16 @@ describe("NATS mesh publish proof", () => {
   }, 30_000);
 
   it("a dirty inbox flush after a lost reply does not write the same receipts twice", async () => {
-    const f = await fixture("ack");
+    const f = await fixture("both");
     const store = await f.open(400);
+    const held = f.wait("delivery");
     const inbox = new RootInbox(store, identity, () => [identity.id]);
     await inbox.consume([], ["receipt"]);
+    expect(store.get(inbox.key)).toBeUndefined();
+    const [release] = await held;
+    const projected = new Promise<void>(resolve => store.subscribeStateChanges(resolve));
+    release();
+    await projected;
     await inbox.close();
     expect(f.sends).toHaveLength(1);
     expect((await f.recover(1)).get(inbox.key)?.version).toBe(1);
@@ -236,7 +289,7 @@ describe("NATS mesh publish proof", () => {
 
   for (const step of ["verify", "workspace"] as const) {
     it(`a missing ${step} reply is not a license to compensate a schema write`, async () => {
-      const f = await fixture("ack", step === "verify" ? 2 : 4);
+      const f = await fixture("both", step === "verify" ? 2 : 4);
       const store = await f.open(400);
       const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "publish-sentinel-"));
       const context = invocation(cwd);
@@ -263,6 +316,117 @@ describe("NATS mesh publish proof", () => {
       expect.soft(f.sends.length).toBe(5);
       expect(result).toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
       expect((await f.recover(5)).get("schema/workspace")?.value).toMatchObject({ lastOutcome: "committed" });
+    }, 30_000);
+  }
+
+  for (const slot of ["current", "superseded", "foreign", "wrong bytes", "vacant", "drifted"] as const) {
+    it(`restarts after SIGKILL with a ${slot} workspace slot and retains the resolved journal`, async () => {
+      const applied = slot === "current" || slot === "superseded";
+      const f = await fixture(applied ? "delivery" : "stall", 4);
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "publish-sentinel-"));
+      const target = path.join(cwd, "sentinel.txt");
+      fs.writeFileSync(target, "before");
+      const held = f.wait(applied ? "delivery" : "request");
+      const child = spawn(process.execPath, ["--input-type=module", "-e", `
+        import { createJiti } from 'jiti';
+        import { pathToFileURL } from 'node:url';
+        const jiti = createJiti(pathToFileURL(process.cwd() + '/index.js').href);
+        const { publish } = await jiti.import('./tests/fixtures/nats-schema-publish.ts');
+        await publish(...process.argv.slice(1));
+        process.exit(1);
+      `, f.root, f.url, cwd], { stdio: "ignore" });
+      const exit = once(child, "exit");
+      try { await held; } finally { child.kill("SIGKILL"); }
+      expect(await exit).toEqual([null, "SIGKILL"]);
+      expect(f.sends).toHaveLength(5);
+      const original = JSON.parse(f.sends[4]!.toString());
+      expect(original.changes[0].key).toBe("schema/workspace");
+      const file = path.join(f.root, "schema-transactions", `${original.changes[0].put.value.lastTransactionId}.json`);
+      const journal = () => JSON.parse(fs.readFileSync(file, "utf8"));
+      expect(journal().status).toBe("confirming");
+      expect(fs.readFileSync(target, "utf8")).toBe("after");
+      expect(await f.port.lastSequence(f.stream)).toBe(applied ? 5 : 4);
+      await prepareNatsRoot(f.root);
+      const mesh = new MeshStore(f.root, 64 * 1024, 1000, { stateBackend: "nats" });
+      cleanup.push(() => mesh.closeState());
+      if (slot === "superseded" || slot === "foreign") {
+        await mesh.put({ key: slot === "superseded" ? "schema/workspace" : "other", value: { generation: 2 }, identity });
+      } else if (slot === "wrong bytes") {
+        // Same ID, slot and transaction id, but not the committed bytes in the journal.
+        original.changes[0].put.value.generation++;
+        const projected = new Promise<void>(resolve => mesh.subscribeStateChanges(resolve));
+        await f.port.publish(f.subject, Buffer.from(JSON.stringify(original)), { msgID: original.id, expectLastSequence: 4 });
+        await projected;
+      } else if (slot === "drifted") fs.writeFileSync(target, "newer");
+      const restarted = new SchemaController(cwd, DEFAULT_FABRIC_CONFIG.schema, mesh, identity);
+      await restarted.recovery;
+      expect.soft(journal().status).toBe(applied ? "committed" : slot === "drifted" ? "quarantined" : "rolled_back");
+      expect.soft(journal().resolution).toBe(applied ? "applied" : "not-applied");
+      expect(journal().before).toHaveLength(1);
+      expect.soft(fs.readFileSync(target, "utf8")).toBe(applied ? "after" : slot === "drifted" ? "newer" : "before");
+      if (slot === "vacant") {
+        // A late original must now lose its CAS, not commit after we restored before-images.
+        await expect(f.port.publish(f.subject, f.sends[4]!, { msgID: original.id, expectLastSequence: 4 }))
+          .rejects.toMatchObject({ code: "FABRIC_MESH_NATS_WRONG_LAST_SEQUENCE" });
+      }
+    }, 30_000);
+  }
+
+  for (const route of ["fixed", "lost", "applied"] as const) {
+    it(`retains resident delivery custody across an uncertain ${route} route and restart`, async () => {
+      const f = await fixture(route === "applied" ? "both" : "stall", 0, '"message":"custody"');
+      await f.open(400);
+      const rootId = "session:resident";
+      const config: ResidentHostConfig = {
+        format: RESIDENT_HOST_FORMAT, rootId, sessionId: "resident", cwd: f.root, projectRoot: f.root,
+        meshRoot: f.root, actorRoot: path.join(f.root, "actors"), residencyRoot: path.join(f.root, "resident"),
+        fullCodeMode: true, agents: DEFAULT_FABRIC_CONFIG.agents, mesh: { ...DEFAULT_FABRIC_CONFIG.mesh, enabled: false, stateBackend: "nats" },
+        retention: DEFAULT_FABRIC_CONFIG.retention, workerPath: "unused", fabricExtensionPath: "unused",
+        piBinary: "unused", claudeBinary: "unused", vedaBinary: "unused",
+      };
+      fs.mkdirSync(config.residencyRoot);
+      fs.writeFileSync(path.join(config.residencyRoot, "config.json"), JSON.stringify(config));
+      const start = async () => {
+        const host = new ResidentHost(config);
+        cleanup.push(() => host.close());
+        await host.start();
+        return host;
+      };
+      const host = await start();
+      const held = f.wait(route === "applied" ? "delivery" : "request");
+      // Today's callers pass fixed strings. Supply the legacy selector only at this synchronous
+      // boundary to exercise the state-chosen route without changing production actor ownership.
+      if (route !== "fixed") Object.defineProperty(config, "rootId", { configurable: true, value: () => rootId });
+      try {
+        host.actors.onDeliver({ actor: { id: "actor:probe", name: "probe" } as Parameters<typeof host.actors.onDeliver>[0]["actor"],
+          message: { id: "probe", actorId: "actor:probe", actorName: "probe", direction: "out", source: "actor", createdAt: Date.now(), text: "custody" },
+          delivery: "steer", triggerTurn: true });
+      } finally { Object.defineProperty(config, "rootId", { configurable: true, value: rootId }); }
+      await held;
+      const change = JSON.parse(f.sends[0]!.toString()).changes[0];
+      const record = route === "fixed" ? change.put.value : change.put.value.payload;
+      expect(record.message).toBe("custody");
+      await host.close(); // joins publication, with the gate still closed
+      const file = path.join(config.residencyRoot, "delivery-outbox", `${record.id}.json`);
+      expect.soft(fs.existsSync(file)).toBe(true);
+      const model = await f.recover(await f.port.lastSequence(f.stream));
+      expect(!!model.get(change.key)).toBe(route === "applied");
+      const reopened = await start();
+      const key = `${residentDeliveryPrefix(rootId)}${record.id}`;
+      await vi.waitFor(() => {
+        expect(reopened.mesh.listAll("residency/deliveries/").map(entry => entry.key)).toEqual([key]);
+        expect(fs.existsSync(file)).toBe(false);
+        if (route !== "fixed") expect(reopened.mesh.get(change.key)).toBeUndefined();
+      }, { timeout: 3_000 });
+      expect(reopened.mesh.get(key)?.value).not.toHaveProperty("pendingRoute");
+      const last = await f.port.lastSequence(f.stream);
+      let puts = 0;
+      for (let seq = 1; seq <= last; seq++) {
+        const stored = await f.port.getMessage(f.stream, seq);
+        const batch = JSON.parse(Buffer.from(stored!.data).toString());
+        if (batch.changes.some((item: { key: string }) => item.key.startsWith("residency/deliveries/"))) puts++;
+      }
+      expect(puts).toBe(1);
     }, 30_000);
   }
 

@@ -15,7 +15,7 @@ import { bindPrefixObservation, PrefixObservationCache, unknownPrefixObservation
   type PrefixObservation, type PrefixWitness } from "./prefix-observation.js";
 export type { DeepReadonly, PrefixEntries, PrefixObservation, PrefixWitness } from "./prefix-observation.js";
 import { createStateBackend, isMeshStateWalCap, type MeshStateBackendKind, type StateBackend, type StateBackendBatchInput,
-  type StateBackendDiagnostics, type StateChangeExceptions } from "./state-backend.js";
+  type StateBackendDiagnostics, type StateBackendPutInput, type StateChangeExceptions } from "./state-backend.js";
 import { EventLog, type MeshEvent, type MeshIdentity, type MeshPublishInput, type MeshTailResult } from "./event-log.js";
 import type { RecoveryReader } from "./recovery-reader.js";
 import { closeResidentWakeRetryCursor, indexResidentDeliveries, type WakeSubscription } from "../residency/wake-index.js";
@@ -997,7 +997,7 @@ export class MeshStore {
     return { ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal };
   }
 
-  put(input: { key: string; value: unknown; identity: MeshIdentity; ifVersion?: number; signal?: AbortSignal }): Promise<MeshStateEntry> {
+  put(input: StateBackendPutInput): Promise<MeshStateEntry> {
     return this.#alarmWalCap(this.#state.put(this.#writeInput(input)), input.identity);
   }
 

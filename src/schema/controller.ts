@@ -9,7 +9,7 @@ import { schemaRefAllowedInEnforce } from "./policy.js";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricSchemaConfig, FabricSchemaTrustedCommand } from "../config.js";
 import type { MeshIdentity, MeshStateEntry, MeshStore } from "../mesh/store.js";
-import { isMeshStateOutcomeUnknown } from "../mesh/state-outcome.js";
+import { isMeshStateOutcomeUnknown, type MeshPublishReceipt } from "../mesh/state-outcome.js";
 import type { FabricInvocationContext } from "../protocol.js";
 import type { StateStore } from "../state/store.js";
 import {
@@ -47,6 +47,9 @@ interface TransactionJournal {
   id: string;
   status: "prepared" | "applying" | "confirming" | "committed" | "rolled_back" | "quarantined";
   before: BeforeImage[];
+  publish?: MeshPublishReceipt;
+  resolution?: "applied" | "not-applied";
+  appliedFingerprint?: string;
   createdAt: number;
   error?: string;
 }
@@ -60,8 +63,8 @@ const sameBinding = (left: unknown, right: unknown): boolean =>
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-const atomicJsonWrite = (filePath: string, value: unknown): void => {
-  writeJsonAtomic(filePath, value, { newline: true });
+const atomicJsonWrite = (filePath: string, value: TransactionJournal): void => {
+  writeJsonAtomic(filePath, value, { newline: true, durable: !!value.publish });
 };
 
 
@@ -73,6 +76,7 @@ export class SchemaController {
   readonly #activeCertificates = new Map<string, string>();
   readonly #journalRoot: string;
   readonly #lockPath: string;
+  readonly recovery: Promise<void>;
 
   constructor(
     readonly cwd: string,
@@ -84,7 +88,7 @@ export class SchemaController {
     this.cwd = fs.realpathSync(cwd);
     this.#journalRoot = path.join(mesh.root, "schema-transactions");
     this.#lockPath = path.join(this.#journalRoot, ".commit.lock");
-    this.#recoverJournals();
+    this.recovery = this.#recoverJournals();
   }
 
   async authorize(ref: string, parentToolCallId: string): Promise<void> {
@@ -140,6 +144,7 @@ export class SchemaController {
     },
     context: FabricInvocationContext,
   ): Promise<Record<string, unknown>> {
+    await this.recovery;
     if (!input.label.trim() || !input.summary.trim()) throw new Error("Schema hypothesis label and summary must not be empty");
     if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
       throw new Error("Schema hypothesis requires nonempty typed evidence");
@@ -307,6 +312,7 @@ export class SchemaController {
     },
     context: FabricInvocationContext,
   ): Promise<Record<string, unknown>> {
+    await this.recovery;
     if (input.operations.length === 0) throw new Error("Schema commit requires at least one file operation");
     if (input.postconditions.length === 0) throw new Error("Schema commit requires nonempty typed postconditions");
     if (input.operations.length > this.config.maxFiles) {
@@ -404,12 +410,16 @@ export class SchemaController {
 
       const workspaceEntry = this.#workspaceEntry();
       const nextGeneration = certificate.generation + 1;
-      // Persist the ambiguity boundary BEFORE sending: a killed writer cannot mark its own outcome unknown.
-      if (this.mesh.stateBackend === "nats") {
-        journal.status = "confirming";
-        atomicJsonWrite(journalPath, journal);
-      }
+      // A killed writer cannot journal its own UNKNOWN. Save the exact plan before sending, including
+      // any replacement after a definitive CAS refusal. Until then an applying journal is safe to undo.
+      const transaction = journal;
       await this.mesh.put({
+        beforePublish: publish => {
+          transaction.status = "confirming";
+          transaction.publish = publish;
+          transaction.appliedFingerprint = applied.fingerprint;
+          atomicJsonWrite(journalPath, transaction);
+        },
         key: WORKSPACE_KEY,
         value: {
           generation: nextGeneration,
@@ -845,7 +855,7 @@ export class SchemaController {
     return () => fs.rmSync(this.#lockPath, { force: true });
   }
 
-  #recoverJournals(): void {
+  async #recoverJournals(): Promise<void> {
     fs.mkdirSync(this.#journalRoot, { recursive: true, mode: 0o700 });
     try {
       const [pidText] = fs.readFileSync(this.#lockPath, "utf8").split("\n");
@@ -854,38 +864,60 @@ export class SchemaController {
         try {
           process.kill(pid, 0);
           return;
-        } catch {
-          // The owner is gone; recover its applying journal below.
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") return;
         }
       }
       fs.rmSync(this.#lockPath, { force: true });
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
-    for (const name of fs.readdirSync(this.#journalRoot)) {
-      if (!name.endsWith(".json")) continue;
-      const filePath = path.join(this.#journalRoot, name);
-      try {
-        const journal = JSON.parse(fs.readFileSync(filePath, "utf8")) as TransactionJournal;
-        if (journal.format !== 1 || (journal.status !== "applying" && journal.status !== "confirming") || !Array.isArray(journal.before)) continue;
-        const workspace = this.#workspaceEntry()?.value as SchemaWorkspaceRecord | undefined;
-        if (
-          workspace?.lastOutcome === "committed" &&
-          workspace.lastTransactionId === journal.id
-        ) {
-          journal.status = "committed";
+    const names = fs.readdirSync(this.#journalRoot).filter(name => name.endsWith(".json"));
+    if (!names.length) return;
+    // Keep commit custody across the asynchronous slot read as well as the local repair.
+    let release: (() => void) | undefined;
+    try {
+      for (const name of names) {
+        const filePath = path.join(this.#journalRoot, name);
+        try {
+          const journal = JSON.parse(fs.readFileSync(filePath, "utf8")) as TransactionJournal;
+          if (journal.format !== 1 || (journal.status !== "applying" && journal.status !== "confirming") || !Array.isArray(journal.before)) continue;
+          if (journal.status === "confirming" && journal.publish) {
+            release ??= this.#acquireCommitLock();
+            const result = await this.mesh.stateBackendHandle.resolvePublish?.(journal.publish);
+            if (result !== "applied" && result !== "not-applied") continue;
+            journal.resolution = result;
+            if (result === "applied") {
+              journal.status = "committed";
+              atomicJsonWrite(filePath, journal);
+              continue;
+            }
+            // A later transaction or user edit must never be overwritten by a delayed rollback.
+            if (journal.before.some(image => path.resolve(this.cwd, image.path) !== image.absolute) ||
+                snapshotWorkspace(this.cwd, [this.mesh.root]).fingerprint !== journal.appliedFingerprint) {
+              journal.status = "quarantined";
+              journal.error = "workspace publish did not apply; workspace changed before recovery";
+              atomicJsonWrite(filePath, journal);
+              continue;
+            }
+          } else {
+            // Legacy journals have no slot proof. Only a matching committed workspace is conclusive.
+            const workspace = this.#workspaceEntry()?.value as SchemaWorkspaceRecord | undefined;
+            if (workspace?.lastOutcome === "committed" && workspace.lastTransactionId === journal.id) {
+              journal.status = "committed";
+              atomicJsonWrite(filePath, journal);
+              continue;
+            }
+            if (journal.status === "confirming") continue;
+          }
+          const rollbackError = this.#restoreBeforeImages(journal.before);
+          journal.status = rollbackError ? "quarantined" : "rolled_back";
+          journal.error = rollbackError ? `crash recovery failed: ${rollbackError}` : "recovered incomplete transaction";
           atomicJsonWrite(filePath, journal);
-          continue;
+        } catch {
+          // An unreadable journal is retained for operator quarantine and inspection.
         }
-        // Absence from a local projection is not a negative acknowledgement. Retain for reconciliation.
-        if (journal.status === "confirming") continue;
-        const rollbackError = this.#restoreBeforeImages(journal.before);
-        journal.status = rollbackError ? "quarantined" : "rolled_back";
-        journal.error = rollbackError ? `crash recovery failed: ${rollbackError}` : "recovered incomplete transaction";
-        atomicJsonWrite(filePath, journal);
-      } catch {
-        // An unreadable journal is retained for operator quarantine and inspection.
       }
-    }
+    } finally { release?.(); }
   }
 }

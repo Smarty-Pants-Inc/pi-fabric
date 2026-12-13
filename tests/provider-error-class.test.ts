@@ -92,6 +92,26 @@ describe("classifyProviderError (smarty-dev#8742)", () => {
       expect(classifyProviderError(failed(message))).toEqual({ retryable: true, status: 503, basis: "status", short: "503" });
     });
 
+  it.each([400, 401, 403, 404, 413, 422])("respects Pi's retry decision for a sanitized %s, not a rejected request body", status => {
+    const message = `cliproxyapi API error (${status})`;
+    const retry = { recovery: { retryable: true } };
+    expect(classifyProviderError(failed(message, retry))).toEqual({ retryable: true, status, basis: "status", short: String(status) });
+    expect(classifyProviderError(failed(message))).toMatchObject({ retryable: false, status });
+    expect(classifyProviderError(failed(message, { recovery: { retryable: false } }))).toMatchObject({ retryable: false, basis: "diagnostic" });
+    const body = JSON.stringify({ error: { type: "invalid_request_error", message: "invalid input" } });
+    for (const detail of [`${message}: ${body}`, `${message}\n${body}`, `${status} ${body}`]) {
+      expect(classifyProviderError(failed(detail, retry))).toMatchObject({ retryable: false, status, basis: "body" });
+    }
+  });
+
+  it.each([400, 409])("retains Pi's requested delay on a sanitized %s even without recovery metadata", status => {
+    const message = `Server requested 90s retry delay (max: 60s). cliproxyapi API error (${status})`;
+    for (const extra of [{}, { recovery: { retryable: true } }]) {
+      expect(classifyProviderError(failed(message, extra))).toMatchObject({ retryable: true, status, retryAfterMs: 90_000, backoff: "rate-limit" });
+    }
+    expect(classifyProviderError(failed(message, { recovery: { retryable: false } }))?.retryable).toBe(false);
+  });
+
   it("keeps a sanitized 429 protected through Pi's delay prefix or usage hint", () => {
     const message = "OpenAI API error (429)";
     const expected = { retryable: true, status: 429, basis: "status", short: "429", backoff: "rate-limit" };

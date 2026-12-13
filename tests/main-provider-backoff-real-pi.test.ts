@@ -334,7 +334,12 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
   }, wallClock ? 70_000 : 15_000);
 });
 
-it.each(["OpenAI API error (503)", "OpenAI API error (503):"])("keeps three %s failures on timed backoff in real Pi", async errorMessage => {
+it.each([
+  ["OpenAI API error (503)", 60_000],
+  ["OpenAI API error (503):", 60_000],
+  ["cliproxyapi API error (400)", 60_000],
+  ["Server requested 90s retry delay (max: 60s). cliproxyapi API error (400)", 90_000],
+] as const)("keeps three %s failures on timed backoff in real Pi", async (errorMessage, initialDelay) => {
   const f = await setup(120_000);
   try {
     // The pinned SDK predates Pi's sanitized format. Replay its successor's terminal
@@ -348,7 +353,7 @@ it.each(["OpenAI API error (503)", "OpenAI API error (503):"])("keeps three %s f
     ]);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     await f.session.prompt("start during the outage");
-    for (const delay of [60_000, 120_000, 240_000]) {
+    for (const delay of [initialDelay, 120_000, 240_000]) {
       const receipt = f.deliver(`retry-${delay}`);
       const until = new Date(f.failedAt() + delay).toISOString();
       expect.soft(f.alarms).toEqual([]);

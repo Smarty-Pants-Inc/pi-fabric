@@ -52,8 +52,12 @@ to integers bounded to `1,000`–`100,000,000`. When a hand-written config sets
 both for one model, the token threshold wins. A configured threshold lower
 than Pi's built-in threshold makes Fabric trigger compaction at a safe settled
 boundary. When Pi's built-in threshold is lower, Fabric defers that automatic
-compaction until the model reaches its model-specific threshold. Fabric never
-defers overflow and manual compactions.
+compaction until the model reaches its model-specific threshold. Only these
+token or ratio deferrals return `{ cancel: true, decline: "threshold" }`.
+Pi hosts that recognize the marker can proceed once with a pending input
+that still fits. The marker does not override the input limit. A rejected
+summary or an unsafe tool group stays unmarked, even during a threshold
+compaction. Fabric never defers overflow or manual compactions.
 
 ## Headroom trigger
 

@@ -143,7 +143,7 @@ const updateTiming = (
 
 class TimingPreservedComponent implements Component {
   constructor(readonly component: Component, private readonly state: TimingState) {}
-  render(width: number): string[] {
+  render(width: number) {
     return this.component.render(width);
   }
   invalidate(): void {

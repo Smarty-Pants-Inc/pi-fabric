@@ -18,6 +18,7 @@ import { registerJevAuth } from "./jev/auth.js";
 import { yieldsToExplicitFabric } from "./core/explicit-fabric.js";
 import { recentSessionEntries } from "./core/preview.js";
 import type {
+  BeforeAgentStartEvent,
   ContextEvent,
   ContextEventResult,
   ExtensionAPI,
@@ -201,6 +202,12 @@ const registrationFrom = (value: unknown): FabricProviderRegistration | undefine
 };
 
 const SKILL_REFERENCE_CUSTOM_TYPE = "pi-fabric-skill-reference";
+
+// Older hosts omit messageType. A custom start is never a user or skill invocation.
+const userPrompt = (event: BeforeAgentStartEvent): string | undefined => {
+  if ("messageType" in event && event.messageType !== "user") return;
+  return typeof event.prompt === "string" ? event.prompt : undefined;
+};
 
 
 // Newer Pi names the terminal outcome; older hosts expose the last assistant's stop reason.
@@ -1631,7 +1638,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (epoch !== extractiveEpoch || !extractiveConfig()?.enabled || context.signal?.aborted ||
       context.sessionManager.getSessionId() !== sessionId || context.sessionManager.getLeafId() !== leaf) return;
     extractiveHistory ??= new ExtractiveHistory(extractiveConfig);
-    await extractiveHistory.prepare(context, typeof event.prompt === "string" ? event.prompt : "");
+    await extractiveHistory.prepare(context, userPrompt(event) ?? "");
   });
 
   // The root inbox context filter (smarty-dev#8962) loads at the first request whose context holds
@@ -1737,8 +1744,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // mode preserves Pi's progressive skill loading without exposing read.
     // Turn-derived: delivered via the message channel (below), never the
     // system prompt, so the cached system prefix stays byte-stable.
-    const skillReferenceGuidance = effectiveFullCodeMode && typeof event.prompt === "string"
-      ? buildSkillReferenceGuidance(event.prompt, skills)
+    const prompt = userPrompt(event);
+    const skillReferenceGuidance = effectiveFullCodeMode && prompt !== undefined
+      ? buildSkillReferenceGuidance(prompt, skills)
       : undefined;
     const currentModel = context.model
       ? `${context.model.provider}/${context.model.id}`
@@ -1809,7 +1817,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     );
     if (names.length === 0) return;
     const mentioned = proxyContractMentionsInSkills(
-      typeof event.prompt === "string" ? event.prompt : "",
+      userPrompt(event) ?? "",
       event.systemPrompt,
       names,
     );

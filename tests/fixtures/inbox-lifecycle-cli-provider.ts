@@ -73,12 +73,16 @@ return { mainId: main.id, marker: ${JSON.stringify(packet[0])}, receipt };` : un
       try {
         await options?.onPayload?.({ fixture: "inbox-lifecycle", stage }, selected);
         options?.signal?.throwIfAborted();
-        await options?.onResponse?.({ status: 200, headers: {} }, selected);
+        // Data-free hosts ignore the model parameter.
+        type Notify<T> = ((event: T, model: typeof selected) => void | Promise<void>) | undefined;
+        const respond: Notify<{ status: number; headers: Record<string, string> }> = options?.onResponse;
+        const notify: Notify<{ type: "provider_stream_event" }> = options?.onProviderStreamEvent;
+        await respond?.({ status: 200, headers: {} }, selected);
         append(process.env.INBOX_LIFECYCLE_INFERENCES, { epoch, nativeRunOrdinal, nativeTurnIndex, stage, markers, input,
           toolCode: tool ? code : undefined, assistantText: tool ? undefined : assistantText });
         const push = async (event: Parameters<typeof events.push>[0]) => {
           options?.signal?.throwIfAborted();
-          await options?.onProviderStreamEvent?.({ type: "provider_stream_event" }, selected);
+          await notify?.({ type: "provider_stream_event" }, selected);
           events.push(event);
         };
         await push({ type: "start", partial: message });

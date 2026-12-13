@@ -10,7 +10,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { removeAfterPinning } from "./test-traces.ts";
 import { assertMainProofCaller, assertWorkHostRoutes, linkProofModels } from "./lib/native-placement-proof.mjs";
 
 const [piPackageInput, outputInput, launcherInput, host, mapInput, mode] = process.argv.slice(2);
@@ -130,5 +129,5 @@ try {
 } finally {
   fs.writeFileSync(path.join(output, "evidence.json"), JSON.stringify(evidence, null, 2));
   if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "exit" }); session.dispose(); }
-  fs.rmSync(scratch, removeAfterPinning);
+  fs.rmSync(scratch, { recursive: true, force: true });
 }

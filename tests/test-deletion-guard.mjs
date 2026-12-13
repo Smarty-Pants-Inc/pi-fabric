@@ -5,7 +5,7 @@
 // ponytail: a JS seam, not native race protection; helpers deleting through their own syscalls are out of reach.
 import fs from "node:fs";
 import { hostedOnly } from "../scripts/hosted-only.mjs";
-import { isTestTrace, keepTraceTree, pinBeforeRemoval, pinTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
+import { isTestTrace, keepTraceTree, pinTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
 import threads from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
@@ -191,13 +191,10 @@ function install() {
       const { refused, cleanup } = state.traceScope();
       const keepName = (refused || cleanup) && method !== "rename" && isTestTrace(target);
       const recursive = treeRemoval && args[1]?.recursive;
-      const live = !refused && !cleanup && target !== state.root;
-      if (recursive && live && args[1][pinBeforeRemoval] === true) {
+      // A live removal is observable program behavior. Pin first and let
+      // Node perform the operation or surface its error, never fake success.
+      if (recursive && !refused && !cleanup) {
         pinTraceTree(state.root, target);
-      } else if (recursive && live && method === "rm" && isTestTrace(target)
-        && lstat(target, { throwIfNoEntry: false })?.isFile()) {
-        // rm({ recursive: true }) is also used to retire individual cache files.
-        pinTraceVersion(state.root, target);
       } else if (keepName || recursive) {
         if (keepTraceTree(target)) return kept;
       } else {

@@ -1,4 +1,3 @@
-import { pinBeforeRemoval } from "../scripts/test-traces.js";
 import { installInProcessResidentFence } from "./helpers/in-process-resident-fence.js";
 import { failActorTreeRemoval } from "./helpers/actor-tree-removal.js";
 import * as childProcess from "node:child_process";
@@ -413,10 +412,7 @@ describe("resident fence harness teardown", () => {
       // implementation; maxRetries defaults to zero without the harness opt-in.
       for (let retry = 0; ; retry++) {
         attempts++;
-        if (attempts > 1) {
-          const removal = { ...options, [pinBeforeRemoval]: true };
-          return rm(target, removal);
-        }
+        if (attempts > 1) return rm(target, options);
         if (retry >= (options?.maxRetries ?? 0)) throw busy;
       }
     });

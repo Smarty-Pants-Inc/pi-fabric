@@ -24,15 +24,14 @@ const workerSource = `
   if (mode === 'exit') process.exit(23);
   if (mode === 'throw') throw new Error('stopped before cleanup');
   const options = { recursive: true, force: true };
-  const marked = Symbol.for('pi-fabric.test-pin-before-removal');
-  if (mode === 'remove') options[marked] = true;
   if (mode === 'refusal') {
     const link = fs.linkSync;
     fs.linkSync = () => { throw new Error('unavailable'); };
-    require('node:assert/strict').throws(() => fs.rmSync(root, { ...options, [marked]: true }), /cannot retain/);
+    require('node:assert/strict').throws(() => fs.rmSync(root, options), /cannot retain/);
     fs.linkSync = link;
   }
-  fs.rmSync(root, options);
+  if (mode === 'cleanup' || mode === 'partial') process.once('exit', () => fs.rmSync(root, options));
+  else fs.rmSync(root, options);
 `;
 
 type Identity = { name: string; dev: bigint; ino: bigint };

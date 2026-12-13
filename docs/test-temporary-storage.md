@@ -19,9 +19,9 @@ cleanup callbacks. Each callback checks the original root and parent directory i
 current deletion-guard wrapper. Repeated cleanup is safe; a replacement directory is not removed.
 The exit fallback keeps the same pins and can retry a teardown blocked by a child handle.
 
-The worker guard and the owning cleanup callbacks both check for traces before recursive removal.
-They leave a trace-bearing tree in place (`TEST_TRACE_KEPT`), including incomplete files and their
-siblings. They do not follow symlinks into other trees. If inspection fails, removal is refused.
+During teardown, the worker guard and the owning cleanup callbacks both check for traces before
+recursive removal. They leave a trace-bearing tree in place (`TEST_TRACE_KEPT`), including incomplete
+files and their siblings. They do not follow symlinks into other trees. If inspection fails, removal is refused.
 A single session, journal, or `.delivered` index is enough, even without its companion files.
 The check includes nested Main records such as routes, successors and rotations under `main-followups`.
 
@@ -32,25 +32,25 @@ and Node exit, even single-file `rm` and `unlink` leave traces at their original
 does not affect a concurrent test or retry. `tests/test-trace-lifecycle.test.ts` checks those paths
 after separate `bunx vitest run` commands pass, fail, hit the guard or lose a worker.
 
-### When removal is the behavior under test
+### Live removals
 
-Only a live, private operation marked with the `pinBeforeRemoval` symbol in its `rm` options can
-retire a trace-bearing directory. The marker never grants access to a path. These are the callers:
+During a test body or a running Node child, recursive `rm` and `rmdir` inside private scratch
+have their native effect. The guard pins every trace before delegating, including when product
+code removes a cost ledger or a probe retires a large task tree. No opt-in is needed. The caller
+must join its writers first. A second walk checks for changed, new or missing traces. Uncertain
+inspection, a collision or failed verification stops the operation before native removal.
+Required removals belong in the running case, not in `afterEach` or `afterAll`. Use a fresh
+fixture root per case. Teardown may leave a shared directory populated.
 
-- `tests/nats-auth-path-b-actor-ask.test.ts`: `cleanupPathB` removes the private tree after joining
-  the runtime owners and shutting down the broker. Emergency teardown stays unmarked.
-- `tests/residency-commit-fence.test.ts`: the successful native retry after the simulated `EBUSY`
-  must remove the closed host's directory. Other harness closes keep their original paths.
-- `tests/mesh-store.test.ts`: the missing-root case must remove the archive before testing recovery.
-- `scripts/probe-native-process-placement.mjs`: the isolated profile and its scratch must be gone
-  when the placement probe returns.
-
-The guard first links each trace to its run-relative name under a fresh private `kept-` directory.
-On filesystems without hard links it accepts only a create-exclusive copy with identical bytes and
-an unchanged source. The `.pins` file records source and retained identities and lengths, never
-payloads. Uncertain inspection, a changing file, collision or failed verification stops the operation
-before native removal. `tests/test-trace-workers.test.ts` and `tests/test-trace-retention.test.ts`
-exercise the marked path with plain byte sentinels, including copy failure and nested Workers.
+Each guard realm creates one private `kept-` directory on demand. The first pin mirrors the
+run-relative path for hard links. Later revisions get distinct names. A second observation of the
+same linked inode reuses the existing name, including individual unlinks during an asynchronous
+tree removal. Distinct live inodes must stay independent even when their bytes currently match.
+On filesystems without hard links the guard requires a create-exclusive copy with identical bytes
+and an unchanged source. Identical copies share a content-addressed file only after a full byte
+comparison. The `.pins` file records source and retained names, identities and lengths,
+never payloads. These archives are evidence, not a cache to sweep. `tests/test-trace-workers.test.ts`
+and `tests/test-trace-retention.test.ts` cover native removals and teardown separately.
 
 Node children inherit the guard through `NODE_OPTIONS`. Worker threads, including CommonJS eval
 Workers, get a synchronous `--require` preload and the same private ceiling via Worker environment

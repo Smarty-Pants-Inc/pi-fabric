@@ -442,7 +442,11 @@ describe("AgentManager close storage", () => {
     }
     const accounting = fs.readFileSync(budget.file, "utf8");
     expect(readBudgetLedger(budget.file).cost).toBeGreaterThanOrEqual(0.25);
-    await manager.close();
+    const release = vi.spyOn(fs.promises, "rm");
+    try {
+      await manager.close();
+      expect(release.mock.calls.some(([target]) => target === path.dirname(budget.file))).toBe(state === "exited");
+    } finally { release.mockRestore(); }
     if (state === "exited") {
       expect(fs.existsSync(path.dirname(budget.file)), "checked descendant exit releases owned budget").toBe(false);
     } else {

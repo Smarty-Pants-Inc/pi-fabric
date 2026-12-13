@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 
@@ -20,11 +21,12 @@ export function isTestTrace(path: string): boolean {
   return /^(?:root|reload|file|unflushed|memory|incremental|main-agent-abort-wake-.*)\.json/i.test(name);
 }
 
-// Inspect through the original directory reader, not product instrumentation
-// installed after setup (e.g. counters proving no mesh archive scans).
+// Guard reads must not count as product activity or consume a fixture's
+// injected marker checks, even when cleanup starts at a nonexistent leaf.
 const listDirectory = fs.readdirSync;
+const inspect = fs.lstatSync;
 function* traceFiles(path: string): Generator<string> {
-  const entry = fs.lstatSync(path, { throwIfNoEntry: false });
+  const entry = inspect(path, { throwIfNoEntry: false });
   if (!entry || entry.isSymbolicLink()) return;
   if (!entry.isDirectory()) {
     if (isTestTrace(path)) yield path;
@@ -56,29 +58,68 @@ export function keepTraceTree(path: string): boolean {
   }
 }
 
-// Shared by Vitest and the native preload. Only mark an operation whose
-// postcondition requires the original path to disappear, never teardown.
-export const pinBeforeRemoval = Symbol.for("pi-fabric.test-pin-before-removal");
-export const removeAfterPinning = { recursive: true, force: true, [pinBeforeRemoval]: true };
-
-const stat = (path: string) => fs.lstatSync(path, { bigint: true });
+const stat = (path: string) => inspect(path, { bigint: true });
 const unchanged = (before: fs.BigIntStats, after: fs.BigIntStats) => after.isFile()
   && before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.mtimeNs === after.mtimeNs;
 
-function retainFile(root: string, kept: string, file: string): fs.BigIntStats {
-  const name = relative(root, file);
-  const destination = join(kept, name);
+// One private archive per guard realm, outside every removable fixture.
+// Remember only its own identity, not test paths, callbacks or handles.
+let archive: { path: string; dev: bigint; ino: bigint } | undefined;
+function archiveFor(root: string): string {
+  if (!archive) {
+    const path = fs.mkdtempSync(join(root, "kept-"));
+    const { dev, ino } = stat(path);
+    archive = { path, dev, ino };
+  }
+  const current = stat(archive.path);
+  if (dirname(archive.path) !== root || !current.isDirectory() || current.dev !== archive.dev || current.ino !== archive.ino)
+    throw new Error("Replaced trace archive");
+  return archive.path;
+}
+
+function retainFile(root: string, file: string, links?: Map<string, string>): fs.BigIntStats {
   const before = stat(file);
   if (!before.isFile()) throw new Error(`Not a regular trace: ${file}`);
-  fs.mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  const kept = archiveFor(root);
+  const sourceName = relative(root, file);
+  if (file.startsWith(kept + sep)) throw new Error("Cannot remove retained evidence");
+  const identity = `${before.dev}-${before.ino}`;
+  // Creating a second link for an alias would itself change the first pin's
+  // ctime during the walk. Record both names against the same verified link.
+  const alias = links?.get(identity);
+  let name = alias ?? sourceName;
+  let destination = join(kept, name);
+  if (!alias) {
+    // Native async rm may call guarded unlink after the tree has been pinned.
+    // Reuse only an actual link to this inode, never just a matching filename.
+    let existing = inspect(destination, { bigint: true, throwIfNoEntry: false });
+    if (existing && !unchanged(before, existing)) {
+      name = `${sourceName}.rev-${identity}`;
+      destination = join(kept, name);
+      existing = inspect(destination, { bigint: true, throwIfNoEntry: false });
+    }
+    if (existing && unchanged(before, existing)) {
+      links?.set(identity, name);
+      return before;
+    }
+    fs.mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  }
   let copied = false;
-  try { fs.linkSync(file, destination); }
+  try { if (!alias) fs.linkSync(file, destination); }
   catch (error) {
     // Never retry collisions or unclassified failures as a copy. On a volume
     // without hard links require a stable source and compare the complete bytes.
     if (!["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-    fs.copyFileSync(file, destination, fs.constants.COPYFILE_EXCL);
-    if (!fs.readFileSync(file).equals(fs.readFileSync(destination))) throw new Error(`Trace copy mismatch: ${file}`);
+    // Only copies can share storage by content: separate live inodes may
+    // still receive independent writes. A digest selects, never verifies.
+    const bytes = fs.readFileSync(file);
+    name = join(".copies", `${createHash("sha256").update(bytes).digest("hex")}.jsonl`);
+    destination = join(kept, name);
+    fs.mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+    const prior = inspect(destination, { bigint: true, throwIfNoEntry: false });
+    if (!prior) fs.copyFileSync(file, destination, fs.constants.COPYFILE_EXCL);
+    else if (!prior.isFile()) throw new Error(`Invalid retained copy: ${destination}`);
+    if (!bytes.equals(fs.readFileSync(destination)) || !bytes.equals(fs.readFileSync(file))) throw new Error(`Trace copy mismatch: ${file}`);
     copied = true;
   }
   const saved = stat(destination);
@@ -87,9 +128,9 @@ function retainFile(root: string, kept: string, file: string): fs.BigIntStats {
     || (copied ? before.ctimeNs !== after.ctimeNs : !unchanged(before, saved))) {
     throw new Error(`Unstable test trace: ${file}`);
   }
-  // The fresh private directory is unique per operation. Record identities,
-  // never contents, so a caller can verify retention after the process exits.
-  fs.appendFileSync(join(kept, ".pins"), JSON.stringify({ name, copied, sourceDev: String(before.dev), sourceIno: String(before.ino),
+  if (!copied) links?.set(identity, name);
+  // Record both names and identities, never contents, for postflight verification.
+  fs.appendFileSync(join(kept, ".pins"), JSON.stringify({ name, sourceName, copied, sourceDev: String(before.dev), sourceIno: String(before.ino),
     dev: String(saved.dev), ino: String(saved.ino), bytes: String(saved.size) }) + "\n", { mode: 0o600 });
   return after;
 }
@@ -98,13 +139,10 @@ function retainFile(root: string, kept: string, file: string): fs.BigIntStats {
 export function pinTraceTree(root: string, path: string): void {
   try {
     if (path === root) throw new Error("Cannot retain traces outside the private test root");
-    let kept: string | undefined;
     const pinned = new Map<string, fs.BigIntStats>();
-    for (const file of traceFiles(path)) {
-      kept ??= fs.mkdtempSync(join(root, "kept-"));
-      pinned.set(file, retainFile(root, kept, file));
-    }
-    // These callers have joined their writers. If that assumption was false,
+    const links = new Map<string, string>();
+    for (const file of traceFiles(path)) pinned.set(file, retainFile(root, file, links));
+    // A live caller must have joined its writers. If that assumption was false,
     // even a new name or a change to the first file while pinning the last
     // must prevent native removal of the tree.
     for (const file of traceFiles(path)) {
@@ -121,13 +159,12 @@ export function pinTraceTree(root: string, path: string): void {
 
 /** Main removes confirmed journals and atomically replaces earlier revisions.
  * Keep another name for the original inode before allowing that single-file
- * operation. A fresh private directory preserves the run-relative provenance
- * without adding entries to a fixture's own directory. */
+ * operation without adding entries to a fixture's own directory. */
 export function pinTraceVersion(root: string, path: string): void {
   if (!isTestTrace(path)) return;
   try {
-    if (!fs.lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
-    retainFile(root, fs.mkdtempSync(join(root, "kept-")), path);
+    if (!inspect(path, { throwIfNoEntry: false })?.isFile()) return;
+    retainFile(root, path);
   } catch (cause) {
     throw new Error(`Refusing to remove or replace test trace: cannot retain ${path}`, { cause });
   }

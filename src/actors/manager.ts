@@ -633,7 +633,7 @@ export type ActorAlarmKind = "actor-activation-blocked" | "actor-stopped" | "act
 export const ACTOR_ALARM_KINDS: readonly ActorAlarmKind[] = ["actor-activation-blocked", "actor-stopped", "actor-event-dropped", "actor-run-stuck", "actor-owner-orphaned"];
 /** Public alarm reasons are closed codes, including when an episode was restored from disk. */
 const actorAlarmReason = (reason: unknown): string => typeof reason === "string" && [
-  "unknown", "context-overflow", "auth", "permission", "security-policy", "quota", "invalid-request",
+  "unknown", "context-overflow", "auth", "permission", "model-policy", "security-policy", "quota", "invalid-request",
   "provider-transient", "activation-window-lost", "child-exit-before-admission", "preparation-timeout", "failing-preparation", "registry-update-vetoed", "registry-changed-repeatedly",
   "lane-unresolved", "relaunch", "stop", "error", "worker-unverified", "run-dir-missing", "worker-gone", "worker-pid-reused",
 ].includes(reason) ? reason : "unknown";
@@ -728,7 +728,7 @@ type ActivationBlock = { reason: string; code: string; class: ActivationBlockCla
  * older host blocked for good on a transient cause recovers after an upgrade without a re-create. */
 const REDERIVED_BLOCK_CODES: ReadonlySet<string> = new Set(["unknown", "failing-preparation"]);
 /** Recognisable contradictory causes override an overflow tag, never weaken permanent failures. */
-const CONTRADICTORY_OVERFLOW_CODES: ReadonlySet<string> = new Set(["provider-transient", "auth", "permission", "security-policy", "quota", "invalid-request", "incomplete-evidence", "unknown"]);
+const CONTRADICTORY_OVERFLOW_CODES: ReadonlySet<string> = new Set(["provider-transient", "auth", "permission", "model-policy", "security-policy", "quota", "invalid-request", "incomplete-evidence", "unknown"]);
 // Saturated worker warnings cannot prove that permanent evidence was not evicted.
 const saturatedWarningEvidence = (warnings: readonly string[] | undefined): boolean =>
   (warnings?.length ?? 0) >= WARNING_RETENTION_CAP;

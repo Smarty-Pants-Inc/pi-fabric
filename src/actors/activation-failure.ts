@@ -9,8 +9,8 @@
  * after one of those. Credential, permission, security-policy, quota, rejected-request (4xx
  * other than 429), context and other preparation failures (a model not allowed, invalid
  * instructions) stay blocked, and so does anything not recognised: fail closed.
- * A permanent cause found anywhere wins: every line of the failure text and every recorded
- * worker warning is scanned for one before any transient evidence is considered, so a
+ * A permanent cause found anywhere wins: scan the full failure and worker error evidence
+ * (not launch advice) before considering any transient evidence, so a
  * multiline failure whose last line is a 502 but whose earlier line is a 401 stays blocked.
  */
 import type { ActorRegistryVetoReason } from "./registry-store.js";
@@ -45,7 +45,13 @@ const TIMEOUT = /\btimed out\b|\btimeout\b|\bETIMEDOUT\b|deadline exceeded/i;
 
 type Rule = readonly [code: string, why: string, pattern: RegExp];
 
+// Warnings mix provider errors with advice about what a guard might do. Require
+// a reported refusal for generic wording; keep independent policy signals intact.
+const policyEvidence = (line: string): boolean => !/\b(?:refused|blocked) by\b/i.test(line) ||
+  /^\w*Error:|(?:^|;\s*|\b(?:was|were|request) )(?:refused|blocked) by\b|\b(?:content_filter|policy_violation)\b/i.test(line);
+
 const PERMANENT: readonly Rule[] = [
+  ["model-policy", "model not allowed by policy", /\bMODEL POLICY:/i],
   ["context-overflow", "context window exceeded", /Context exceeds window/i],
   ["auth", "credential or authentication failure",
     /\b401\b|\bunauthori[sz]ed\b|\bunauthenticated\b|authentication|\binvalid[ _-]?(?:api[ _-]?key|x-api-key|token|credentials?|grant)\b|\b(?:no|missing)\s+(?:api key|credentials?)\b|\b(?:api key|credentials?)\s+(?:was\s+)?not found\b|\btoken (?:has |was )?(?:expired|revoked)\b|\boauth\b|\bnot logged in\b|\blogin required\b|\bre-?login\b/i],
@@ -97,9 +103,9 @@ const withoutModelText = (text: string): string =>
 const lines = (text: string): string[] =>
   text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !STACK_FRAME.test(line));
 
-const permanentIn = (text: string, where = ""): ActivationFailureClass | undefined => {
+const permanentIn = (text: string, where = "", policyText = text): ActivationFailureClass | undefined => {
   for (const [code, why, pattern] of PERMANENT) {
-    const match = pattern.exec(text);
+    const match = pattern.exec(code === "security-policy" ? policyText : text);
     if (match) return { code, transient: false, classification: `permanent: ${why} (matched ${quote(match[0])}${where})` };
   }
   return undefined;
@@ -109,11 +115,12 @@ const permanentIn = (text: string, where = ""): ActivationFailureClass | undefin
  * scanned first, then every other line of the full failure text, then the worker warnings. */
 const permanentAnywhere = (input: { lastError: string; error?: string | undefined; evidence?: readonly string[] | undefined }):
   ActivationFailureClass | undefined => {
-  const scan = (texts: readonly string[]): string =>
-    texts.flatMap(text => lines(text.replace(MODEL_TEXT_QUOTE, ""))).join("\n");
-  return permanentIn(scan([input.lastError]))
-    ?? permanentIn(scan([input.error ?? ""]), " in another failure line")
-    ?? permanentIn(scan(input.evidence ?? []), " in a worker warning");
+  const scan = (text: string): string[] => lines(text.replace(MODEL_TEXT_QUOTE, ""));
+  const failure = permanentIn(scan(input.lastError).join("\n"))
+    ?? permanentIn(scan(input.error ?? "").join("\n"), " in another failure line");
+  if (failure) return failure;
+  const warnings = (input.evidence ?? []).flatMap(scan);
+  return permanentIn(warnings.join("\n"), " in a worker warning", warnings.filter(policyEvidence).join("\n"));
 };
 
 const providerTransientIn = (text: string): { why: string; match: string } | undefined => {
@@ -147,7 +154,9 @@ export const classifyActivationFailure = (input: {
   /** The cause is a typed lane-unresolved model-exception denial (smarty-dev#16357), never a text match. */
   laneUnresolved?: boolean | undefined;
 }): ActivationFailureClass => {
-  const permanent = permanentAnywhere(input);
+  // The fallback advisory includes a caller-controlled path, not provider evidence.
+  const evidence = input.evidence?.filter(text => !text.startsWith("tmpdir: short private TMPDIR unavailable ("));
+  const permanent = permanentAnywhere({ ...input, evidence });
   if (!permanent && input.laneUnresolved) {
     // Fail closed for this activation (no worker started), but the root record returns: retry after backoff.
     return { code: "lane-unresolved", transient: true,
@@ -209,9 +218,9 @@ export const classifyActivationFailure = (input: {
     // Cut the model quote from the whole text before removing the terminal line, so prose on a
     // quote's later lines is never left behind as transient evidence.
     const earlier = withoutModelText(input.error ?? "").split(line).join("\n");
-    const evidence = lines([earlier, ...(input.evidence ?? []).map(withoutModelText)].join("\n")).join("\n");
-    const recovery = PROVIDER_RECOVERY_EVIDENCE.exec(evidence);
-    const cause = providerTransientIn(evidence) ?? (recovery ? { why: "provider recovery", match: recovery[0] } : undefined);
+    const providerEvidence = lines([earlier, ...(evidence ?? []).map(withoutModelText)].join("\n")).join("\n");
+    const recovery = PROVIDER_RECOVERY_EVIDENCE.exec(providerEvidence);
+    const cause = providerTransientIn(providerEvidence) ?? (recovery ? { why: "provider recovery", match: recovery[0] } : undefined);
     return cause
       ? { code: "provider-transient", transient: true,
         classification: `transient: directive reply missing after a ${cause.why} (matched ${quote(cause.match)})` }

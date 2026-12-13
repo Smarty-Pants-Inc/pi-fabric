@@ -1808,6 +1808,9 @@ describe("Main followUp journal across a kill with the drain off, in real Pi ses
     await waitFor(() => two.session.isIdle);
     expect(agentMessages(two.session).map((message) => (message as { details?: { id?: string } }).details?.id)).toEqual([messageId]);
     expect(fs.existsSync(journal)).toBe(false);
+    // Only the simulated killed process retains this native queue. Dispose now
+    // requires explicit recovery, after proving the second process received it.
+    one.session.clearQueue();
   });
 });
 

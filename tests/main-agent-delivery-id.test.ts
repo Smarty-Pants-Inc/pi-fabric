@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
@@ -1182,35 +1183,42 @@ describe("a delivery id across a kill, in real Pi sessions", () => {
     expect(two.state.main!.deliverAgent({ from: actor, message: "exactly once", delivery: "steer", deliveryId: "rec-kill" }))
       .toMatchObject({ duplicate: true });
     expect(delivered(two.session)).toEqual(["rec-kill"]);
+    // Only the simulated killed process still owns a native queue. After the
+    // restart proof, release that copy explicitly: dispose refuses pending input.
+    one.session.clearQueue();
   });
 
-  // Security round 3 on pi-fabric#160 (S1): Pi inserts an entry in memory before it writes it, with
-  // no rollback on a write error. An entry in getEntries() whose write failed is not delivered.
+  // Security round 3 on pi-fabric#160 (S1): an in-memory insert is not delivery.
+  // Pi now uses #persistEntry and rolls back failed appends; fault the actual file write.
   it("keeps a message whose session write failed after the in-memory insert, and a restart replays it once", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-delivery-persist-"));
     roots.push(root);
     const journal = path.join(root, "journal", "root.json");
     const manager = SessionManager.create(root, path.join(root, "sessions"));
-    const persist = (manager as unknown as { _persist(entry: unknown): void })._persist.bind(manager);
     let failures = 0;
     let insertedBeforeFailure = false;
-    (manager as unknown as { _persist(entry: unknown): void })._persist = (entry) => {
-      const value = entry as { type?: string; customType?: string };
-      if (failures === 0 && value.type === "custom_message" && value.customType === "pi-fabric-agent-message") {
-        // Newer hosts roll back the in-memory insert when persistence throws.
-        insertedBeforeFailure = manager.getEntries().some(item => JSON.stringify(item).includes("rec-eio"));
-        failures++;
-        throw new Error("EIO: session file unwritable");
-      }
-      persist(entry);
-    };
     const one = await start(root, journal, manager);
     one.faux.setResponses([fauxAssistantMessage(fauxToolCall("work", {}), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
     const prompted = one.session.prompt("go");
     await waitFor(() => one.state.releaseTool !== undefined);
-    one.state.main!.deliverAgent({ from: actor, message: "exactly once", delivery: "steer", deliveryId: "rec-eio" });
-    one.state.releaseTool!();
-    await prompted.catch(() => undefined);
+    const append = fs.appendFileSync;
+    const fault = vi.spyOn(fs, "appendFileSync").mockImplementation((target, data, options) => {
+      if (!failures && target === manager.getSessionFile() && String(data).includes('"deliveryId":"rec-eio"')) {
+        insertedBeforeFailure = manager.getEntries().some(item => JSON.stringify(item).includes("rec-eio"));
+        failures++;
+        throw new Error("EIO: session file unwritable");
+      }
+      return append(target, data, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      one.state.main!.deliverAgent({ from: actor, message: "exactly once", delivery: "steer", deliveryId: "rec-eio" });
+      one.state.releaseTool!();
+      await prompted.catch(() => undefined);
+    } finally {
+      fault.mockRestore();
+      syncBuiltinESMExports();
+    }
     await waitFor(() => one.session.isIdle);
     expect(failures).toBe(1);
     const file = manager.getSessionFile()!;

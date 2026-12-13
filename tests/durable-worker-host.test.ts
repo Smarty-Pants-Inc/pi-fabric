@@ -86,6 +86,8 @@ describe("durable native RPC worker", () => {
       expect(first.messages.some(event => event.type === "tool_execution_end")).toBe(true);
       expect(fs.readFileSync(path.join(first.cwd, "session.jsonl"), "utf8")).toContain("private fixture");
     } finally { await first.stop(); }
+    // A completed answer is not proof that terminal RPC disposal succeeded.
+    expect(first.child.exitCode).toBe(0);
     const reopened = await worker("read", ["--tools", "read"]);
     try {
       reopened.send({ type: "prompt", id: "request-1", message: "read fixture" });

@@ -139,8 +139,10 @@ export async function createDurableWorkerRuntime(options: DurableWorkerOptions):
   };
   const initial = await factory({ cwd, agentDir, sessionManager: manager });
   class DurableRuntime extends AgentSessionRuntime {
-    override async dispose(): Promise<void> {
-      try { await super.dispose(); } finally { await closeCurrent(); }
+    // Some RPC hosts cancel first, then pass terminal cleanup and input rejection
+    // callbacks. Ordinary disposal cannot close an already cancelled session.
+    override async dispose(...args: Parameters<AgentSessionRuntime["dispose"]>): Promise<void> {
+      try { await super.dispose(...args); } finally { await closeCurrent(); }
     }
   }
   return new DurableRuntime(initial.session, initial.services, factory, initial.diagnostics);

@@ -54,7 +54,11 @@ const nativeFixture = () => {
   const items = (who: MeshIdentity): HeldAgentMessage[] => fs.existsSync(journal(who)) ? load(journal(who)).items : [];
   const inbox = (who: MeshIdentity, idle = false) => {
     const sendMessage = vi.fn();
-    const pi = { on: () => () => {}, getThinkingLevel: () => "off", sendMessage } as unknown as ExtensionAPI;
+    let userStart!: () => void;
+    const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => void) => {
+      if (name === "before_agent_start") userStart = () => handler({ messageType: "user", prompt: "user turn" }, ctx);
+      return () => {};
+    }, getThinkingLevel: () => "off", sendMessage } as unknown as ExtensionAPI;
     const scope = ref(who);
     if (!fs.existsSync(scope.sessionFile)) fs.writeFileSync(scope.sessionFile, `${JSON.stringify({ type: "session", version: 3, id: scope.sessionId })}\n`);
     const ctx = { isIdle: () => idle, hasPendingMessages: () => false, sessionManager: {
@@ -66,7 +70,7 @@ const nativeFixture = () => {
     main.attachFollowUpDrain(ctx, 60_000, journal(who), 600, {
       active: () => mainInboxActive(mesh.root, who.id, activation), owns: id => mainInboxOwns(mesh.root, who.id, id),
     }, reader);
-    return { main, sendMessage, activation, scope };
+    return { main, sendMessage, activation, scope, userStart };
   };
   const options = { rootPresenceAlarmMs: 60_000, undeliveredAlarmMs: 60_000, rootGoneTtlMs: 100 };
   const maintenance = (who: MeshIdentity, main: MainAgentController, live: MeshIdentity[] = []) => new MainInboxMaintenance(
@@ -207,6 +211,7 @@ nativeIt("PREPARED reserves the outer carrier and every batch child despite live
     const a = source.main.deliverAgent({ from: f.peer, message: "identical text", delivery: "steer", deliveryId: "batch-a" });
     const b = source.main.deliverAgent({ from: f.peer, message: "identical text", delivery: "nextTurn", triggerTurn: false, deliveryId: "batch-b" });
     source.main.deliverAgent({ from: f.peer, message: "Fabric-only neighbor", delivery: "followUp", deliveryId: "ordinary" });
+    source.userStart(); // Include the passive handoff in the native recovery snapshot.
     const children = source.sendMessage.mock.calls.map(call => call[0].details);
     const batch = { customType: "pi-fabric-agent-message", details: { ...children[0], id: "outer-native-batch", items: children } };
     f.transfers.push(f.edge(f.S, f.T, [batch]));

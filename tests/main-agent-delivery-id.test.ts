@@ -891,6 +891,8 @@ describe("Main native recovery custody is not a delivery receipt", () => {
       expect(fs.existsSync(target.journal)).toBe(false); // Native custody, not a fabricated C payload/receipt.
       expect(target.sent).toEqual([]);
       target.main.deliverAgent({ from: actor, message: item.message, delivery: "nextTurn", triggerTurn: false, deliveryId: "distinct-delivery" });
+      expect(target.sent).toEqual([]);
+      target.emit("before_agent_start", { messageType: "user", prompt: "next user turn" }, target.ctx);
       expect(target.sent).toHaveLength(1);
       expect(target.sent[0]!.message.details.deliveryId).toBe("distinct-delivery");
       expect(target.sent[0]!.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });

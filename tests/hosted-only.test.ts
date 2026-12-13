@@ -27,7 +27,7 @@ const hostedOnlySuites = [
   "tests/routed-session-boundaries.test.ts",
   "tests/stall-alarms.test.ts",
   "tests/task-write-policy.test.ts",
-  "tests/temp-run-sweep.test.ts",
+  "tests/mesh-state-windows-acl.test.ts",
   "tests/verified-remove-windows.test.ts",
   "tests/windows-temp-root-native.test.ts",
 ];

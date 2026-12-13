@@ -1,26 +1,23 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { snapshotHandoffSession } from "../src/agents/handoff.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
-import { rmTempSync } from "./fixtures/temp-cleanup.js";
+import { createGuardedTraceDirectory } from "./helpers/crash-evidence.js";
 
 const workerPath = path.resolve("dist/worker.js");
 
 describe.skipIf(!fs.existsSync(workerPath))("real trajectory executor continuation", () => {
-  let directory: string | undefined;
   let manager: AgentManager | undefined;
   afterEach(async () => {
     await manager?.close();
     vi.unstubAllEnvs();
-    if (directory) rmTempSync(directory);
   });
 
   it.each(["pi", "pi-durable"] as const)("%s finishes its original work after a nested task-spawn refusal instead of returning failure text (offline)", async (runner) => {
-    directory = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-handoff-continuation-"));
+    const directory = createGuardedTraceDirectory("fabric-handoff-continuation");
     const agentDir = path.join(directory, "agent");
     fs.mkdirSync(agentDir);
     fs.writeFileSync(path.join(directory, "partial.txt"), "already done");

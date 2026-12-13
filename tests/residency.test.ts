@@ -1136,7 +1136,10 @@ describe("durable completion receipts", () => {
       const configPath = path.join(state.root, "fixture-config.json");
       fs.writeFileSync(configPath, JSON.stringify(state.config));
       const run = (phase: string) => {
-        const child = spawnSync("bun", [path.resolve("tests/fixtures/main-residency-replay.ts"), configPath, key, mode, phase], { encoding: "utf8", timeout: 8_000 });
+        // Both phases can supersede a visible journal before the parent regains control.
+        const child = spawnSync("bun", ["--preload", path.resolve("tests/bun-trace-guard.mjs"),
+          path.resolve("tests/fixtures/main-residency-replay.ts"), configPath, key, mode, phase],
+        { env: { ...process.env, TMPDIR: state.root }, encoding: "utf8", timeout: 8_000 });
         expect(child.error).toBeUndefined();
         expect(child.status, child.stderr).toBe(0);
         return JSON.parse(child.stdout) as { pid: number; refused: { sourceSurvives: boolean; acknowledgments: number; deletes: number }; recovered: { acknowledgments: number; deletes: number; delivered: number } };

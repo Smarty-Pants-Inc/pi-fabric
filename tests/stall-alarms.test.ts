@@ -359,11 +359,16 @@ it("a pending claim with a canonical successor receipt never alarms or moves aga
   expect(mesh.read({ topic: "fleet.work.inbox-receipts" })).toMatchObject([{ to: A.id, text: `rerouted: ${B.id} -> ${C.id}` }]);
 });
 
+// Even the earlier crash rewrites the predecessor's journal when it claims the message.
+const crashSuccessor = (root: string, ...args: string[]) => spawnSync("nice", ["-n", "19", "bun", "run",
+  "--preload", path.resolve("tests/bun-trace-guard.mjs"), path.resolve("tests/fixtures/stall-inbox-crash.ts"), root, ...args],
+{ env: { ...process.env, TMPDIR: root }, encoding: "utf8", timeout: 20_000 });
+
 it.skipIf(process.platform === "win32")("SIGKILL before successor journal admission: other live Mains recover custody after TTL exactly once", async () => {
   const { mesh } = setup(); const b = main(mesh, B);
   const packet = b.controller.deliverAgent({ from: A, message: "pre-admission crash", delivery: "followUp", deliveryId: "pre-admission" });
   b.controller.closeFollowUpDrain(); await recordMainSuccessor(mesh, B.id, "B", C.id);
-  const worker = spawnSync("nice", ["-n", "19", "bun", "run", path.resolve("tests/fixtures/stall-inbox-crash.ts"), mesh.root, "before-admission"], { encoding: "utf8", timeout: 20_000 });
+  const worker = crashSuccessor(mesh.root, "before-admission");
   expect(worker.signal).toBe("SIGKILL");
   expect(fs.existsSync(path.join(mesh.root, "main-followups", "C.json"))).toBe(false);
   expect(JSON.parse(fs.readFileSync(path.join(mesh.root, "main-followups", "B.json"), "utf8")).items).toEqual([]);
@@ -394,7 +399,7 @@ it.skipIf(process.platform === "win32")("SIGKILL between successor admission and
   const { mesh } = setup(); const old = main(mesh, B);
   const packet = old.controller.deliverAgent({ from: A, message: "crash carrier", delivery: "followUp", deliveryId: "crash-carrier" });
   old.controller.closeFollowUpDrain(); await recordMainSuccessor(mesh, B.id, "B", C.id);
-  const worker = spawnSync("nice", ["-n", "19", "bun", "run", path.resolve("tests/fixtures/stall-inbox-crash.ts"), mesh.root], { encoding: "utf8", timeout: 20_000 });
+  const worker = crashSuccessor(mesh.root);
   expect(worker.signal).toBe("SIGKILL");
   const journal = JSON.parse(fs.readFileSync(path.join(mesh.root, "main-followups", "C.json"), "utf8"));
   expect(journal.items.map((item: any) => item.id)).toEqual([packet.messageId]);

@@ -25,6 +25,11 @@ as a cross-check.
 does, so another repository can gate its own extension (for example smarty-inbox). pi-fabric CI runs
 Fabric only.
 
+The Main activation writes a real Pi session. The gate prints its private trace root at startup
+and leaves it in place on pass, budget failure and error. Set `FABRIC_TEST_TRACE_DIR` to a short,
+private evidence directory before launch (default: the caller's temporary directory). Keep it
+outside report and artifact paths. `--out` selects the measurement report only, not the traces.
+
 The gate FAILS (exit 1, top 10 callsites printed) when either rule breaks, for timer (`Timeout`,
 `Immediate` and `StatWatcher`) wakes outside the allowlist:
 

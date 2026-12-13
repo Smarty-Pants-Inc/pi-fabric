@@ -274,7 +274,7 @@ describe("test temporary-storage isolation", () => {
       }
       const result = spawnSync(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", windowsConfigProbe], {
         cwd: repo,
-        env: { ...process.env, RUNNER_TEMP: runnerTemp, TMPDIR: runnerTemp, TMP: runnerTemp, TEMP: runnerTemp,
+        env: { ...process.env, FABRIC_TEST_TRACE_DIR: "", RUNNER_TEMP: runnerTemp, TMPDIR: runnerTemp, TMP: runnerTemp, TEMP: runnerTemp,
           WINDOWS_TEMP_PROBE_CHILD: "0", WINDOWS_TEMP_PROBE_EXIT: String(exitCode) },
         encoding: "utf8", timeout: 10_000,
       });
@@ -368,11 +368,27 @@ describe("test temporary-storage isolation", () => {
       Object.assign(process.env, first); // as vitest.config does
       const again = isolatedTestTemp("pi-fabric-vitest-");
       process.stdout.write(JSON.stringify({ first: first.TMPDIR, again: again.TMPDIR, marker: process.env.PI_TEST_TEMP_JOB_DIR }));
-    `], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 10_000 });
+    `], { env: { ...process.env, FABRIC_TEST_TRACE_DIR: "", ...env }, encoding: "utf8", timeout: 10_000 });
     expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);
     return JSON.parse(result.stdout) as { first: string; again: string; marker: string };
   };
+
+  it("prefers explicit Windows trace storage over runner temp, including an inherited default marker", () => {
+    const fixture = mkdtempSync(join(tmpdir(), "windows-trace-parent-"));
+    try {
+      const runner = join(fixture, "runner");
+      const kept = join(fixture, "kept");
+      const initial = windowsTemp({ RUNNER_TEMP: runner, TMPDIR: fixture, TMP: fixture, TEMP: fixture, PI_TEST_TEMP_JOB_DIR: "" });
+      expect(dirname(initial.first)).toBe(join(runner, "pi-fabric-vitest-job"));
+      const selected = windowsTemp({ RUNNER_TEMP: runner, FABRIC_TEST_TRACE_DIR: kept,
+        TMPDIR: initial.first, TMP: initial.first, TEMP: initial.first, PI_TEST_TEMP_JOB_DIR: initial.marker });
+      expect(dirname(selected.first)).toBe(join(kept, "pi-fabric-vitest-job"));
+      expect(selected.marker).toBe(selected.first);
+      expect(selected.again).toBe(selected.first);
+      expect(existsSync(initial.first)).toBe(true);
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  });
 
   it.each([1, 2])("fails closed before exporting the Windows run marker when ACL command %i fails", (failAt) => {
     const fixture = mkdtempSync(join(tmpdir(), "windows-acl-failure-"));
@@ -400,7 +416,7 @@ describe("test temporary-storage isolation", () => {
         try { isolatedTestTemp("pi-fabric-vitest-"); }
         catch (error) { message = String(error); }
         process.stdout.write(JSON.stringify({ targets, marker: process.env.PI_TEST_TEMP_JOB_DIR ?? null, message }));
-      `], { env: { ...process.env, RUNNER_TEMP: fixture, TMPDIR: fixture, TMP: fixture, TEMP: fixture }, encoding: "utf8", timeout: 10_000 });
+      `], { env: { ...process.env, FABRIC_TEST_TRACE_DIR: "", RUNNER_TEMP: fixture, TMPDIR: fixture, TMP: fixture, TEMP: fixture }, encoding: "utf8", timeout: 10_000 });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stderr).toBe(0);
       const outcome = JSON.parse(result.stdout) as { targets: string[]; marker: string | null; message: string | null };

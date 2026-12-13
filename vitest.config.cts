@@ -12,7 +12,7 @@ const temp = isolatedTestTemp("pi-fabric-vitest-");
 Object.assign(process.env, temp);
 const fleet = isolateTestFleetEnvironment();
 // Vitest appends vitest/<project hash>/results.json. The pinned run root already falls back to
-// os.tmpdir() when TMPDIR is absent (including Windows); teardown owns the cache's lifetime too.
+// os.tmpdir() when TMPDIR is absent (including Windows); a retained run keeps its cache too.
 const cacheDir = join(temp.TMPDIR, "vite");
 // smarty-dev#7554: fixtures assert 0644/0755 modes; an agent shell's umask 0077 must not decide them.
 // Forked workers inherit it. POSIX-only: Windows has no meaningful umask.
@@ -79,7 +79,7 @@ const keptMainSuites = ["tests/main-provider-attempt-real-pi.test.ts", "tests/ma
 const sharedTests = {
   environment: "node",
   env: { ...temp, ...fleet },
-  setupFiles: ["./tests/fleet-isolation-setup.ts"],
+  setupFiles: ["./tests/fleet-isolation-setup.ts", "./tests/test-trace-hooks.ts"],
   include: ["tests/**/*.test.ts"],
   ...(excludedSuites.length > 0 ? { exclude: excludedSuites } : {}),
   // Real worker processes and cold TypeScript compilers share this suite.
@@ -97,7 +97,7 @@ module.exports = {
   test: {
     ...sharedTests,
     reporters: ci ? ["default", "./scripts/ci-retry-reporter.ts"] : ["default"],
-    // Root config only: teardown removes this process's created root on pass and failure.
+    // Root config only: teardown removes only trace-free roots, including after worker failure.
     // The exit fallback keeps the same inode pins; Windows job temp stays runner-owned.
     globalSetup: ["./scripts/test-temp-global-setup.ts"],
     maxWorkers: 2,
@@ -116,7 +116,9 @@ module.exports = {
         cacheDir,
         define: policyConstants("missing"),
         test: { ...sharedTests, name: "nats-publish", include: [publishOutcomes],
-          setupFiles: ["./tests/nats-publish-setup.ts"] },
+          // The NATS setup imports fleet isolation after choosing its root. Install teardown hooks there too.
+          setupFiles: ["./tests/nats-publish-setup.ts", "./tests/test-trace-hooks.ts"],
+          sequence: { setupFiles: "list" as const } },
       }]),
       {
         cacheDir,

@@ -45,6 +45,11 @@ export type FabricActorPiHostEvent = Exclude<
   | "context_with_system"
   | "mcp_servers_change"
   | "provider_stream_event"
+  // Fork-only readiness, compaction and execution hooks are not actor topics.
+  | "session_ready"
+  | "session_before_prepare_compact"
+  | "tool_partial_result"
+  | "bash_spawn"
 >;
 
 const defineFabricActorPiHostEvents = <

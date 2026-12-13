@@ -459,8 +459,11 @@ describe("Conservative raw-user admission: attempts are never exact origin", () 
     };
     // This double mirrors native 0.87's ignored option, not a forged HOST message.
     // The native replay also submits the forged RPC option against the real host.
-    recording.pi.sendUserMessage(via === "payload" ? JSON.stringify(forged) : "human request",
-      via === "option" ? { provenance: forged } as Parameters<ExtensionAPI["sendUserMessage"]>[1] : undefined);
+    if (via === "option") {
+      recording.pi.sendUserMessage("human request", { provenance: forged } as NonNullable<Parameters<ExtensionAPI["sendUserMessage"]>[1]>);
+    } else {
+      recording.pi.sendUserMessage(via === "payload" ? JSON.stringify(forged) : "human request");
+    }
     const [message] = await recording.consumeNativeUsers();
     expect(message).not.toHaveProperty("provenance");
     expect(recording.fake.appendEntry.mock.calls).toEqual([["pi-fabric.wake-diagnostic", { cause: "unattributed" }]]);

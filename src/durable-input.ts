@@ -5,7 +5,12 @@ const MAX_IMAGE_CHARS = 16_777_216;
 const MAX_SCHEMA_CHARS = 262_144;
 
 /** Snapshot request data before an asynchronous admission; never retain caller-owned image/schema objects. */
-export function durableInput(context: Pick<FabricHostedRunContext, "task" | "images" | "schema" | "systemPrompt">, acceptsImages: boolean) {
+export function durableInput(context: Pick<FabricHostedRunContext, "task" | "images" | "schema" | "systemPrompt">, acceptsImages: boolean): {
+  content: UserInput;
+  instructions: string;
+  schema: Record<string, unknown> | undefined;
+  images: FabricHostedRunContext["images"];
+} {
   const images = context.images?.map(image => {
     if (!image || image.type !== "image" || typeof image.mimeType !== "string" ||
       !/^image\/(png|jpeg|gif|webp)$/.test(image.mimeType) || typeof image.data !== "string" ||

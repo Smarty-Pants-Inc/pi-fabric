@@ -7,6 +7,8 @@ import { INCOMING_MESSAGE_TYPES, incomingMessagesCollapsed, PriorInboxReceiptInd
 import { rootInboxMessage } from "../src/topology/root-inbox.js";
 import type { MeshEvent } from "../src/mesh/store.js";
 
+import { messageRenderOptions } from "./helpers/message-render-options.js";
+
 type CustomMessage = Parameters<MessageRenderer>[0];
 
 const theme = { fg: (name: string, text: string) => name === "dim" ? `\x1b[2m${text}\x1b[22m` : text } as Theme;
@@ -47,7 +49,7 @@ const harness = (initial: FabricIncomingMessageMode = "collapsed") => {
   const context = { sessionManager } as unknown as ExtensionContext;
   for (const handler of handlers.get("session_start") ?? []) handler({}, context);
   const render = (value: CustomMessage, expanded = false, width = 200) =>
-    renderers.get(value.customType)!(value, { expanded, outputPad: 1 }, theme)?.render(width);
+    renderers.get(value.customType)!(value, messageRenderOptions(expanded), theme)?.render(width);
   const setBranch = (entries: unknown[]) => {
     byId.clear();
     let parentId: string | null = null;
@@ -519,7 +521,7 @@ describe("incoming full-carrier markdown theme (cold import, first use)", () => 
     const hostTheme = { fg: (name: string, text: string) => mark(name)(text), bg: (name: string, text: string) => mark(name)(text),
       bold: mark("bold"), italic: mark("italic"), underline: mark("underline"), strikethrough: mark("strikethrough") } as unknown as Theme;
     const render = (value: CustomMessage, expanded: boolean) =>
-      renderers.get(value.customType)!(value, { expanded, outputPad: 1 }, hostTheme);
+      renderers.get(value.customType)!(value, messageRenderOptions(expanded), hostTheme);
     const code = "Intro\n\n# Incoming Heading\n\n**Bold** and `inline`\n\n```ts\nconst x = 1;\n```\nOutro";
     // Native inbox construction dedupes within a carrier. A prior carrier is
     // the real path that makes fullCarrier remove a repeat while retaining code.

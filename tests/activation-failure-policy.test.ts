@@ -5,11 +5,23 @@ const exit = "Child Pi exited before requested model admission completed; task w
 const denial = "MODEL POLICY: task-agent/normal may not run example/model high; allowed: none";
 const fallback = "tmpdir: short private TMPDIR unavailable (no suitable private candidate); child launched on /tmp/run/tmp and bash may be refused by the fleet guard";
 const bashRefusal = "Bash refused by the fleet bash guard";
+// Fabric's own typed refusals (agents/model-class-policy.ts, agents/model-policy-log.ts, host-compatibility.ts).
+const classDenial = "Model policy /etc/example/classes.json (agents.modelPolicy.classTablePath), row task-mechanical: outside-row; " +
+  "to request an exception, add seat_or_role (the class), model, thinking, reason, recorded_by, link and until (YYYY-MM-DD) to \"exceptions\" and recompute sha256; no worker started.";
+const exceptionDenial = "model example/opus (role task-agent) requires modelReason (host-approved model exception) (missing reference: invalid-reason); " +
+  "modelReason must cite a ref listed in the host model-exceptions.json; no worker started";
+const deniedModel = "Fabric model \"example/denied\" is denied by fleet policy #2236. Ask the host administrator for an allowed replacement.";
 
 describe("actor activation policy failures", () => {
   it.each([denial, `${exit}: ${denial}`])("keeps a model refusal hard: %s", lastError => {
     const failure = classifyActivationFailure({ lastError });
     expect(failure).toMatchObject({ code: "model-policy", transient: false, classification: expect.stringMatching(/^permanent:/) });
+    expect(activationBlockClass(failure.code)).toBe("hard");
+  });
+
+  it.each([classDenial, exceptionDenial, deniedModel, `${exit}: ${classDenial}`])("keeps Fabric's own model refusals hard: %s", lastError => {
+    const failure = classifyActivationFailure({ lastError });
+    expect(failure).toMatchObject({ code: "model-policy", transient: false });
     expect(activationBlockClass(failure.code)).toBe("hard");
   });
 

@@ -46,7 +46,11 @@ const TIMEOUT = /\btimed out\b|\btimeout\b|\bETIMEDOUT\b|deadline exceeded/i;
 type Rule = readonly [code: string, why: string, pattern: RegExp];
 
 const PERMANENT: readonly Rule[] = [
-  ["model-policy", "model not allowed by policy", /\bMODEL POLICY:/i],
+  // The role-pi shim's text, then Fabric's own typed refusals: the class table
+  // (agents/model-class-policy.ts), the model exception (agents/model-policy-log.ts)
+  // and the denied model (host-compatibility.ts). Each repeats on every attempt.
+  ["model-policy", "model not allowed by policy",
+    /\bMODEL POLICY:|\(agents\.modelPolicy\.classTablePath\), row |requires modelReason \(host-approved model exception\)|\bis denied by fleet policy\b/i],
   ["context-overflow", "context window exceeded", /Context exceeds window/i],
   ["auth", "credential or authentication failure",
     /\b401\b|\bunauthori[sz]ed\b|\bunauthenticated\b|authentication|\binvalid[ _-]?(?:api[ _-]?key|x-api-key|token|credentials?|grant)\b|\b(?:no|missing)\s+(?:api key|credentials?)\b|\b(?:api key|credentials?)\s+(?:was\s+)?not found\b|\btoken (?:has |was )?(?:expired|revoked)\b|\boauth\b|\bnot logged in\b|\blogin required\b|\bre-?login\b/i],

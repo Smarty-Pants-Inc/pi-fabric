@@ -74,11 +74,6 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
         turns.push(event.message.stopReason);
         if (event.message.stopReason === "error") failedAt = Date.now();
       });
-      pi.on("agent_settled", () => {
-        outcomes.push(turns.at(-1)!);
-        if (outcomes.length === 2) failedSettles.resolve();
-        if (observeRetry) settled.resolve();
-      });
       pi.on("session_compact_failed", event => { failures.push(event); });
       pi.on("session_start", (_event, context) => {
         ctx = context;
@@ -111,6 +106,14 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
     sessionManager: manager, noTools: "all",
     settingsManager: SettingsManager.inMemory({ retry: { enabled: (nativeRetries ?? 0) > 0, maxRetries: nativeRetries ?? 0, baseDelayMs: 10 },
       compaction: { enabled: false, keepRecentTokens: 1 } }),
+  });
+  // Pi's isIdle can be true during settlement. Use the native event, dispatched
+  // after the extension handlers, before asserting admission or disposing.
+  session.subscribe(event => {
+    if (event.type !== "agent_settled") return;
+    outcomes.push(turns.at(-1)!);
+    if (outcomes.length === 2) failedSettles.resolve();
+    if (observeRetry) settled.resolve();
   });
   await session.bindExtensions({});
   let compacting: Promise<"completed" | "cancelled"> | undefined;
@@ -258,7 +261,6 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
             messageId = receipt.messageId;
           }
         });
-        pi.on("agent_settled", () => { if (lastTurn === "stop") recovered.resolve(); });
         pi.on("session_start", (_event, context) => {
           const send = pi.sendMessage.bind(pi);
           vi.spyOn(pi, "sendMessage").mockImplementation((message, options) => {
@@ -278,6 +280,7 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
         retry: { enabled: false, provider: { maxRetries: rateLimit ? 1 : 0 } }, compaction: { enabled: false },
       }) });
     try {
+      session.subscribe(event => { if (event.type === "agent_settled" && lastTurn === "stop") recovered.resolve(); });
       await session.bindExtensions({});
       if (!useWallClock) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       await bounded(session.prompt("start during the outage"), "first failed turn");

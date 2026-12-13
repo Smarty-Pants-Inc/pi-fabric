@@ -19,6 +19,7 @@ import { fabricPathBProbeEpochNs, hasFabricPathBProbeObserver, recordFabricPathB
 
 import { FabricInterruptNotAuthorizedError, FabricInterruptRateLimitedError, type FabricInterruptAuthority } from "./interrupt-authority.js";
 import { assertMainInboxOpen, type MainDrainAdmission } from "./main-drain/gate.js";
+import { mainRestartEvidence, type MainRestartDecision } from "./main-restart.js";
 
 const MAIN_AGENT_ALIAS = "main";
 // Disabling stall reports must not disable recovery of Pi's stranded native queue.
@@ -388,6 +389,8 @@ export interface HeldAgentMessage {
   supersedes?: string[];
   /** Handed to Pi's queue; it may still be there after a reload. Unset while Fabric holds it. */
   handed?: true;
+  /** A cold-start hold survives reload: an empty live queue cannot disprove a past dispatch. */
+  restartHold?: true;
   /**
    * A direct (never held) delivery's own policy, as the request gave it. A replay sends it alone
    * with this policy: recovery never turns a passive message into a triggering one (security
@@ -531,8 +534,8 @@ export class MainAgentController implements FabricMainAgentTarget {
   readonly #replayed = new Set<string>();
   // Handed to Pi, not yet in the session's entries. Kept in the journal until they are.
   readonly #sent: HeldAgentMessage[] = [];
-  // Replayed handoffs of an earlier controller: in Pi's queue after a live reload, lost after a
-  // restart. Only a boundary shows Pi's queue, so they wait for one (#reconcile).
+  // A live reload can inherit Pi's volatile queue. Only a boundary shows that queue;
+  // a cold startup instead checks the previous process's persistent receipts.
   readonly #unverified: HeldAgentMessage[] = [];
   // Every followUp id the session holds, on every branch, flushed or not: indexed from Pi's
   // append-only entry list, never from the active branch (dev-lead on pi-fabric#102).
@@ -1034,13 +1037,15 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (native.status === "hold" || native.status === "reserved") {
       throw new Error(native.reason ?? "Native recovery PREPARED reserves this carrier; no target admission yet");
     }
-    if (native.status === "received" || native.status === "consumed") {
+    if (original.restartHold || native.status === "received" || native.status === "consumed") {
+      // A successor must not turn a restart hold into a fresh delivery either.
       // Native owns release. Import the ORIGINAL outcome/policy/provenance bookkeeping,
       // even if the restored input has no Main journal row yet. Never enqueue it again.
       if (![...this.#held, ...this.#sent, ...this.#unverified].some(item => item.id === original.id)) {
         const retained = structuredClone(original);
-        this.#unverified.push(retained);
-        try { this.#save(); } catch (error) { this.#unverified.pop(); throw error; }
+        const queue = original.restartHold ? this.#sent : this.#unverified;
+        queue.push(retained);
+        try { this.#save(); } catch (error) { queue.pop(); throw error; }
       } else this.#save();
       this.#confirm();
       return;
@@ -1283,7 +1288,7 @@ export class MainAgentController implements FabricMainAgentTarget {
   }
 
   /** Read the complete lines appended to the session file since the last call, in 1 MiB chunks. */
-  #indexSessionFile(file: string): void {
+  #indexSessionFile(file: string, inspect?: (line: string) => void): void {
     if (!withConfirmedSessionFile(file, (fd, stat) => {
       if (this.#readNativeCustody) {
         const scope = this.#nativeSessionRef;
@@ -1299,7 +1304,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       }
       const size = stat.size;
       const identity = `${stat.dev}:${stat.ino}`;
-      if (this.#source !== file || this.#scanned === undefined || size < this.#scanned || this.#sessionFileIdentity !== identity) {
+      if (inspect || this.#source !== file || this.#scanned === undefined || size < this.#scanned || this.#sessionFileIdentity !== identity) {
         this.#restartIndex(file);
       }
       this.#sessionFileIdentity = identity;
@@ -1315,7 +1320,8 @@ export class MainAgentController implements FabricMainAgentTarget {
           const line = Buffer.concat([...carry, view.subarray(start, newline)]).toString("utf8");
           carry = [];
           start = newline + 1;
-          // ponytail: only lines naming the custom type are parsed.
+          inspect?.(line);
+          // Ordinary confirmation only parses lines naming the custom type.
           if (line.includes("pi-fabric-agent-message")) {
             try { addDelivered(this.#delivered, JSON.parse(line) as SessionEntryLike); } catch { /* a torn line */ }
           }
@@ -1325,6 +1331,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         // A partial last line is read again next time, once it is complete.
         this.#scanned = position - carry.reduce((sum, part) => sum + part.length, 0);
       }
+      if (inspect && (this.#scanned !== size || fs.fstatSync(fd).size !== size)) throw new Error("Incomplete Main run log");
     })) this.#restartIndex(file); // Not written (or removed): no cached persisted receipt.
   }
 
@@ -1441,8 +1448,8 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#sent.length !== before || outcomesChanged) this.#trySave();
   }
 
-  /** After a restart: every journalled followUp the session does not hold goes back in the queue. */
-  #replay(): void {
+  /** A live rebind and a new Pi process have different owners for a volatile handoff. */
+  #replay(startup: boolean): void {
     if (!this.#journal) return;
     // A readable running index can be stale after a rejected stop write. The live handoff
     // overrides it before any replay/control can trigger, and remains dirty for a retry.
@@ -1494,9 +1501,11 @@ export class MainAgentController implements FabricMainAgentTarget {
             diagnostics.warn("src/main-agent.ts", `[pi-fabric] dropped a malformed followUp from the journal: ${String((item as { id?: unknown } | null)?.id)}`);
             continue;
           }
-          // A policy this runtime cannot read is dropped: the item is then released as a held
-          // followUp, as before policies were journalled.
+          // Older held followUps have no direct policy. Do not promote a malformed
+          // or partial direct policy to a triggering followUp at startup.
           const { deliverAs, triggerTurn, supersedes, provenance, source, wakeCause, wakeCauses, ...rest } = item;
+          const direct = DIRECT_DELIVERIES.has(deliverAs) && typeof triggerTurn === "boolean";
+          if (startup && item.handed && !direct && (deliverAs !== undefined || triggerTurn !== undefined)) rest.restartHold = true;
           // Serialized diagnostics are not admission evidence. Reconstruct only when
           // the recorded envelope sender agrees with the displayed/routed sender.
           const admission = copyFabricProvenance(provenance);
@@ -1520,7 +1529,7 @@ export class MainAgentController implements FabricMainAgentTarget {
             } : {}),
             ...(source === "actor-output" || source === "fabric-host" ? { source } : {}),
             ...(Array.isArray(supersedes) ? { supersedes: supersedes.filter((id) => typeof id === "string") } : {}),
-            ...(DIRECT_DELIVERIES.has(deliverAs) && typeof triggerTurn === "boolean" ? { deliverAs, triggerTurn } : {}),
+            ...(direct ? { deliverAs, triggerTurn } : {}),
           });
         }
       }
@@ -1532,9 +1541,17 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#retryPendingHalt();                          // owner state survives an empty journal
       return;                                            // no journal, or held unreadable bookkeeping
     }
-    // The owner rule (dev-lead on pi-fabric#102): skip every id the session holds; a handoff
-    // may still sit in Pi's queue, so it waits for a boundary to check; the rest is held again.
-    const delivered = this.#refreshDelivered();
+    // Scan only when a cold start has a handoff to prove. Keep the normal positive
+    // receipt path even if a missing, torn or divergent log cannot prove absence.
+    let evidence: ReturnType<typeof mainRestartEvidence> | undefined;
+    if (startup && this.#context && this.sessionId && this.id === `session:${this.sessionId}` && items.some(item => item.handed)) {
+      try {
+        evidence = mainRestartEvidence(this.#context.sessionManager, this.sessionId,
+          this.meshRoot ?? path.dirname(path.dirname(this.#journal)), (file, inspect) => this.#indexSessionFile(file, inspect));
+      } catch { /* No negative proof. Keep the payload and warn below. */ }
+    }
+    const delivered = evidence ? this.#delivered : this.#refreshDelivered();
+    let uncertain = 0;
     // One member per replacement chain survives, the latest (a handed one is its chain's last),
     // and none once the session holds one. So no replaced id comes back, however long the burst
     // (review/astra F1 on pi-fabric#114).
@@ -1552,6 +1569,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         // Preserve even held and unverified payloads exactly; native is the release
         // owner, not another Pi handoff. Do not manufacture handed/delivered evidence.
         this.#replayed.add(item.id);
+        if (startup && native.status === "hold") uncertain++;
         this.#unverified.push(item);
         continue;
       }
@@ -1568,8 +1586,30 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#recordSuperseded(item);
       last.delete(chainOf(item));                          // a duplicate id goes once
       this.#replayed.add(item.id);
-      (item.handed ? this.#unverified : this.#held).push(item);
+      if (!item.handed) { this.#held.push(item); continue; }
+      if (!startup) {
+        (item.restartHold ? this.#sent : this.#unverified).push(item);
+        continue;
+      }
+      let decision: MainRestartDecision = "uncertain";
+      try { decision = evidence?.(item) ?? "uncertain"; } catch { /* Unreadable delivery outcomes veto replay. */ }
+      if (decision !== "unsent") {
+        if (decision === "uncertain") uncertain++;
+        // Confirmation can retire it, but no later empty boundary can send it.
+        item.restartHold = true;
+        this.#sent.push(item);
+      } else if (this.#halted || this.#providerDead || this.#context?.signal?.aborted || !this.#context?.isIdle() ||
+        this.#context.hasPendingMessages?.() !== false || promptPending(this.#context) ||
+        (this.#context as { isSettling?: () => boolean }).isSettling?.() === true) {
+        this.#unverified.push(item);
+      } else {
+        // Keep handed on disk across the wake itself. The ordinary release path
+        // retains mode, trigger policy, provenance, limits and ownership checks.
+        this.#held.push(item);
+      }
     }
+    if (uncertain) this.#notify(`Holding ${uncertain} Main message(s) after restart: delivery is uncertain. Check the session and any effects before resending.`,
+      "warning", this.#context, "main-restart-hold");
     if (this.#readNativeCustody) this.#confirmNative();
     this.#trySave();
   }
@@ -1580,7 +1620,8 @@ export class MainAgentController implements FabricMainAgentTarget {
    * completion inboxes use). flushMs 0 keeps Pi's followUp queue, as before.
    */
   attachFollowUpDrain(context: ExtensionContext, flushMs: number, journal?: string, stallSeconds = 600,
-    inboxFence?: { owns(id: string): boolean; active(): boolean }, readNativeCustody?: NativeRecoveryCustodyReader): void {
+    inboxFence?: { owns(id: string): boolean; active(): boolean }, readNativeCustody?: NativeRecoveryCustodyReader,
+    startup = false): void {
     this.closeFollowUpDrain();
     if (!this.local) return;
     this.#stallS = stallSeconds;
@@ -1829,7 +1870,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (!(flushMs > 0) || typeof this.pi.on !== "function") {
       // Drain off: what an earlier drain journalled goes to Pi's own queue, under the same rule.
       // Each stays in the journal until the session holds it (review/astra F4 on pi-fabric#102).
-      this.#replay();
+      this.#replay(startup);
       this.#resumeProviderAfterAttach();
       this.#closed = true;                                 // holds nothing new
       if (typeof this.pi.on !== "function") return;        // the next start confirms from the session
@@ -1894,7 +1935,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#wakeWhenIdle();
     });
     on("agent_start", (_event, ctx) => { this.#context = ctx; this.#suspended = false; });
-    this.#replay();
+    this.#replay(startup);
     this.#resumeProviderAfterAttach();
     if (this.#held.length && context.isIdle()) this.#release(true);
   }

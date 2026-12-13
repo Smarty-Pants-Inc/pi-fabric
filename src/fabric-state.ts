@@ -292,7 +292,7 @@ export class FabricState {
     await this.#activate(context, true);
   }
 
-  async ensure(context: ExtensionContext): Promise<FabricLifecycleLease> {
+  async ensure(context: ExtensionContext, startup = false): Promise<FabricLifecycleLease> {
     this.#assertOpen();
     // Sample the lifecycle before the first await; only this call's own
     // bootstrap may advance it. bootstrap() claims its generation synchronously.
@@ -302,7 +302,7 @@ export class FabricState {
       generation = this.#generation;
       await booting;
     }
-    const runtime = await this.#activate(context, false);
+    const runtime = await this.#activate(context, false, startup);
     // smarty-dev#8881: an SDK dispose stales the ctx without session_shutdown or a generation bump;
     // the lease covers that ctx's freshness too.
     const lease: FabricLifecycleLease = {
@@ -329,6 +329,8 @@ export class FabricState {
     // peers can find and steer an idle session before it first uses Fabric.
     if (this.config.mesh.announce) return true;
     const meshRoot = this.#meshRoot(context);
+    // An existing local inbox needs its owner even when presence announcements are off.
+    if (fs.existsSync(path.join(meshRoot, "main-followups", `${encodeURIComponent(sessionId)}.json`))) return true;
     // Re-arm on session_start (smarty-dev#5962/#4313): a Main this process already published
     // keeps its presence across /reload and session replacement. Its old heartbeat retired with
     // the old ctx; waiting for first tool use let the lease lapse and the Main vanish silently.
@@ -645,11 +647,11 @@ export class FabricState {
     }
   }
 
-  async #activate(context: ExtensionContext, reinitialize: boolean): Promise<FabricRuntimeState> {
+  async #activate(context: ExtensionContext, reinitialize: boolean, startup = false): Promise<FabricRuntimeState> {
     if (this.#activation) {
       if (this.#activationGeneration === this.#generation) return this.#activation;
       await this.#activation.catch(() => undefined);
-      return this.#activate(context, reinitialize);
+      return this.#activate(context, reinitialize, startup);
     }
     if (this.#runtime?.initialized && !reinitialize) return this.#runtime;
     this.#assertOpen();
@@ -705,6 +707,7 @@ export class FabricState {
         // runtime installs it only after the predecessor's teardown: old sources never see
         // the successor ctx during session replacement (smarty-dev#5962).
         await candidate.initialize(context, config, {
+          startup,
           lifecycle: () => generation === this.#generation && !this.#shutDown && extensionContextLive(context),
         });
         assertCurrent();

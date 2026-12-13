@@ -78,9 +78,13 @@ describe("lazy compaction registration", () => {
     expect(loaded).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves threshold cancellation even when Pi is the selected engine", async () => {
-    const h = await harness({ getEngine: () => "pi", getThresholdTokens: () => 2000 });
-    expect(await h.emit("session_before_compact", compactEvent({ reason: "threshold" }))).toEqual({ cancel: true });
+  it.each([
+    { getThresholdTokens: () => 2000 },
+    { getThresholdContextRatio: () => 0.8 },
+  ])("marks premature threshold compaction even with the Pi engine (%#)", async (threshold) => {
+    const h = await harness({ getEngine: () => "pi", ...threshold });
+    expect(await h.emit("session_before_compact", compactEvent({ reason: "threshold" })))
+      .toStrictEqual({ cancel: true, decline: "threshold" });
     expect(await h.emit("session_before_compact", compactEvent({ reason: "manual" }))).toBeUndefined();
     expect(loaded).toHaveBeenCalledTimes(1);
   });
@@ -91,7 +95,7 @@ describe("lazy compaction registration", () => {
     const operation = new AbortController();
     if (aborted) operation.abort();
     const event = compactEvent({ reason: "threshold", signal: operation.signal });
-    expect(await h.emit("session_before_compact", event)).toEqual({ cancel: true });
+    expect(await h.emit("session_before_compact", event)).toEqual({ cancel: true, decline: "threshold" });
     const other = await harness();
     expect(takeCompactionDecline(other.pi)).toBeUndefined();
     expect(takeCompactionDecline(h.pi)).toEqual({ reason: "threshold", signal: operation.signal });
@@ -107,6 +111,23 @@ describe("lazy compaction registration", () => {
     const operation = new AbortController();
     expect(await h.emit("session_before_compact", compactEvent({ reason: "manual", signal: operation.signal, ...extra }))).toEqual({ cancel: true });
     expect(takeCompactionDecline(h.pi)).toEqual({ reason: "manual", signal: operation.signal });
+  });
+
+  it.each([
+    { cause: "nothing to compact", extra: { branchEntries: [] } },
+    { cause: "no raw source", extra: { branchEntries: [{ ...entries[0], message: { role: "assistant", content: [] } }] } },
+    { cause: "invalid instructions", extra: { customInstructions: "__pi_fabric_compact_request_v1__:not-json" } },
+    { cause: "summary cannot fit", extra: { preparation: { tokensBefore: 100 } } },
+    { cause: "reserve breached below threshold", threshold: 99_000, extra: { branchEntries: [], preparation: { tokensBefore: 95_000 } } },
+  ])("leaves a threshold request unmarked on rejection: $cause", async ({ threshold = 100, extra }) => {
+    const h = await harness({
+      getEngine: () => "fabric",
+      getTargetContextRatio: () => 0.65,
+      getThresholdTokens: () => threshold,
+      getOutputReserveTokens: () => 10_000,
+    });
+    const event = compactEvent({ reason: "threshold", ...extra });
+    expect(await h.emit("session_before_compact", event)).toStrictEqual({ cancel: true });
   });
 
   it("does not manufacture decline provenance for delegated or successful compaction", async () => {

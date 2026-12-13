@@ -1112,9 +1112,13 @@ export const handleFabricBeforeCompact = (
     // Both lazy and synchronous registration carry the same runtime identity. Pi stops
     // dispatch at a veto, so Main needs this operation signal to distinguish a benign
     // decline from an owner cancellation without eagerly importing this engine.
-    const decline = (event: SessionBeforeCompactEvent): { cancel: true } => {
+    // Only a premature threshold request is safe for Pi to treat as a deferral.
+    const decline = (
+      event: SessionBeforeCompactEvent,
+      marker?: "threshold",
+    ): SessionBeforeCompactResult & { decline?: "threshold" } => {
       if (pi) recordCompactionDecline(pi, event);
-      return { cancel: true };
+      return marker ? { cancel: true, decline: marker } : { cancel: true };
     };
     if (event.customInstructions === "__pi_vcc__") {
       options.onYield?.();
@@ -1140,7 +1144,7 @@ export const handleFabricBeforeCompact = (
       && typeof thresholdTokens === "number"
       && preparation.tokensBefore < thresholdTokens
     ) {
-      return decline(event);
+      return decline(event, "threshold");
     }
     const threshold = modelKey === undefined || typeof thresholdTokens === "number"
       ? undefined
@@ -1152,7 +1156,7 @@ export const handleFabricBeforeCompact = (
       && typeof contextWindow === "number"
       && preparation.tokensBefore / contextWindow < threshold
     ) {
-      return decline(event);
+      return decline(event, "threshold");
     }
     if (options.getEngine() !== "fabric") return;
     const targetContextRatio = options.getTargetContextRatio?.();

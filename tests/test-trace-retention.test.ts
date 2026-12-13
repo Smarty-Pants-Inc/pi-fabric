@@ -15,6 +15,7 @@ it.each([
   "peer.delivered", "peer.json.delivered", "main-followups/peer.json", "main-followups/journal.json.delivered",
   "main-followups/routes/peer.json", "main-followups/successors/peer.json", "main-followups/rotations/peer.json.tmp",
   "main-restart.json", "main-delivery.json", "follow-ups/peer.json", "terminal-notices/peer.json",
+  "main-followups/peer", "main-followups/routes/peer", "main-delivery/peer", "main-delivery/routes/peer",
 ])(
   "keeps the original tree around a torn %s through each teardown removal API", name => onTestFinished(async () => {
     const root = scratch();
@@ -151,8 +152,8 @@ it("does not clear the active journal if its original inode cannot be retained",
   const linking = vi.spyOn(fs, "linkSync").mockImplementationOnce(() => { throw new Error("no hard links"); });
   try { expect(() => rmSync(journal, { force: true })).toThrow(/cannot retain/); }
   finally { linking.mockRestore(); }
-  // A later cleanup in this same attempt must not get a second chance to clear it.
-  rmSync(journal, { force: true });
+  // A later live call must neither clear it nor silently claim that it did.
+  expect(() => rmSync(journal, { force: true })).toThrow(/prior guard refusal/);
   expect(fs.readFileSync(journal, "utf8")).toBe("pending");
 });
 
@@ -283,7 +284,7 @@ it.each(["copy", "mismatch", "volatile", "collision"])("verifies a create-only f
       expect(fs.readFileSync(saved)).toEqual(sentinel);
     } else {
       await expect(rm(root, cleanup)).rejects.toThrow(/Refusing recursive cleanup/);
-      rmSync(root, cleanup);
+      await expect(rm(root, cleanup)).rejects.toThrow(/prior guard refusal/);
       expect(fs.readFileSync(file).subarray(0, sentinel.length)).toEqual(sentinel);
       if (mode === "collision") expect(fs.readFileSync(saved, "utf8")).toBe("existing");
     }

@@ -10,7 +10,8 @@ export function isTestTrace(path: string): boolean {
   const name = basename(path);
   // A delivery index can outlive the journal and need not have a JSON suffix.
   if (/\.(?:jsonl|delivered)(?:\.|~|$)/i.test(name)) return true;
-  if (!/\.json/i.test(name)) return false;
+  // Main mailbox keys can also be opaque, including extensionless names.
+  if (!/\.json/i.test(name)) return dirname(path).split(sep).some(part => /^main-(?:followups|delivery)$/i.test(part));
   // Match the journal prefix, not SQLite's -journal suffix or arbitrary JSON metadata.
   if (/^(?:main-)?journal/i.test(name) || /(?:^|-)followups\.json/i.test(name)
     || /^main-(?:restart|delivery)\.json/i.test(name)) return true;

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { isMainThread } from "node:worker_threads";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // One trace per real Vitest invocation: a recognized sibling must not mask a lost file.
 const cases = {
@@ -37,6 +37,39 @@ if (mode) {
     fs.writeFileSync(join(base, "after-all"), "");
   });
 } else {
+  const retire = () => {
+    const root = fs.mkdtempSync(join(tmpdir(), "scope-"));
+    const file = join(root, "session.jsonl");
+    fs.writeFileSync(file, "");
+    const { dev, ino } = fs.lstatSync(file, { bigint: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    if (fs.existsSync(root)) return false;
+    const pinned = fs.readdirSync(tmpdir()).some(name => {
+      if (!name.startsWith("kept-")) return false;
+      const entry = fs.lstatSync(join(tmpdir(), name, basename(root), basename(file)), { bigint: true, throwIfNoEntry: false });
+      return entry?.dev === dev && entry.ino === ino;
+    });
+    if (!pinned) throw new Error("Live removal lost the original inode");
+    return true;
+  };
+  const collection = retire();
+  // This callback is registered at module scope but runs during the test.
+  let resume!: () => void;
+  const continuation = new Promise<void>(resolve => { resume = resolve; }).then(retire);
+  let setup: boolean;
+  beforeAll(() => { setup = retire(); });
+  describe("live fixture setup", () => {
+    let nested: boolean;
+    beforeAll(() => { nested = retire(); });
+    afterAll(() => { expect(retire()).toBe(false); });
+    it("does not report a successful live removal while leaving a tree behind", async () => {
+      resume();
+      expect({ collection, setup, nested, continuation: await continuation, body: retire() }).toEqual({
+        collection: true, setup: true, nested: true, continuation: true, body: true,
+      });
+    });
+  });
+
   it.each(Object.keys(cases))("retains the original path after Vitest %s and teardown", scenario => {
     const base = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "trace-probe-")));
     const result = spawnSync("bunx", ["vitest", "run", "tests/test-trace-lifecycle.test.ts"], {

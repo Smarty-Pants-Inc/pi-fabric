@@ -29,8 +29,8 @@ const workerSource = `
     fs.linkSync = () => { throw new Error('unavailable'); };
     require('node:assert/strict').throws(() => fs.rmSync(root, options), /cannot retain/);
     fs.linkSync = link;
-  }
-  if (mode === 'cleanup' || mode === 'partial') process.once('exit', () => fs.rmSync(root, options));
+    require('node:assert/strict').throws(() => fs.rmSync(root, options), /prior guard refusal/);
+  } else if (mode === 'cleanup' || mode === 'partial') process.once('exit', () => fs.rmSync(root, options));
   else fs.rmSync(root, options);
 `;
 

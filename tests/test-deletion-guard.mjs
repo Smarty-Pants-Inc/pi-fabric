@@ -129,14 +129,14 @@ function install() {
   const report = hostedOnly("outside-temp deletion reporting");
   // Plain Node children have one lifetime. Vitest supplies a separate scope
   // for each attempt so one refusal cannot change another test's behavior.
-  const child = { refused: false, cleanup: false };
+  const child = { refused: undefined, cleanup: false };
   const state = { report, root: pinRoot(), count: 0, traceScope: () => child };
   process.prependOnceListener("exit", () => {
     child.cleanup = true;
     state.traceScope = () => child;
   });
   const refuse = error => {
-    state.traceScope().refused = true;
+    state.traceScope().refused ??= error;
     return error;
   };
 
@@ -196,7 +196,10 @@ function install() {
       if (recursive && !refused && !cleanup) {
         pinTraceTree(state.root, target);
       } else if (keepName || recursive) {
-        if (keepTraceTree(target)) return kept;
+        if (keepTraceTree(target)) {
+          if (!cleanup) throw new Error(`Refusing ${operation} after a prior guard refusal`, { cause: refused });
+          return kept;
+        }
       } else {
         pinTraceVersion(state.root, target);
       }

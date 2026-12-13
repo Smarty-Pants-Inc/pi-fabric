@@ -1,20 +1,29 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { aroundEach, beforeAll } from "vitest";
+import { aroundAll, aroundEach, type RunnerTestSuite } from "vitest";
 
-// Only a running test needs to retire a live journal. Vitest sets the result
-// before afterEach, and afterAll runs outside the attempt. Keep concurrent
-// attempts separate. The fleet setup is also used by plain Node without Vitest.
-type TraceScope = { refused: boolean; readonly cleanup: boolean };
-const attempt = new AsyncLocalStorage<TraceScope>();
-aroundEach((run, { task }) => attempt.run({
-  refused: false,
+type TraceScope = { refused?: Error; readonly cleanup: boolean };
+const scope = new AsyncLocalStorage<TraceScope>();
+
+// Vitest sets the result before afterEach. Keep concurrent attempts and retries separate.
+aroundEach((run, { task }) => scope.run({
   get cleanup() { return task.result?.state !== "run"; },
 }, run));
 
-beforeAll(() => {
-  // Both setup files have finished by now, regardless of their import order.
+// File hooks wrap nested suites too. Their beforeAll hooks are live, but afterAll
+// and the cleanup callbacks returned by beforeAll must keep the original names.
+function settingUp(suite: Readonly<RunnerTestSuite>): boolean {
+  if (suite.result?.state !== "run" || suite.result.hooks?.afterAll) return false;
+  return suite.result.hooks?.beforeAll === "run" || suite.tasks.some(task => task.type === "suite" && settingUp(task));
+}
+
+aroundAll(async (run, {}, file) => {
   const key = Symbol.for("pi-fabric.test-deletion-guard");
   const guard = (process as typeof process & { [key]?: { traceScope: () => TraceScope } })[key];
   if (!guard) throw new Error("Missing test deletion guard");
-  guard.traceScope = () => attempt.getStore() ?? { refused: false, cleanup: true };
+  // A loop started during collection has no suite store. Keep the worker's live
+  // scope for those callbacks, rather than treating absence of a test as teardown.
+  const workerScope = guard.traceScope;
+  guard.traceScope = () => scope.getStore() ?? workerScope();
+  try { await scope.run({ get cleanup() { return !settingUp(file); } }, run); }
+  finally { guard.traceScope = workerScope; }
 });

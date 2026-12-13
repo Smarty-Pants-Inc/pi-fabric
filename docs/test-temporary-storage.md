@@ -24,18 +24,20 @@ recursive removal. They leave a trace-bearing tree in place (`TEST_TRACE_KEPT`),
 files and their siblings. They do not follow symlinks into other trees. If inspection fails, removal is refused.
 A single session, journal, or `.delivered` index is enough, even without its companion files.
 The check includes nested Main records such as routes, successors and rotations under `main-followups`.
+Names under `main-followups` and `main-delivery` need not have a file extension.
 
 During a running test, Main can replace or clear its active journal. The guard pins the old
 revision before replacement or single-file removal. This includes `rm` with `recursive: true`
 on a regular file, such as a memory cache. After a refusal in that attempt, and during teardown
-and Node exit, even single-file `rm` and `unlink` leave traces at their original paths. A refusal
-does not affect a concurrent test or retry. `tests/test-trace-lifecycle.test.ts` checks those paths
+and Node exit, even single-file `rm` and `unlink` leave traces at their original paths. A live
+removal blocked by a prior refusal returns an error, not success. A refusal does not affect a
+concurrent test or retry. `tests/test-trace-lifecycle.test.ts` checks those paths
 after separate `bunx vitest run` commands pass, fail, hit the guard or lose a worker.
 
 ### Live removals
 
-During a test body or a running Node child, recursive `rm` and `rmdir` inside private scratch
-have their native effect. The guard pins every trace before delegating, including when product
+During module collection, `beforeAll`, a test body or a running Node child, recursive `rm` and
+`rmdir` inside private scratch have their native effect. The guard pins every trace before delegating, including when product
 code removes a cost ledger or a probe retires a large task tree. No opt-in is needed. The caller
 must join its writers first. A second walk checks for changed, new or missing traces. Uncertain
 inspection, a collision or failed verification stops the operation before native removal.
@@ -49,7 +51,8 @@ tree removal. Distinct live inodes must stay independent even when their bytes c
 On filesystems without hard links the guard requires a create-exclusive copy with identical bytes
 and an unchanged source. Identical copies share a content-addressed file only after a full byte
 comparison. The `.pins` file records source and retained names, identities and lengths,
-never payloads. These archives are evidence, not a cache to sweep. `tests/test-trace-workers.test.ts`
+never payloads. The `.links.jsonl` file records link targets as metadata without following them or
+creating links in the archive. These archives are evidence, not a cache to sweep. `tests/test-trace-workers.test.ts`
 and `tests/test-trace-retention.test.ts` cover native removals and teardown separately.
 
 Node children inherit the guard through `NODE_OPTIONS`. Worker threads, including CommonJS eval

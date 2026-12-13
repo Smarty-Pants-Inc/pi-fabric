@@ -40,10 +40,20 @@ type Details = { id: string; items?: Array<{ id: string }> };
 const ids = (details: Details): string[] => (details.items ?? [details]).map(item => item.id);
 type JournalItem = { id: string; handed?: boolean };
 
+// Main rewrites its journal atomically, which the suite's deletion guard allows only in
+// private temp. Keep the journal there while the case runs, then write a copy beside the
+// kept Pi session (create-only, never replacing a file) before the private directory is removed.
+const keepJournal = (root: string, traces: string) => {
+  for (const name of fs.readdirSync(root)) {
+    if (name.startsWith("followups.json")) fs.writeFileSync(path.join(traces, name), fs.readFileSync(path.join(root, name)), { flag: "wx" });
+  }
+};
+
 const setup = async (flushMs: number, nativeRetries?: number) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-backoff-real-pi-"));
   const journal = path.join(root, "followups.json");
-  const manager = SessionManager.create(root, createKeptTraceDirectory("main-backoff-real-pi"));
+  const traces = createKeptTraceDirectory("main-backoff-real-pi");
+  const manager = SessionManager.create(root, traces);
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
@@ -182,6 +192,7 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
       } finally {
         vi.useRealTimers();
         session.dispose();
+        keepJournal(root, traces);
         // Only the private directory made by this fixture is removed.
         fs.rmSync(root, { recursive: true, force: true });
       }
@@ -198,7 +209,8 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
     const useWallClock = wallClock && !rateLimit;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-connection-real-pi-"));
     const agentDir = path.join(root, "agent");
-    const manager = SessionManager.create(root, createKeptTraceDirectory("main-connection-real-pi"));
+    const traces = createKeptTraceDirectory("main-connection-real-pi");
+    const manager = SessionManager.create(root, traces);
     const request = gate(), failed = gate(), recovered = gate();
     const errors: string[] = [];
     const handoffs: Array<{ at: number; ids: string[] }> = [];
@@ -329,6 +341,7 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
       session.dispose();
       server.closeAllConnections();
       await closeServer();
+      keepJournal(root, traces);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, wallClock ? 70_000 : 15_000);

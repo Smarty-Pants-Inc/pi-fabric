@@ -54,6 +54,41 @@ it.each(["sync", "promise", "callback"])("pins the original inode and delegates 
   expect(fs.readFileSync(retained[0]!, "utf8")).toBe("sentinel");
 });
 
+it("records a trace-named link without traversing it when retiring a routed run", () => {
+  const root = scratch();
+  const runs = join(root, "pi-fabric-runs-closed");
+  const link = join(runs, "link", "route-session.jsonl");
+  const file = join(runs, "live", "route-session.jsonl");
+  fs.mkdirSync(dirname(link), { recursive: true });
+  fs.mkdirSync(dirname(file));
+  fs.writeFileSync(file, "");
+  const { dev, ino } = fs.lstatSync(file, { bigint: true });
+  if (process.platform === "win32") fs.symlinkSync(dirname(file), link, "junction");
+  else fs.symlinkSync("../live/route-session.jsonl", link);
+  const target = fs.readlinkSync(link);
+  rmSync(root, cleanup);
+  expect(fs.existsSync(root)).toBe(false);
+  const sourceName = join(basename(root), "pi-fabric-runs-closed", "link", "route-session.jsonl");
+  const archives = fs.readdirSync(tmpdir()).filter(name => name.startsWith("kept-"))
+    .map(name => join(tmpdir(), name)).filter(dir => fs.existsSync(join(dir, basename(root))));
+  expect(archives).toHaveLength(1);
+  const kept = archives[0]!;
+  expect(fs.lstatSync(join(kept, sourceName), { throwIfNoEntry: false })).toBeUndefined();
+  expect(fs.lstatSync(join(kept, basename(root), "pi-fabric-runs-closed", "live", basename(file)), { bigint: true })).toMatchObject({ dev, ino });
+  const links = fs.readFileSync(join(kept, ".links.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  expect(links).toContainEqual(expect.objectContaining({ sourceName, target }));
+});
+
+it("refuses cleanup when a trace link cannot be read", () => {
+  const root = scratch();
+  const link = join(root, "route-session.jsonl");
+  fs.symlinkSync(scratch(), link, process.platform === "win32" ? "junction" : "dir");
+  const read = vi.spyOn(fs, "readlinkSync").mockImplementationOnce(() => { throw new Error("unreadable link"); });
+  try { expect(() => rmSync(root, cleanup)).toThrow(/cannot retain/); }
+  finally { read.mockRestore(); }
+  expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+});
+
 it("cleans database sidecars and unrelated JSON files without retaining them as traces", () => {
   const root = scratch();
   for (const name of ["state.db", "state.db-journal", "state.db-wal", "state.db-shm", "state.json-journal",

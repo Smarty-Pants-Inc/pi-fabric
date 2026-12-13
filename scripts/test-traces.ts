@@ -27,8 +27,8 @@ const listDirectory = fs.readdirSync;
 const inspect = fs.lstatSync;
 function* traceFiles(path: string): Generator<string> {
   const entry = inspect(path, { throwIfNoEntry: false });
-  if (!entry || entry.isSymbolicLink()) return;
-  if (!entry.isDirectory()) {
+  if (!entry) return;
+  if (entry.isSymbolicLink() || !entry.isDirectory()) {
     if (isTestTrace(path)) yield path;
     return;
   }
@@ -59,7 +59,8 @@ export function keepTraceTree(path: string): boolean {
 }
 
 const stat = (path: string) => inspect(path, { bigint: true });
-const unchanged = (before: fs.BigIntStats, after: fs.BigIntStats) => after.isFile()
+const unchanged = (before: fs.BigIntStats, after: fs.BigIntStats) =>
+  (before.isSymbolicLink() ? after.isSymbolicLink() : after.isFile())
   && before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.mtimeNs === after.mtimeNs;
 
 // One private archive per guard realm, outside every removable fixture.
@@ -79,10 +80,23 @@ function archiveFor(root: string): string {
 
 function retainFile(root: string, file: string, links?: Map<string, string>): fs.BigIntStats {
   const before = stat(file);
-  if (!before.isFile()) throw new Error(`Not a regular trace: ${file}`);
   const kept = archiveFor(root);
   const sourceName = relative(root, file);
   if (file.startsWith(kept + sep)) throw new Error("Cannot remove retained evidence");
+  if (before.isSymbolicLink()) {
+    // Record a symlink or Windows junction as inert metadata, never as a traversable
+    // archive path. A trace at the target is pinned only under its own name.
+    const raw = fs.readlinkSync(file, { encoding: "buffer" });
+    const target = raw.toString("utf8");
+    const after = stat(file);
+    if (!unchanged(before, after) || before.ctimeNs !== after.ctimeNs) throw new Error(`Changed trace link: ${file}`);
+    fs.appendFileSync(join(kept, ".links.jsonl"), JSON.stringify({ sourceName,
+      sourceDev: String(before.dev), sourceIno: String(before.ino),
+      ...(Buffer.from(target).equals(raw) ? { target } : { targetBase64: raw.toString("base64") }),
+    }) + "\n", { mode: 0o600 });
+    return after;
+  }
+  if (!before.isFile()) throw new Error(`Not a regular trace: ${file}`);
   const identity = `${before.dev}-${before.ino}`;
   // Creating a second link for an alias would itself change the first pin's
   // ctime during the walk. Record both names against the same verified link.
@@ -163,8 +177,8 @@ export function pinTraceTree(root: string, path: string): void {
 export function pinTraceVersion(root: string, path: string): void {
   if (!isTestTrace(path)) return;
   try {
-    if (!inspect(path, { throwIfNoEntry: false })?.isFile()) return;
-    retainFile(root, path);
+    const entry = inspect(path, { throwIfNoEntry: false });
+    if (entry?.isFile() || entry?.isSymbolicLink()) retainFile(root, path);
   } catch (cause) {
     throw new Error(`Refusing to remove or replace test trace: cannot retain ${path}`, { cause });
   }

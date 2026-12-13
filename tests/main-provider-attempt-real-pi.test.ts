@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
@@ -9,7 +8,14 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { MainAgentController } from "../src/main-agent.js";
 import { registerMainProviderRecovery } from "../src/main-provider-recovery.js";
-import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
+import { keptMainRoot } from "./kept-main-setup.js";
+
+const mainFixture = (prefix: string) => {
+  const root = fs.mkdtempSync(path.join(keptMainRoot, `${prefix}-`));
+  const agentDir = path.join(root, "agent");
+  fs.mkdirSync(agentDir);
+  return { root, agentDir, journal: path.join(root, "followups.json"), traces: path.join(root, "sessions") };
+};
 
 const from = { id: "session:peer", name: "peer", kind: "main" as const };
 const gate = () => {
@@ -22,9 +28,8 @@ const gate = () => {
 // Only the provider is scripted: the extension runtime, queue and settlement are Pi's.
 describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flushMs => {
   it("delivers the first peer request once when two followUps overlap final settlement", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-overlap-"));
-    const agentDir = path.join(root, "agent");
-    const manager = SessionManager.create(root, createKeptTraceDirectory("main-provider-overlap"));
+    const { root, agentDir, journal, traces } = mainFixture("main-provider-overlap");
+    const manager = SessionManager.create(root, traces);
     const faux = fauxProvider();
     const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
     modelRuntime.registerNativeProvider(faux.provider);
@@ -46,7 +51,7 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         pi.on("session_start", (_event, context) => {
           ctx = context;
           main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, manager.getSessionId());
-          main.attachFollowUpDrain(ctx, flushMs, path.join(root, "followups.json"));
+          main.attachFollowUpDrain(ctx, flushMs, journal);
           // Run after Main has recorded the failure, but before Pi runs deferred sends.
           pi.on("agent_settled", async () => { settling.resolve(); await release.promise; });
         });
@@ -97,15 +102,11 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
       main?.closeFollowUpDrain();
       await session.abort();
       session.dispose();
-      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
   it("keeps direct nextTurn messages out of peer runs across a cold reopen, then delivers them once in order", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-next-turn-"));
-    const agentDir = path.join(root, "agent");
-    const journal = path.join(root, "followups.json");
-    const traces = createKeptTraceDirectory("main-next-turn");
+    const { root, agentDir, journal, traces } = mainFixture("main-next-turn");
     const errors: string[] = [];
     const run = async (manager: SessionManager, reopened: boolean) => {
       const faux = fauxProvider();
@@ -164,6 +165,10 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
     };
     const manager = SessionManager.create(root, traces);
     await run(manager, false);
+    // Main retires the live journal on confirmation. Preserve the exact cold-reopen input.
+    const before = path.join(root, "before-reopen");
+    fs.mkdirSync(before);
+    fs.copyFileSync(journal, path.join(before, "followups.json"), fs.constants.COPYFILE_EXCL);
     const file = manager.getSessionFile()!;
     await run(SessionManager.open(file, traces), true);
     const entries = SessionManager.open(file, traces).getEntries();
@@ -173,10 +178,8 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
 
   it.each(["success", "abort", "refusal", "retryable:false", "pre-start rejection", "pre-start rejection with queued context"] as const)(
     "accepts the next followUp exactly once after %s", async ending => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-attempt-"));
-      const agentDir = path.join(root, "agent");
-      const journal = path.join(root, "followups.json");
-      const manager = SessionManager.create(root, createKeptTraceDirectory("main-provider-attempt"));
+      const { root, agentDir, journal, traces } = mainFixture("main-provider-attempt");
+      const manager = SessionManager.create(root, traces);
       const faux = fauxProvider();
       const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
       modelRuntime.registerNativeProvider(faux.provider);
@@ -375,7 +378,6 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         vi.useRealTimers();
         await session.abort();
         session.dispose();
-        fs.rmSync(root, { recursive: true, force: true });
       }
     },
   );

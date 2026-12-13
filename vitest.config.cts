@@ -73,6 +73,8 @@ const policyConstants = (name: string) => ({
   __FABRIC_HOST_POLICY_PATH__: JSON.stringify(join(temp.TMPDIR, `host-policy-${name}`, "fabric-policy.json")),
 });
 
+const keptMainSuites = ["tests/main-provider-attempt-real-pi.test.ts", "tests/main-provenance.test.ts"];
+
 const sharedTests = {
   environment: "node",
   env: { ...temp, ...fleet },
@@ -104,9 +106,18 @@ module.exports = {
       {
         cacheDir,
         define: policyConstants("missing"),
-        test: { ...sharedTests, name: "default", exclude: [...excludedSuites,
+        test: { ...sharedTests, name: "default", exclude: [...excludedSuites, ...keptMainSuites,
           "tests/session-entry-retention.test.ts", "tests/host-policy.test.ts",
           "tests/process-slice-scope-e2e.test.ts"] },
+      },
+      {
+        cacheDir,
+        define: policyConstants("missing"),
+        test: {
+          ...sharedTests, name: "kept-main", include: keptMainSuites,
+          setupFiles: ["./tests/kept-main-setup.ts", ...sharedTests.setupFiles],
+          sequence: { setupFiles: "list" },
+        },
       },
       {
         cacheDir,

@@ -54,9 +54,25 @@ placement retries, backoff, subsequent pending requests and post-create leader r
 `MeshStateNatsUnavailableError` (`FABRIC_MESH_STATE_NATS_UNAVAILABLE`, `reason: "placement-unavailable"`,
 `natsErrCode: 10005`), with the original sanitized cause. Other API/configuration/permission errors do not gain retries;
 the existing bounded transport-election/lost-ack handling is unchanged. Restore the peers, then retry the operation.
-- **A lost ack:** the CAS stored the batch, if at all, at exactly its base sequence plus 1. After a retry fails the
-CAS, the backend reads that one message and compares the batch id, so the batch is never run twice. If a purge
-removed that message meanwhile, the outcome is unknown (`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`), never a rerun.
+- **Write confirmation:** the projector must apply the exact encoded batch (ID, CAS base and all changes) at
+`base + 1`. The original budget bounds waiting, not the validity of a result already observed. At the deadline
+use the last exact projection, with no extra wait or send. Even a duplicate ACK alone does not prove content. The existing
+lost-ACK retries reuse the same ID and bytes. JetStream `10158` stops sending and waits only for projection;
+a CAS refusal after a lost ACK also checks the stored message at that slot. Only an unambiguous first-attempt
+CAS refusal permits a fresh plan. A conflict after a lost ACK, missing proof, wrong slot, late delivery or
+cancellation after sending (`writeSignal` on the store or `signal` on the write) means
+`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`, **not** a retryable lock timeout. The batch can still land. No
+commit callbacks run for an uncertain write; reconcile durable state before taking any further action. In
+particular, a pending state proposal isn't a rejection.
+- **Interrupted writes with local custody:** before a workspace publish or state-chosen resident route, record
+its stream, creation time, epoch, slot and digest of the complete encoded batch. Recovery reads that slot, even
+if a later writer changed the key. A vacant slot alone is not a refusal: recovery competes for **that slot only**
+with an empty CAS batch, then reads back the winner. It never republishes the interrupted operation. Missing
+history after compaction, an unavailable stream or a mismatched incarnation leaves the obligation pending.
+Schema startup marks the retained `confirming` journal `committed` or `rolled_back`; a changed workspace is
+quarantined rather than overwritten. Older journals without slot evidence still require a matching committed
+workspace. The resident outbox holds the same delivery ID until resolution. Only a confirmed non-application
+allows fallback to the original root. Replay and handoff use the same mailbox key, including consumed tombstones.
 - **Bounded replay:** every `snapshotEvery` messages (default 10 000; `compact()` on demand) a writer publishes a
 snapshot of the model, in chunks on the batch subject and one end record on `<stream>.snapshot`, as one CAS chain right
 after the model's sequence. It then purges the stream below the first chunk. Any commit inside the chain abandons the
@@ -78,6 +94,16 @@ sequence and loops (3 times), then the backend fails closed (`FABRIC_MESH_STATE_
 cross-writer write fence, the migration flag and the conformance suite against a real server are phase 2. fabric-v2 plugs in by setting `STATE_BACKEND_FACTORIES.nats`
 to `{ unavailable?, create }`, where `create` returns a `StateBackend`. Its `unavailable` must
 also refuse (throw), never return a reason, for the same reason.
+
+### Publish-outcome conformance
+
+**CI prerequisite (#2205):** before running this suite in `.github/workflows/test.yml`, the NATS step needs a
+private, retained `FABRIC_TEST_TRACE_DIR` outside disposable job and Vitest temp storage. Do not clean it up or
+publish its contents. The `nats-publish` Vitest project creates a private directory there before installing the
+normal deletion guard; mesh logs and transaction journals stay there from creation, including failed runs.
+Run `bunx vitest run --retry=0 tests/state-backend-nats-publish-outcomes.test.ts` against both pinned 2.14.7
+profiles (`NATS_STATE_PROFILE=single` and `cluster`, with `NATS_SERVER_REQUIRED=1`, `NATS_SERVER_URL` and
+`NATS_MONITOR_URL` set). Only the test's owned child writer is killed; workspace edits use non-trace sentinels.
 
 ### Initial ordered-consumer creation (smarty-dev#12900)
 

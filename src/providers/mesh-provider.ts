@@ -606,6 +606,7 @@ export class MeshProvider implements FabricProvider {
         if (key.startsWith("factory/review-slots/v1/")) slotAdmissionFor(this.store).guardClaimMutation(key);
         return this.store.put({
           key,
+          ...(context.signal && { signal: context.signal }),
           value: args.value,
           identity: this.identity,
           ...(typeof args.ifVersion === "number" ? { ifVersion: args.ifVersion } : {}),
@@ -617,6 +618,7 @@ export class MeshProvider implements FabricProvider {
         if (key.startsWith("factory/review-slots/v1/")) slotAdmissionFor(this.store).guardClaimMutation(key);
         return this.store.delete({
           key,
+          ...(context.signal && { signal: context.signal }),
           ...(typeof args.ifVersion === "number" ? { ifVersion: args.ifVersion } : {}),
         });
       }

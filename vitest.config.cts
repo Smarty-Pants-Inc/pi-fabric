@@ -65,6 +65,7 @@ const realBrokerNatsSuites = [
   "tests/state-backend-nats-pull-recovery.test.ts",
   "tests/nats-auth-server.test.ts",
 ];
+const publishOutcomes = "tests/state-backend-nats-publish-outcomes.test.ts";
 const excludedSuites = [...localRealDeleteSuites,
   ...(process.env.FABRIC_TEST_SKIP_NATS === "1" ? realBrokerNatsSuites : [])];
 
@@ -108,8 +109,15 @@ module.exports = {
         define: policyConstants("missing"),
         test: { ...sharedTests, name: "default", exclude: [...excludedSuites, ...keptMainSuites,
           "tests/session-entry-retention.test.ts", "tests/host-policy.test.ts",
-          "tests/process-slice-scope-e2e.test.ts"] },
+          "tests/process-slice-scope-e2e.test.ts", publishOutcomes] },
       },
+      // This real-broker project must pin the guard to its kept root before any suite or child runs.
+      ...(process.env.FABRIC_TEST_SKIP_NATS === "1" ? [] : [{
+        cacheDir,
+        define: policyConstants("missing"),
+        test: { ...sharedTests, name: "nats-publish", include: [publishOutcomes],
+          setupFiles: ["./tests/nats-publish-setup.ts"] },
+      }]),
       {
         cacheDir,
         define: policyConstants("missing"),

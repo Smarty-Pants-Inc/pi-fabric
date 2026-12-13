@@ -1184,8 +1184,12 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
     const compacting = session.compact().catch(() => undefined);   // the cancel rejects
     await waitFor(() => releaseCompaction !== undefined);
     expect(session.isIdle).toBe(false);
-    const send = () => expect(main!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" }, message: "during compaction", delivery: "followUp" }))
-      .toMatchObject({ pendingFollowUps: 1 });
+    let messageId: string | undefined;
+    const send = () => {
+      const result = main!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" }, message: "during compaction", delivery: "followUp" });
+      expect(result).toMatchObject({ pendingFollowUps: 1 });
+      messageId = result.messageId;
+    };
     if (!arriveLate) send();
     if (cancel) session.abortCompaction();
     releaseCompaction!();
@@ -1209,16 +1213,24 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
     await waitFor(() => session.isIdle);
     const delivered = session.messages.filter((message) => message.role === "custom" && (message as { customType?: string }).customType === "pi-fabric-agent-message");
     releaseFailure?.();
+    if (cancel || cancelInCompletion) {
+      // A revoked Pi hook cannot append. A fresh owner turn is the first
+      // authorized boundary: require the original occurrence there, once.
+      expect(agentStarts).toBe(startsBefore);
+      expect(faux.state.callCount).toBe(callsBefore);
+      expect(main!.queueDepth().pendingFollowUps + delivered.length).toBe(1);
+      await session.prompt("owner resumes after cancellation");
+      expect(agentStarts).toBe(startsBefore + 1);
+      await session.waitForIdle();
+      const retained = session.messages.filter(item => item.role === "custom" && item.customType === "pi-fabric-agent-message");
+      expect(retained).toMatchObject([{ details: { id: messageId, triggerTurn: false } }]);
+      expect(main!.queueDepth().pendingFollowUps).toBe(0);
+    }
     return { newRuns: agentStarts - startsBefore, newRequests: faux.state.callCount - callsBefore, delivered, main: main! };
   };
 
   it("keeps the followUp for the next run, without a new run, when the user cancels the compaction", async () => {
-    const { newRuns, newRequests, delivered, main } = await run(true);
-    expect(newRuns).toBe(0);
-    expect(newRequests).toBe(0);
-    expect(delivered).toHaveLength(1);
-    expect((delivered[0] as { details?: { triggerTurn?: boolean } }).details?.triggerTurn).toBe(false);
-    expect(main.queueDepth().pendingFollowUps).toBe(0);
+    await run(true);
   });
 
   it("after a completed compaction whose other handler is slow, the followUp still wakes Main once", async () => {
@@ -1237,13 +1249,7 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
   });
 
   it("a cancel while a completion handler runs starts no run, even with a slow failure handler", async () => {
-    const { newRuns, newRequests, delivered, main } = await run(false, true, false, true);
-    expect(newRuns).toBe(0);
-    expect(newRequests).toBe(0);
-    // Retained: held for the next run (Pi 0.87.0 completes it anyway), or appended without a run.
-    const appended = delivered.filter((message) => (message as { details?: { triggerTurn?: boolean } }).details?.triggerTurn === false);
-    expect(main.queueDepth().pendingFollowUps + appended.length).toBe(1);
-    expect(delivered.length).toBe(appended.length);
+    await run(false, true, false, true);
   });
 
   it("counterexample: after a completed compaction the followUp wakes Main", async () => {

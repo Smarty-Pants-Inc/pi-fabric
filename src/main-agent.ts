@@ -1786,7 +1786,13 @@ export class MainAgentController implements FabricMainAgentTarget {
       // Unsuccessful boundaries never wake their queued replay, even for a benign rejection.
       // Later peer deliveries retain permission after a veto; errors await recovery,
       // but only a real owner stop survives reload.
-      if (event.reason === "manual" && ctx.isIdle()) this.#release(false);
+      if (event.reason === "manual" && ctx.isIdle()) {
+        // Pi dispatches cancellation notifications under revoked authority.
+        // A preceding hook can prevent us seeing the signal at all. Even a
+        // passive send then rejects after the void extension call returns.
+        if (cancelled || (event.aborted && !operation)) this.#retainCancelledWork();
+        else this.#release(false);
+      }
       // Terminal compaction failure cancels its deferred wake too; retiring an
       // operation alone must not cancel an unrelated preflight waiter.
       this.#stopWake();
@@ -2071,6 +2077,16 @@ export class MainAgentController implements FabricMainAgentTarget {
     return true;
   }
 
+  /** Keep custody until a live boundary without granting a new wake on reload. */
+  #retainCancelledWork(): void {
+    if (!this.#held.length || this.#providerFailed) return;
+    for (const item of this.#held) {
+      item.deliverAs ??= "followUp";
+      item.triggerTurn = false;
+    }
+    this.#trySave();
+  }
+
   #wakeWhenIdle(): void {
     // Pi leaves its busy state only after every handler of the event has finished, which can
     // take any time (review/astra F2 on pi-fabric#102): wait for idle, not one tick. A release
@@ -2088,7 +2104,11 @@ export class MainAgentController implements FabricMainAgentTarget {
       // Drain-off uses #closed to stop holding, not to end a manual operation. Close
       // itself cancels this timer; only the real idle boundary retires its signal.
       if (!this.#context || !operation?.signal || operation.signal.aborted) {
-        if (this.#operation === operation) this.#stopOperation();
+        if (this.#operation === operation) {
+          // Some hosts finish a late cancel without a failure notification.
+          if (operation?.kind === "compact" && isCompactionCancelled(operation.signal)) this.#retainCancelledWork();
+          this.#stopOperation();
+        }
         this.#stopWake();
       } else if (this.#context?.isIdle() && !promptPending(this.#context)) {
         if (this.#operation === operation) this.#stopOperation();

@@ -283,6 +283,24 @@ describe("actor state alarms (smarty-dev#9332)", () => {
     expect(s.alarms("actor-event-dropped", actor.id)).toHaveLength(2);
   }, 60_000);
 
+  it("reports a model refusal as a hard block and a closed dropped-event reason", async () => {
+    const s = setup();
+    const actor = await s.actors.create({ name: "model-denied", instructions: "Respond.", responseMode: "directive" });
+    const run = s.agents.run.bind(s.agents);
+    vi.spyOn(s.agents, "run").mockImplementation(async (...args: Parameters<AgentManager["run"]>) => {
+      const result = await run(...args);
+      result.error = "Child Pi exited before requested model admission completed; task was not sent: " +
+        "MODEL POLICY: task-agent/normal may not run example/model high; allowed: none";
+      return result;
+    });
+    await s.actors.tell(actor.id, "FAIL_DIRECTIVE");
+    await waitFor(() => s.alarms("actor-event-dropped", actor.id).length === 1);
+    expect(s.alarms("actor-event-dropped", actor.id)[0]!.data).toMatchObject({ reason: "model-policy" });
+    const block = s.actors.status(actor.id).activationBlocked;
+    expect(block).toMatchObject({ code: "model-policy", class: "hard" });
+    expect(block).not.toHaveProperty("retryAt");
+  }, 60_000);
+
   it("an ask (a caller hears the failure) is not a dropped event", async () => {
     const s = setup();
     const actor = await s.actors.create({ name: "asked", instructions: "Respond.", responseMode: "directive" });

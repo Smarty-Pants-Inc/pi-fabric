@@ -944,6 +944,7 @@ describe("actor context overflow (smarty-dev#3238, offline Pi child)", () => {
   it.each([
     ["STREAM_DISCONNECT_ONCE", "Refused by security policy", "security-policy", 1],
     ["OVERFLOW_ALWAYS", "Refused by security policy", "security-policy", 1],
+    ["OVERFLOW_ALWAYS", "MODEL POLICY: task-agent/normal may not run example/model high", "model-policy", 1],
     ["OVERFLOW_ALWAYS", "Authentication failed", "auth", 1],
     ["OVERFLOW_ALWAYS", "Context exceeds window; Authentication failed", "auth", 1],
     ["OVERFLOW_ALWAYS", "Context exceeds window; Refused by security policy", "security-policy", 1],

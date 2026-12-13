@@ -5424,9 +5424,8 @@ export class AgentManager {
    * fabric.alarm.agent-admission event), at most once per caller TMPDIR per 6 h. A failure to warn never blocks the launch.
    */
   #shortTmpdirUnavailable(logFile: string, id: string, runner: string, source: ShortTmpdirSource | undefined, sourceError: unknown): string {
-    // Actor failure classification scans worker warnings. Describe a possible restriction, not an
-    // actual refusal, and keep arbitrary path text in the detailed diagnostic below.
-    const advisory = (reason: string) => `tmpdir: short private TMPDIR unavailable (${reason}); child launched with run-local TMPDIR; the fleet guard may prevent Bash use`;
+    const fallbackTmpdir = path.join(this.#runRoot, id, "tmp");
+    const advisory = (reason: string) => `tmpdir: short private TMPDIR unavailable (${reason}); child launched with run-local TMPDIR ${fallbackTmpdir}; the fleet guard may prevent Bash use`;
     try {
       const budgetBytes = source?.budgetBytes ?? BASH_GUARD_TMPDIR_BYTES;
       let candidates: { directory: string; bytes: number; fits: boolean }[] = [];

@@ -147,15 +147,19 @@ This enforces both directions:
 - a kept tool call never has a summarized result.
 
 This pairing check handles parallel calls, delayed results, reverse or
-malformed ordering, and malformed prior boundaries. When no non-crossing
-boundary fits, Fabric uses compact-all (`firstKeptEntryId: ""`), and no kept
-side remains to orphan either half. If the rendered deterministic summary
-itself would push the calibrated projection over the target, Fabric cancels
+malformed ordering, and malformed prior boundaries. During session compaction,
+the last tool-call group sets a minimum tail size. Only that required suffix
+can exceed `keepRecentTokens` or use space left by a shorter summary. The
+rendered result still has to meet the safety ceilings. If no legal cut keeps
+the group, Fabric warns and stops. Without a protected group, Fabric can use
+compact-all (`firstKeptEntryId: ""`) when no non-crossing boundary fits.
+If the rendered deterministic summary would push the calibrated projection
+over the target, Fabric cancels
 the compaction to avoid persisting an expanding or over-budget result. If
 model metadata is unavailable, Fabric keeps the legacy closure-safe whole-turn
 cut only when that tail fits `keepRecentTokens` (20,000 by default). Oversized
 turns use the same bounded suffix selector, including assistant boundaries;
-if no legal suffix fits, Fabric compacts everything. Preparation settings
+compact-all is still unavailable with a protected group. Preparation settings
 still apply without a model window. This fallback emits no fabricated model
 window or calibrated budget metadata. Its bound is on structural raw-tail
 estimates plus the bounded summary, not unknown fixed provider overhead.
@@ -401,21 +405,31 @@ threshold veto. An extension such as pi-better-compaction can listen on
 and call `claim()` during dispatch, before any `await`. Claims apply only to
 that operation (`event.signal`), not to subsequent turns, models or sessions.
 
-On a claim, Fabric returns nothing, sends no summary request and leaves the
-projected tool exchanges and retained output references untouched. The owner
-must return a native checkpoint from its own `session_before_compact` handler
+A claim also skips Fabric's threshold veto. On a claim, Fabric returns
+nothing, sends no summary request and leaves the projected tool exchanges
+and retained output references untouched. The owner must return a native
+checkpoint from its own `session_before_compact` handler
 or explain the failure and return `{ cancel: true }`. If the next request
 would still exceed the input limit, also call `ctx.abort()` to stop the turn:
 a compaction veto alone need not stop dispatch. Returning nothing on a claimed
 failure would let Pi use a different summary. Load Fabric before the claiming
-extension so it receives the offer before its handler runs.
+extension so it receives the offer before its handler runs. Do not claim an
+operation your handler has already passed on: Pi will not call it again, and
+skipping Fabric's guard can leave an oversized preview in the retry.
 
-Without a claim (including an absent or disabled extension), the existing
-kept-tail guard still handles tool replies over 50 KiB of serialized projected
-content. A preview that fits a tool context guard's text limit can still cross
-this limit after JSON escaping. When `details.toolContextGuard.spillPath`
-identifies a saved result, Fabric keeps the tool call ID and that path in the
-summary notice alongside the raw entry ID. It does not read or rewrite the file.
+Without a claim, Fabric keeps the last assistant tool-call message and all
+its results in order after the summary, even if the group exceeds the usual
+`keepRecentTokens` budget. Guarded results keep their call IDs and visible
+spill paths. If the group and summary cannot fit the input window, Fabric
+warns and stops the turn with the session input intact. This fallback is not
+a server checkpoint. On a server-capable route, check that the native
+extension is installed, enabled and claiming the operation.
+
+For earlier replies over 50 KiB of serialized projected content, the kept-tail
+guard substitutes a notice in the summary input. A preview can cross this
+limit after JSON escaping. When `details.toolContextGuard.spillPath` identifies
+a saved result, the notice preserves the tool call ID and that path alongside
+the raw entry ID. Fabric does not read or rewrite the file.
 
 ## pi-vcc precedence
 

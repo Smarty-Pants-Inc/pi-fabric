@@ -1,7 +1,7 @@
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
-import { handleKeptTailBeforeCompact, KEPT_TAIL_TOOL_RESULT_MAX_BYTES, registerCompactionHook } from "../src/compaction/hook.js";
+import { handleKeptTailBeforeCompact, KEPT_TAIL_TOOL_RESULT_MAX_BYTES, rawContextTokens, registerCompactionHook } from "../src/compaction/hook.js";
 import { registerLazyCompactionHook } from "../src/compaction/lazy-hook.js";
 
 // Keep reason: data safety and the recorded kept-tail overflow failure. Exercise
@@ -28,10 +28,10 @@ const eventFor = (manager: SessionManager, first: string): SessionBeforeCompactE
   const projected = manager.buildSessionProjection().entries;
   const index = projected.findIndex(entry => entry.sourceEntry.id === first);
   return {
-    type: "session_before_compact", branchEntries: manager.getBranch(), reason: "overflow", willRetry: true, signal: new AbortController().signal,
+    type: "session_before_compact", branchEntries: manager.getBranch(), reason: "manual", willRetry: false, signal: new AbortController().signal,
     preparation: {
       firstKeptEntryId: first, messagesToSummarize: projected.slice(0, index).flatMap(entry => entry.messages), turnPrefixMessages: [],
-      isSplitTurn: false, previousSummary: "Previous native checkpoint and pending constraints.", tokensBefore: 700_000,
+      isSplitTurn: false, previousSummary: "Previous native checkpoint and pending constraints.", tokensBefore: rawContextTokens(manager.getBranch()),
       fileOps: { read: new Set(["earlier.ts"]), written: new Set(), edited: new Set(["changed.ts"]) },
       settings: { enabled: true, reserveTokens: 1024, keepRecentTokens: 1000 },
     },
@@ -79,7 +79,9 @@ describe("oversized projected kept-tail guard", () => {
     const content = text(value);
     expect(bytes(content)).toBeGreaterThan(KEPT_TAIL_TOOL_RESULT_MAX_BYTES);
     const giant = reply(manager, "a", content, { details: { rawOnly: "RAW_METADATA".repeat(100_000) } });
-    const next = user(manager, "Later work must remain verbatim.");
+    const next = manager.appendMessage(assistant([toolCall("latest")]));
+    reply(manager, "latest", text("Latest result"));
+    user(manager, "Later work must remain verbatim.");
     const h = harness(manager);
     const event = eventFor(manager, first);
     event.preparation.turnPrefixMessages = [{ role: "user", content: "Existing native turn prefix.", timestamp: 0 }];
@@ -87,7 +89,7 @@ describe("oversized projected kept-tail guard", () => {
     const beforeRaw = JSON.stringify(manager.getEntries());
     const beforePreparation = JSON.stringify(event.preparation, (_key, value) => value instanceof Set ? [...value] : value);
     return Promise.resolve(handleKeptTailBeforeCompact(event, h.context, h.pi)).then(result => {
-      expect(result?.compaction).toMatchObject({ firstKeptEntryId: next, tokensBefore: 700_000, usage });
+      expect(result?.compaction).toMatchObject({ firstKeptEntryId: next, tokensBefore: event.preparation.tokensBefore, usage });
       expect(result?.compaction?.summary).toContain("Ordinary native task summary");
       expect(result?.compaction?.summary).toContain(notice(bytes(content), giant));
       expect(result?.compaction?.details).toEqual({ readFiles: ["a.ts", "earlier.ts"], modifiedFiles: ["changed.ts"] });
@@ -118,12 +120,12 @@ describe("oversized projected kept-tail guard", () => {
     expect(JSON.stringify(manager.getEntry(giant))).toContain("raw giant ");
   });
 
-  it("closes all parallel siblings and multiple giant groups before retaining a raw omission entry", async () => {
+  it("closes backwards over overlapping parallel groups without reviving an omitted attempt", async () => {
     const { manager, first } = fixture();
     // Replace the first fixture call with a separate multi-call group before its results.
     manager.appendMessage(assistant([toolCall("b"), toolCall("c", "edit", "tail-edit.ts")]));
-    const giantA = reply(manager, "a", text("A".repeat(90_000)));
-    const giantB = reply(manager, "b", text("B".repeat(100_000)));
+    reply(manager, "a", text("A".repeat(90_000)));
+    reply(manager, "b", text("B".repeat(100_000)));
     reply(manager, "c", text("Normal sibling work must appear in the native summary."), {
       nestedCalls: { complete: true, calls: [{ id: "c/1", name: "write", arguments: { path: "nested.ts" }, status: "ok", durationMs: 1 }] },
     });
@@ -131,51 +133,61 @@ describe("oversized projected kept-tail guard", () => {
     manager.appendContextEdit(failed, null);
     const h = harness(manager);
     const result = await handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi);
-    expect(result?.compaction?.firstKeptEntryId).toBe(failed);
-    expect(result?.compaction?.summary).toContain(notice(bytes(text("A".repeat(90_000))), giantA));
-    expect(result?.compaction?.summary).toContain(notice(bytes(text("B".repeat(100_000))), giantB));
+    expect(result?.compaction?.firstKeptEntryId).toBe(first);
+    expect(result?.compaction?.summary).not.toContain("omitted; raw entry");
     const prompt = JSON.stringify(h.requests[0]!.messages);
-    expect(prompt).toContain("Normal sibling work");
-    expect(prompt).not.toContain("Abandoned overflow attempt");
-    expect(result?.compaction?.details).toMatchObject({ modifiedFiles: ["changed.ts", "nested.ts", "tail-edit.ts"] });
+    expect(prompt).not.toMatch(/Normal sibling work|A{1000}|B{1000}|Abandoned overflow attempt/);
+    expect(result?.compaction?.details).toMatchObject({ modifiedFiles: ["changed.ts"] });
     expect(h.appendEntry).not.toHaveBeenCalled();
   });
 
-  it("finds giants anywhere after the original kept boundary, not only its first tool group", async () => {
-    const { manager, first } = fixture();
+  it("rewinds a prepared summary that already contains the final tool group", async () => {
+    const { manager } = fixture();
     reply(manager, "a", text("small first reply"));
-    manager.appendMessage(assistant([toolCall("b")]));
-    const giant = reply(manager, "b", text("x".repeat(100_000)));
-    const next = user(manager, "Retain this later request.");
+    const next = manager.appendMessage(assistant([toolCall("b")]));
+    reply(manager, "b", text("x".repeat(100_000)));
+    const first = user(manager, "Retain this later request.");
     const h = harness(manager);
     const result = await handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi);
     expect(result?.compaction?.firstKeptEntryId).toBe(next);
-    expect(result?.compaction?.summary).toContain(notice(bytes(text("x".repeat(100_000))), giant));
-    expect(JSON.stringify(h.requests[0]!.messages)).toContain("small first reply");
+    expect(result?.compaction?.summary).not.toContain("omitted; raw entry");
+    const prompt = JSON.stringify(h.requests[0]!.messages);
+    expect(prompt).toContain("small first reply");
+    expect(prompt).not.toMatch(/x{1000}|b\.ts|Retain this later request/);
   });
 
-  it("uses one append-only marker after multiple giants and the complete latest parallel group", async () => {
+  it("omits only earlier giants and keeps the latest parallel group without a marker", async () => {
     const { manager, first } = fixture();
-    const giant = reply(manager, "a", text("x".repeat(100_000)));
-    manager.appendMessage(assistant([toolCall("b"), toolCall("c")]));
-    const secondGiant = reply(manager, "b", text("y".repeat(90_000)));
-    const last = reply(manager, "c", text("Last normal parallel sibling"));
+    const giant = reply(manager, "a", text("x".repeat(100_000)), { details: { toolContextGuard: { spillPath: "earlier.json" } } });
+    const group = manager.appendMessage(assistant([toolCall("b"), toolCall("c")]));
+    reply(manager, "b", text("y".repeat(90_000)));
+    reply(manager, "c", text("Last normal parallel sibling"));
     const before = JSON.stringify(manager.getEntries());
     const h = harness(manager);
     const result = await handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi);
-    expect(h.appendEntry).toHaveBeenCalledOnce();
-    expect(manager.getEntry(result!.compaction!.firstKeptEntryId)).toMatchObject({ type: "custom", customType: "fabric.kept-tail-boundary", parentId: last });
-    expect(result!.compaction!.summary).toContain(notice(bytes(text("x".repeat(100_000))), giant));
-    expect(result!.compaction!.summary).toContain(notice(bytes(text("y".repeat(90_000))), secondGiant));
-    expect(JSON.stringify(h.requests[0]!.messages)).toContain("Last normal parallel sibling");
-    expect(JSON.stringify(manager.getEntries().slice(0, -1))).toBe(before);
+    expect(h.appendEntry).not.toHaveBeenCalled();
+    expect(result!.compaction!.firstKeptEntryId).toBe(group);
+    expect(result!.compaction!.summary).toContain(`raw entry ${giant} kept in the session file; tool call "a"; Full output saved to: "earlier.json"`);
+    expect(JSON.stringify(h.requests[0]!.messages)).not.toMatch(/Last normal parallel sibling|y{1000}/);
+    expect(JSON.stringify(manager.getEntries())).toBe(before);
     const compaction = result!.compaction!;
     manager.appendCompaction(compaction.summary, compaction.firstKeptEntryId, compaction.tokensBefore, compaction.details, true, compaction.usage);
     expect(JSON.stringify(manager.buildSessionContext())).not.toContain("x".repeat(1000));
     expect(manager.getEntry(giant)).toMatchObject({ message: { content: text("x".repeat(100_000)) } });
   });
 
-  it.each(["auth", "cancel", "summary", "summary-aborted", "no-boundary-api"] as const)("vetoes %s failure without an unsafe native fallback or boundary append", async failure => {
+  it("stops when the group fits alone but the rendered summary exceeds the window", async () => {
+    const { manager, first } = fixture();
+    reply(manager, "a", text("x".repeat(100_000)));
+    const h = harness(manager);
+    const event = eventFor(manager, first);
+    event.preparation.settings.reserveTokens = 128_000 - 25_030;
+    expect(await handleKeptTailBeforeCompact(event, h.context, h.pi)).toEqual({ cancel: true });
+    expect(h.requests).toHaveLength(1);
+    expect(h.notify).toHaveBeenCalledWith(expect.stringMatching(/Cannot fit.*tool-call group/), "warning");
+  });
+
+  it.each(["auth", "cancel", "summary", "summary-aborted"] as const)("vetoes %s failure without an unsafe native fallback or boundary append", async failure => {
     const { manager, first } = fixture();
     reply(manager, "a", text("x".repeat(100_000)));
     const h = harness(manager);
@@ -194,7 +206,7 @@ describe("oversized projected kept-tail guard", () => {
       stream.push({ type: "error", reason: stopReason, error: response }); stream.end(); return stream;
     });
     const before = JSON.stringify(manager.getEntries());
-    const result = await handleKeptTailBeforeCompact(event, h.context, failure === "no-boundary-api" ? undefined : h.pi);
+    const result = await handleKeptTailBeforeCompact(event, h.context, h.pi);
     expect(result).toEqual({ cancel: true });
     expect(h.appendEntry).not.toHaveBeenCalled();
     expect(JSON.stringify(manager.getEntries())).toBe(before);
@@ -205,13 +217,13 @@ describe("oversized projected kept-tail guard", () => {
   it.each([registerCompactionHook, registerLazyCompactionHook])("runs before either current engine and before threshold vetoes (%#)", async register => {
     const { manager, first } = fixture();
     reply(manager, "a", text("x".repeat(100_000)));
-    const next = user(manager, "kept");
+    user(manager, "kept");
     const h = harness(manager);
     let handler!: (event: SessionBeforeCompactEvent, context: ExtensionContext) => unknown;
     const pi = { ...h.pi, on(name: string, callback: typeof handler) { if (name === "session_before_compact") handler = callback; } } as unknown as ExtensionAPI;
     register(pi, { getEngine: () => "pi", getThresholdTokens: () => 1_000_000 });
     const event = eventFor(manager, first); event.reason = "threshold";
     const result = await handler(event, h.context);
-    expect(result).toMatchObject({ compaction: { firstKeptEntryId: next } });
+    expect(result).toMatchObject({ compaction: { firstKeptEntryId: first } });
   });
 });

@@ -10,7 +10,7 @@ export const registerLazyCompactionHook = (pi: ExtensionAPI, options: Compaction
     if (event.customInstructions === "__pi_vcc__" && !event.preparation?.firstKeptEntryId) return;
     if (nativeCompactionClaimed(pi, event, context, options)) return;
     const { handleKeptTailBeforeCompact, handleFabricBeforeCompact } = await import("./hook.js");
-    const guarded = handleKeptTailBeforeCompact(event, context, pi);
+    const guarded = handleKeptTailBeforeCompact(event, context, pi, options.getEngine());
     if (guarded) return guarded;
     if (event.customInstructions === "__pi_vcc__") return;
     return handleFabricBeforeCompact(event, context, options, pi);

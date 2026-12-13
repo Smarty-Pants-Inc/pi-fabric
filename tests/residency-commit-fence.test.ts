@@ -1305,6 +1305,12 @@ describe("round 6 registered fabric_exec handled resident uncertainty", { timeou
         expect.objectContaining({ ok: false, error: expect.stringContaining("ResidentOutcomeUnknownError") })]);
       const successful = decisions.find(decision => decision.id === mapped[0].handle.id)!;
       const uncertain = decisions.filter(decision => decision !== successful);
+      // executeAfterAdmission restores wall time in one jump. Heartbeats during
+      // slow startup used the frozen clock, so Main's 15 s lease can lapse
+      // between status and stop. Renew it before the host authorizes any stop.
+      await state.participants.refresh();
+      // Only the creates above should race the injected 700 ms deadline.
+      state.client.options.commandTimeoutMs = 5_000;
       const reconciled = [];
       for (const { id } of decisions) {
         await waitFor(() => state.participants.get(id)?.ownerHostId === residentHostId(state.config.rootId));
@@ -1312,12 +1318,15 @@ describe("round 6 registered fabric_exec handled resident uncertainty", { timeou
         const reconciliation = await run(python
           ? `return {"status": await agents.actorStatus(id="${id}"), "stop": await agents.stop(id="${id}")}`
           : `return {status:await agents.actorStatus({id:"${id}"}),stop:await agents.stop({id:"${id}"})};`);
-        expect(reconciliation.isError).not.toBe(true);
-        const record = JSON.parse(visibleText(reconciliation));
+        const reconciliationText = visibleText(reconciliation);
+        expect(reconciliation.isError, reconciliationText).not.toBe(true);
+        const record = JSON.parse(reconciliationText);
         expect(record.status.id).toBe(id); expect(record.stop).toMatchObject({ id, status: "stopped" });
         await waitFor(() => state.participants.get(id)?.status === "stopped");
         const stopped = await run(python ? `return await agents.actorStatus(id="${id}")` : `return await agents.actorStatus({id:"${id}"});`);
-        expect(JSON.parse(visibleText(stopped))).toMatchObject({ id, status: "stopped" });
+        const stoppedText = visibleText(stopped);
+        expect(stopped.isError, stoppedText).not.toBe(true);
+        expect(JSON.parse(stoppedText)).toMatchObject({ id, status: "stopped" });
         reconciled.push(record);
       }
       expect(new ActorRegistryStore(state.config.actorRoot).records()).toHaveLength(3);

@@ -10,14 +10,18 @@ export function isTestTrace(path: string): boolean {
   const name = basename(path);
   // A delivery index can outlive the journal and need not have a JSON suffix.
   if (/\.(?:jsonl|delivered)(?:\.|~|$)/i.test(name)) return true;
+  // A child guard can archive inside a fixture its parent later removes.
+  // Retain the manifest and every pin, even if the original name is opaque.
+  const parents = dirname(path).split(sep);
+  if (name === ".pins" || parents.some(part => part.startsWith("kept-"))) return true;
   // Main mailbox keys can also be opaque, including extensionless names.
-  if (!/\.json/i.test(name)) return dirname(path).split(sep).some(part => /^main-(?:followups|delivery)$/i.test(part));
+  if (!/\.json/i.test(name)) return parents.some(part => /^main-(?:followups|delivery)$/i.test(part));
   // Match the journal prefix, not SQLite's -journal suffix or arbitrary JSON metadata.
   if (/^(?:main-)?journal/i.test(name) || /(?:^|-)followups\.json/i.test(name)
     || /^main-(?:restart|delivery)\.json/i.test(name)) return true;
   // Main also stores opaque record names under routes, successors and rotations.
   // Check ancestors even when cleanup starts below the mailbox itself.
-  if (dirname(path).split(sep).some(part => traceDirectory.test(part))) return true;
+  if (parents.some(part => traceDirectory.test(part))) return true;
   // Standalone Main drains can supply their own journal names instead of the mesh layout.
   return /^(?:root|reload|file|unflushed|memory|incremental|main-agent-abort-wake-.*)\.json/i.test(name);
 }

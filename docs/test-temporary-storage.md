@@ -55,7 +55,9 @@ On filesystems without hard links the guard requires a create-exclusive copy wit
 and an unchanged source. Identical copies share a content-addressed file only after a full byte
 comparison. The `.pins` file records source and retained names, identities and lengths,
 never payloads. The `.links.jsonl` file records link targets as metadata without following them or
-creating links in the archive. These archives are evidence, not a cache to sweep. `tests/test-trace-workers.test.ts`
+creating links in the archive. If a child archives inside a removable fixture, the parent pins
+its `.pins` manifest and every file under `kept-*` before live removal. Teardown leaves these
+archives in place. `tests/test-trace-workers.test.ts`
 and `tests/test-trace-retention.test.ts` cover native removals and teardown separately.
 
 Node children inherit the guard through `NODE_OPTIONS`. Worker threads, including CommonJS eval

@@ -290,3 +290,28 @@ it.each(["copy", "mismatch", "volatile", "collision"])("verifies a create-only f
     }
   } finally { copying.mockRestore(); link.mockRestore(); }
 });
+
+it("retains child pin manifests and opaque pins through a live parent removal", () => {
+  const root = scratch();
+  const child = join("child", "kept-first");
+  const nested = join(child, "worker", "kept-second");
+  const records = [join(child, "sentinel.jsonl"), join(child, ".pins"), join(nested, ".pins"), join(nested, "opaque")]
+    .map((name, index) => {
+      const path = join(root, name);
+      fs.mkdirSync(dirname(path), { recursive: true });
+      const bytes = Buffer.from([0xff, 0, index]);
+      fs.writeFileSync(path, bytes, { flag: "wx" });
+      const { dev, ino } = fs.lstatSync(path, { bigint: true });
+      return { name, dev, ino, bytes };
+    });
+  rmSync(root, cleanup);
+  expect(fs.existsSync(root)).toBe(false);
+  const archives = fs.readdirSync(tmpdir()).filter(name => name.startsWith("kept-"))
+    .map(name => join(tmpdir(), name, basename(root))).filter(path => fs.existsSync(path));
+  expect(archives).toHaveLength(1);
+  for (const { name, dev, ino, bytes } of records) {
+    const saved = join(archives[0]!, name);
+    expect(fs.lstatSync(saved, { bigint: true, throwIfNoEntry: false }), name).toMatchObject({ dev, ino });
+    expect(fs.readFileSync(saved)).toEqual(bytes);
+  }
+});

@@ -69,7 +69,7 @@ describe("published Pi durable hosted adapter", () => {
     const args = { input: "FAKE raw tool argument" };
     const content = [{ type: "text" as const, text: fakeText }, { type: "text" as const, text: encodedSupplement }];
     const details = { nested: { text: fakeDetails, structuredContent: { text: fakeStructured, supplement: encodedSupplement } } };
-    const configuredResult = { content, details, structuredContent: { text: fakeStructured }, isError };
+    const configuredResult = { output: content, content, details, structuredContent: { text: fakeStructured }, isError };
     const execute = vi.fn(async (_args: { input: string }) => configuredResult);
     f.registry.install(defineExtension({ name: "tools", tools: [defineTool({ name: "fixture", description: "configured fake result", parameters: Type.Object({ input: Type.String() }), execute })] }));
     const toolCallId = "hosted-fixture-call";
@@ -100,7 +100,7 @@ describe("published Pi durable hosted adapter", () => {
 
   it("duplicate starts and persistent reopen attach do not duplicate submission or effects", async () => {
     const f = setup(true); let effects = 0;
-    const tool = defineTool({ name: "effect", description: "effect", parameters: Type.Object({}), execute: async () => { effects++; return { content: [{ type: "text", text: "effect done" }] }; } });
+    const tool = defineTool({ name: "effect", description: "effect", parameters: Type.Object({}), execute: async () => { effects++; const output = [{ type: "text" as const, text: "effect done" }]; return { output, content: output }; } });
     f.registry.install(defineExtension({ name: "tools", tools: [tool] }));
     f.faux.setResponses([fauxAssistantMessage(fauxToolCall("effect", {}), { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
     const ctx = context({ tools: ["effect"] }); const runner = f.make(); const loc = runner.prepare(ctx); const a = reporter(); const b = reporter();

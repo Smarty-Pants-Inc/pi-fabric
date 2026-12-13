@@ -16,12 +16,11 @@
 // The Main's voluntary context switches are reported, not gated.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { testTraceBase } from "./test-temp.ts";
 
 const repo = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const argv = process.argv.slice(2);
@@ -36,7 +35,10 @@ assert(process.platform === "linux", "the idle wake gate needs Linux /proc");
 assert(["main", "resident", "script"].includes(mode), "--mode main|resident|script");
 for (const entry of allowlist) assert(entry.callsite && entry.reason && entry.issue, "each allowlist entry needs callsite, reason and issue");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const root = fs.mkdtempSync(path.join(os.tmpdir(), `idle-wakes-${mode}-`));
+// The offline turn writes a real session. Keep the original tree on every exit,
+// independently of the report path and outside the idle-wakes-* artifact glob.
+const root = fs.mkdtempSync(path.join(testTraceBase(), `idle-${mode}-`));
+console.warn(`Test trace root: ${root}`);
 const wakeOut = path.join(root, "wakes.json");
 const readyOut = path.join(root, "child-ready");
 const preload = path.join(repo, "scripts/idle-wake-preload.cjs");
@@ -79,7 +81,9 @@ export default function(pi) {
     entropy: { compile: false }, speculation: { enabled: false }, prewalk: { enabled: false }, ui: { enabled: false },
     compaction: { engine: "pi" }, approvals: { read: "allow", write: "allow", exec: "allow", agent: "allow" } }));
   const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
-  const main = start([cli, "--mode", "rpc", "--offline", "--provider", "idle-probe", "--model", "offline", "--no-extensions",
+  // This isolated child has no inherited NODE_OPTIONS. Pin any Main index revisions before replacement.
+  const guard = new URL("../tests/test-deletion-guard.mjs", import.meta.url);
+  const main = start(["--import", guard.href, cli, "--mode", "rpc", "--offline", "--provider", "idle-probe", "--model", "offline", "--no-extensions",
     "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "--no-builtin-tools", "--approve",
     "--session-dir", path.join(root, "sessions"), "-e", path.join(repo, "dist/index.js"), ...extensions, "-e", provider]);
   const events = [];
@@ -191,6 +195,5 @@ try {
   console.error(`idle-wakes ${mode}: ERROR ${error.stack ?? error}`);
 } finally {
   if (child) await stop(child);
-  if (exitCode !== 2) fs.rmSync(root, { recursive: true, force: true });
 }
 process.exitCode = exitCode;

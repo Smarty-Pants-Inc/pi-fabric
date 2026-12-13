@@ -287,9 +287,9 @@ const inheritedLauncherRoot = (prefix: string): string | undefined => {
 
 /** Put the private run beneath the chosen evidence parent from the start.
  * Nested config probes must stay inside the worker's existing private root. */
-function testTempBase(prefix: string): string {
+export function testTraceBase(): string {
   const override = process.env.FABRIC_TEST_TRACE_DIR;
-  if (prefix !== testTempRunPrefix || !override || process.env.VITEST_WORKER_ID
+  if (!override || process.env.VITEST_WORKER_ID
     || process.env.NODE_OPTIONS?.includes("test-deletion-guard.mjs")) return resolve(tmpdir());
   const base = resolve(override);
   mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -308,7 +308,8 @@ export function isolatedTestTemp(prefix: string): Record<"TMPDIR" | "TMP" | "TEM
   }
   // Outside Windows runner jobs, long paths stay private. Socket fixtures that need shorter
   // paths must use a shorter caller TMPDIR or refuse explicitly; never use a shared /tmp fallback.
-  const directory = mkdtempSync(join(testTempBase(prefix), prefix));
+  const base = prefix === testTempRunPrefix ? testTraceBase() : resolve(tmpdir());
+  const directory = mkdtempSync(join(base, prefix));
   if (prefix === testTempRunPrefix) console.warn(`Test trace root: ${directory}`);
   ownedTempCleanups().add(ownedRootCleanup(directory));
   return { TMPDIR: directory, TMP: directory, TEMP: directory };

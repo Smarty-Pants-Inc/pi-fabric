@@ -30,7 +30,13 @@ try {
     const fromSdk = module.createRequire(sdkEntry);
     const { version } = fromSdk("../package.json");
     for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
-      const peer = fromSdk(`${name}/package.json`);
+      let peer;
+      try {
+        peer = fromSdk(`${name}/package.json`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
+        throw new Error(`Cannot resolve ${name}/package.json from the selected Pi runtime. Install ${name}@${version} alongside its SDK.`, { cause: error });
+      }
       if (peer.name !== name || peer.version !== version) {
         throw new Error(`Durable workers require ${name}@${version} from the selected Pi runtime`);
       }

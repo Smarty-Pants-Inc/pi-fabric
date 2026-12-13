@@ -139,6 +139,9 @@ describe("installed durable worker without host peers", () => {
     const { manager } = installation(path.join(sdk, "dist/cli.js"));
     const result = await manager.run({ task: "read fixture", tools: ["read"] });
     expect(result.status).toBe("failed");
-    expect(result.error).toContain(mode === "missing" ? "@earendil-works/pi-durable/package.json" : "Durable workers require @earendil-works/pi-durable@");
+    const { version } = JSON.parse(fs.readFileSync(path.join(sdk, "package.json"), "utf8"));
+    expect(result.error).toContain(mode === "missing"
+      ? `Cannot resolve @earendil-works/pi-durable/package.json from the selected Pi runtime. Install @earendil-works/pi-durable@${version} alongside its SDK.`
+      : `Durable workers require @earendil-works/pi-durable@${version} from the selected Pi runtime`);
   }, 30000);
 });

@@ -52,7 +52,7 @@ describe("published build artifact guards", () => {
       expect(manifest.resolutions?.[name]).toBeUndefined();
     }
   });
-  it.each(["@earendil-works/pi-durable", "worker-sdk-alias"])("rejects installing a private Pi through %s", name => {
+  it.each(["@earendil-works/pi-durable", "@earendil-works/chord", "worker-sdk-alias"])("rejects installing a private Pi through %s", name => {
     const dir = fixture();
     const file = path.join(dir, "package.json");
     const manifest = JSON.parse(fs.readFileSync(file, "utf8"));

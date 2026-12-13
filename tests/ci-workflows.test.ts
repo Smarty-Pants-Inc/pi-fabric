@@ -541,7 +541,7 @@ describe("Public Linux packing and required checks", () => {
     expect(stage).not.toContain("cp -a dist node_modules");
     expect(stage).toContain("bun install --frozen-lockfile --production --omit=peer --ignore-scripts");
     expect(stage).toContain('python3 - "$output/fabric-runtime.tar.gz"');
-    expect(stage).toContain('startswith("@earendil-works/pi-")');
+    expect(stage).toContain('startswith("@earendil-works/")');
     expect(linux.steps![upload]!.if).toBe(linux.steps![pack]!.if);
     expect(linux.steps![cleanup]!.env).toEqual({ FABRIC_8467_REAL_PI: "1" });
     expect(config.concurrency.group).toContain("github.ref");

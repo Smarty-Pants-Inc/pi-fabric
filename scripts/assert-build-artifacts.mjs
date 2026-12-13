@@ -192,7 +192,7 @@ const hostPackages = ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", 
 // A clean tar listing alone misses SDK aliases and engines that install Pi transitively.
 const runtimePackages = { ...manifest.dependencies, ...manifest.optionalDependencies };
 for (const [name, spec] of Object.entries(runtimePackages)) {
-  if (name.startsWith("@earendil-works/pi-") || /^npm:@earendil-works\/pi-/.test(spec)) {
+  if (name.startsWith("@earendil-works/") || spec.startsWith("npm:@earendil-works/")) {
     throw new Error(`Pi package ${name} must not be a Fabric runtime dependency`);
   }
 }

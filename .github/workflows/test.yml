@@ -325,7 +325,7 @@ jobs:
                   if "/node_modules/" not in entry.name or not entry.name.endswith("/package.json"):
                       continue
                   package = json.load(archive.extractfile(entry))
-                  if package.get("name", "").startswith("@earendil-works/pi-"):
+                  if package.get("name", "").startswith("@earendil-works/"):
                       sys.exit(f"Private Pi package {package['name']} in {entry.name}")
           PY
           (cd "$output" && sha256sum fabric-runtime.tar.gz > SHA256SUMS)

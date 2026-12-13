@@ -7,8 +7,7 @@ directories and inherited child tools therefore stay beneath it. Direct config i
 their own root. There is no shared `/tmp` fallback for long caller paths.
 
 Set `FABRIC_TEST_TRACE_DIR` to a private, persistent evidence directory before starting the run.
-Outside the Windows runner's stable job layout, the harness creates its private run directory
-there, not in disposable scratch. Without an override, keep the caller's temp directory. No exit
+On every platform the harness creates its private run directory there, not in disposable scratch. Without an override, keep the caller's temp directory. No exit
 hook or final copy is needed to preserve writes made before a worker dies. Treat the entire retained
 tree as sensitive. Do not remove it with caller cleanup. Choose a short evidence path for tests
 that need a short child `TMPDIR`; the existing path budgets still apply.
@@ -82,10 +81,12 @@ Live-owner roots, markerless directories, symlinks and unsafe or replaced direct
 caller's temp parent is swept. If no subsequent run starts, the stale root remains for caller or
 runner cleanup; the launcher does not claim immediate cleanup after an uncatchable signal.
 
-On Windows CI, the existing job-root adoption stays unchanged. A fresh private run child beneath
-`RUNNER_TEMP/pi-fabric-vitest-job` is shared through its inherited marker; the shared job directory
-itself is never adopted. Teardown does not remove this runner-owned path while an MSYS process can
-still pin its mount. The runner removes it at job end. Per-process fleet state keeps its own cleanup.
+On Windows CI, `FABRIC_TEST_TRACE_DIR` takes precedence over `RUNNER_TEMP`. The default is still
+`RUNNER_TEMP/pi-fabric-vitest-job`. With an override, the same ACL-protected job layout is created
+beneath the evidence directory instead. Only a private run child of the selected job directory
+can be reused through its inherited marker. Teardown leaves it in place while MSYS can pin its
+mount. Runner storage can disappear at job end; use a private durable volume for evidence.
+Per-process fleet state keeps its own cleanup.
 
 The repository's deletion guard performs real scratch deletes inside the pinned physical run root
 and refuses outside deletes locally. Any external recorder must respect the guard's retention

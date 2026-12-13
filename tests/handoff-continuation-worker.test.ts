@@ -52,11 +52,9 @@ describe.skipIf(!fs.existsSync(workerPath))("real trajectory executor continuati
       role: "toolResult", toolCallId: "frontier", toolName: "fabric_exec", content: [{ type: "text", text: "partial work" }],
       isError: false, timestamp: 3,
     }, "frontier");
+    const piBinary = fs.realpathSync("node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
     manager = new AgentManager(directory, { ...DEFAULT_FABRIC_CONFIG.agents, runner, maxDepth: 1, timeoutMs: 30_000 }, {
-      workerPath,
-      piBinary: runner === "pi"
-        ? path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js")
-        : path.join(directory, "forbidden-native-pi"),
+      workerPath, piBinary,
       fullCodeMode: true, fabricExtensionPath: path.resolve("dist/index.js"), runRoot: path.join(directory, "runs"),
     });
     const workItem = "https://github.com/example/project/pull/42";
@@ -71,6 +69,10 @@ describe.skipIf(!fs.existsSync(workerPath))("real trajectory executor continuati
       status: "completed", turns: 3, toolCalls: 2,
       text: "Finished original assignment directly after the failed handoff; verification passed.",
     });
+    // Durable uses the selected CLI's SDK without launching the CLI as a fallback.
+    const runtime = JSON.parse(fs.readFileSync(path.join(directory, "executor-runtime.json"), "utf8"));
+    expect(runtime).toMatchObject({ piBinary, packageDir: path.dirname(path.dirname(piBinary)) });
+    if (runner === "pi-durable") expect(runtime.entry).toBe(fs.realpathSync("dist/durable/worker.js"));
     expect(fs.readFileSync(path.join(directory, "continued.txt"), "utf8")).toBe("continued directly");
     expect(fs.readFileSync(path.join(directory, "partial.txt"), "utf8")).toBe("already done");
     const events = log.trim().split("\n").map(line => JSON.parse(line));

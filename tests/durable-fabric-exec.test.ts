@@ -74,6 +74,7 @@ describe("built durable Fabric host", () => {
     }));
     for (const key of ["PI_FABRIC_DEPTH", "PI_FABRIC_BUDGET", "PI_FABRIC_BUDGET_FILE", "PI_FABRIC_BUDGET_ID", "PI_FABRIC_WRITE_POLICY", "PI_FABRIC_TOOL_ALLOWLIST", "PI_FABRIC_SCOPE", "PI_FABRIC_LINEAGE", "PI_FABRIC_PARENT_RUN", "PI_FABRIC_ACTOR_ID", "PI_FABRIC_TASK_PROCESS_CHILD", "PI_FABRIC_AGENT_RUN_DIR", "PI_FABRIC_AGENT_NAME", "PI_FABRIC_SPAWNER_KIND", "SMARTY_ROLE"]) vi.stubEnv(key, undefined);
     vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    vi.stubEnv("PI_FABRIC_PI_BINARY", path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"));
     vi.stubEnv("PI_OFFLINE", "1");
     vi.stubEnv("DURABLE_TEST_FAUX_MODULE", import.meta.resolve("@earendil-works/pi-ai/providers/faux"));
     // The child shares this offline provider's agent-dir profile; isolate
@@ -93,7 +94,7 @@ describe("built durable Fabric host", () => {
     // Fork default runner is "pi"; this probe is the durable host, so select it.
     const manager = new AgentManager(cwd, { ...DEFAULT_FABRIC_CONFIG.agents, runner: "pi-durable", maxDepth: 3, timeoutMs: 30000 }, {
       workerPath: path.resolve("dist/worker.js"), fabricExtensionPath: path.resolve("dist/index.js"),
-      fullCodeMode: true, runRoot: path.join(cwd, "runs"), piBinary: path.join(cwd, "forbidden-native-fallback"),
+      fullCodeMode: true, runRoot: path.join(cwd, "runs"),
     }); managers.push(manager);
     const result = await manager.run({ task: "fabric fixture", model: "durable-offline/test", recursive: true, kernel: "typescript", transport: "process" });
     expect(result.status, `${result.error}\n${result.stderr}\n${result.text}`).toBe("completed");

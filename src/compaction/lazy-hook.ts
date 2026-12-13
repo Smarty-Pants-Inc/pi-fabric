@@ -1,10 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { CompactionHookOptions } from "./hook.js";
 import { nativeCompactionClaimed } from "./native-owner.js";
+import { registerKeptTailClaim } from "./threshold.js";
 
 // Registration and idle lifecycle need neither the cut planner nor summary projections.
 // hook.js is a stable build entry, so delayed loads survive installed-generation swaps.
 export const registerLazyCompactionHook = (pi: ExtensionAPI, options: CompactionHookOptions): void => {
+  registerKeptTailClaim(pi);
   pi.on("session_before_compact", async (event, context) => {
     // Without a prepared tail the sentinel has nothing for the safety guard.
     if (event.customInstructions === "__pi_vcc__" && !event.preparation?.firstKeptEntryId) return;

@@ -1184,8 +1184,12 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
     const compacting = session.compact().catch(() => undefined);   // the cancel rejects
     await waitFor(() => releaseCompaction !== undefined);
     expect(session.isIdle).toBe(false);
-    const send = () => expect(main!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" }, message: "during compaction", delivery: "followUp" }))
-      .toMatchObject({ pendingFollowUps: 1 });
+    let messageId: string | undefined;
+    const send = () => {
+      const result = main!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" }, message: "during compaction", delivery: "followUp" });
+      expect(result).toMatchObject({ pendingFollowUps: 1 });
+      messageId = result.messageId;
+    };
     if (!arriveLate) send();
     if (cancel) session.abortCompaction();
     releaseCompaction!();
@@ -1209,16 +1213,24 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
     await waitFor(() => session.isIdle);
     const delivered = session.messages.filter((message) => message.role === "custom" && (message as { customType?: string }).customType === "pi-fabric-agent-message");
     releaseFailure?.();
+    if (cancel || cancelInCompletion) {
+      // A revoked Pi hook cannot append. A fresh owner turn is the first
+      // authorized boundary: require the original occurrence there, once.
+      expect(agentStarts).toBe(startsBefore);
+      expect(faux.state.callCount).toBe(callsBefore);
+      expect(main!.queueDepth().pendingFollowUps + delivered.length).toBe(1);
+      await session.prompt("owner resumes after cancellation");
+      expect(agentStarts).toBe(startsBefore + 1);
+      await session.waitForIdle();
+      const retained = session.messages.filter(item => item.role === "custom" && item.customType === "pi-fabric-agent-message");
+      expect(retained).toMatchObject([{ details: { id: messageId, triggerTurn: false } }]);
+      expect(main!.queueDepth().pendingFollowUps).toBe(0);
+    }
     return { newRuns: agentStarts - startsBefore, newRequests: faux.state.callCount - callsBefore, delivered, main: main! };
   };
 
   it("keeps the followUp for the next run, without a new run, when the user cancels the compaction", async () => {
-    const { newRuns, newRequests, delivered, main } = await run(true);
-    expect(newRuns).toBe(0);
-    expect(newRequests).toBe(0);
-    expect(delivered).toHaveLength(1);
-    expect((delivered[0] as { details?: { triggerTurn?: boolean } }).details?.triggerTurn).toBe(false);
-    expect(main.queueDepth().pendingFollowUps).toBe(0);
+    await run(true);
   });
 
   it("after a completed compaction whose other handler is slow, the followUp still wakes Main once", async () => {
@@ -1237,13 +1249,7 @@ describe("Main followUp drain around a manual compaction in a real Pi session", 
   });
 
   it("a cancel while a completion handler runs starts no run, even with a slow failure handler", async () => {
-    const { newRuns, newRequests, delivered, main } = await run(false, true, false, true);
-    expect(newRuns).toBe(0);
-    expect(newRequests).toBe(0);
-    // Retained: held for the next run (Pi 0.87.0 completes it anyway), or appended without a run.
-    const appended = delivered.filter((message) => (message as { details?: { triggerTurn?: boolean } }).details?.triggerTurn === false);
-    expect(main.queueDepth().pendingFollowUps + appended.length).toBe(1);
-    expect(delivered.length).toBe(appended.length);
+    await run(false, true, false, true);
   });
 
   it("counterexample: after a completed compaction the followUp wakes Main", async () => {
@@ -1505,8 +1511,20 @@ describe("Main manual compaction completion authority in a real Pi session", () 
             await session.reload();
             expect(mains).toHaveLength(2);
           }
+          // Newer Pi reports a late deadline as a failed compaction. Respect
+          // the real backoff instead of mistaking delayed delivery for a halt.
+          const timedOut = outcome === "late-deadline" && phase === "before" && failures.length > 0;
+          if (timedOut) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
           const result = mains.at(-1)!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" },
             message: `peer ${phase} reload`, delivery, deliveryId: `completion-${phase}` });
+          if (timedOut) {
+            expect(result).toMatchObject({ triggered: false, reason: expect.stringContaining("provider-backoff until ") });
+            const until = Date.parse(result.reason!.replace("provider-backoff until ", ""));
+            await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+            expect(starts).toBe(initialStarts);
+            await vi.advanceTimersByTimeAsync(1);
+            vi.useRealTimers();
+          }
           await session.waitForIdle();
           const received = session.messages.filter(message => message.role === "custom" && message.customType === "pi-fabric-agent-message");
           expect(received).toHaveLength(phase === "before" ? 1 : 2);
@@ -1526,6 +1544,7 @@ describe("Main manual compaction completion authority in a real Pi session", () 
           expect(faux.state.callCount - initialCalls).toBe(2);
         }
       } finally {
+        vi.useRealTimers();
         session.abortCompaction();
         releaseCompletion?.();
         await compacting;
@@ -1595,7 +1614,9 @@ describe("Main non-owner automatic decline and compaction recovery in a real Pi 
         sessionManager: SessionManager.inMemory(root), noTools: "all",
         settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: {
           enabled: true, keepRecentTokens: 1,
-          reserveTokens: faux.getModel().contextWindow - 1_000,
+          // Leave room for Pi's initial system projection on both host lines.
+          // Only the deliberately large second question should cross the threshold.
+          reserveTokens: faux.getModel().contextWindow - 4_000,
         } }),
       });
       sessions.push(session);
@@ -1607,14 +1628,17 @@ describe("Main non-owner automatic decline and compaction recovery in a real Pi 
           fauxAssistantMessage("peer before"), fauxAssistantMessage("peer after"),
         ]);
         await session.prompt("first question");
-        await session.prompt(`second question ${"x".repeat(8_000)}`);
+        expect(operationSignals).toHaveLength(0);
+        await session.prompt(`second question ${"x".repeat(24_000)}`);
         if (outcome === "automatic-decline") {
           expect(failures).toMatchObject([{ reason: "threshold", aborted: true, willRetry: false }]);
           // Pi 0.87 omits outcome; installed-host probes must observe the aborted settlement.
           expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "aborted"]);
         } else {
           expect(failures).toMatchObject([{ reason: "threshold", aborted: false, willRetry: false, errorMessage: "Auto-compaction failed: Summarization failed: summarizer unavailable" }]);
-          expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "error"]);
+          // Pi #339 preserves a completed turn if failed threshold compaction
+          // still fits the window. The failure event above remains mandatory.
+          expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "completed"]);
           recovering = true;
           await session.compact(); // Successful native operation, without any user input.
           expect(recovered).toBe(1);
@@ -1808,6 +1832,9 @@ describe("Main followUp journal across a kill with the drain off, in real Pi ses
     await waitFor(() => two.session.isIdle);
     expect(agentMessages(two.session).map((message) => (message as { details?: { id?: string } }).details?.id)).toEqual([messageId]);
     expect(fs.existsSync(journal)).toBe(false);
+    // Only the simulated killed process retains this native queue. Dispose now
+    // requires explicit recovery, after proving the second process received it.
+    one.session.clearQueue();
   });
 });
 

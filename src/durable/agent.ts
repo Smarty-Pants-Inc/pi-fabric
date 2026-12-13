@@ -2,11 +2,22 @@ import { randomUUID } from "node:crypto";
 import { harnessModels } from "./models.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord";
 import { Agent, runToolCall, type AgentOptions, type AgentEvent, type AgentMessage, type AgentState, type AgentTurnContext, type AgentContext, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, getCurrentTools, getToolStateChanges, toToolDeclaration, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Models, ToolResultMessage } from "@earendil-works/pi-ai";
-import { Harness, createRegistry, defineDoc, defineTask, type Storage, type TaskId, type Tx, type Conversation } from "@earendil-works/pi-durable";
+import { Harness, createRegistry, defineDoc, defineTask, type Storage, type TaskId, type Tx, type Conversation, type CommitPublication, type JsonObject } from "@earendil-works/pi-durable";
+
+type JsonValue = JsonObject[string];
+type Advance = (publication: CommitPublication) => void;
+
+// Both APIs deliver committed entries synchronously until the harness closes.
+function observeCommits(harness: { subscribeCommits(advance: Advance): void } |
+  { observeCommits(observer: { advance: Advance; end(): void }): void }, advance: Advance): void {
+  // Pi 1.2 also has an internal observeCommits *function* listener. Its
+  // public subscribeCommits is the discriminator for the old API.
+  if ("subscribeCommits" in harness) harness.subscribeCommits(advance);
+  else harness.observeCommits({ advance, end() {} });
+}
 
 // This is deliberately a worker-only module. The Harness scheduler owns both
 // requests and tool invocations; no native Agent loop runs behind this adapter.
@@ -28,6 +39,8 @@ const Ledger = defineDoc<{
   config?: { model: JsonValue; thinking: AgentState["thinkingLevel"] };
   steering: JsonValue[]; followup: JsonValue[];
 }>({ kind: "fabric.agent.ledger", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  // Keep ordinary updates as deltas; the ledger can hold an entire conversation.
+  checkpointWhen: () => false,
   initial: () => ({ runId: "", requests: {}, active: 0, steering: [], followup: [] }) });
 
 type RunInput = { request: string };
@@ -245,7 +258,8 @@ export class DurableAgent extends Agent {
             return;
           }
           const outcomes = await runtime.outcomes(children, ctx);
-          const results = outcomes.map((o, index): ToolResultMessage => o.status === "completed" ? o.result : ({
+          // Task outcomes are immutable. Strip the private termination marker only from our copy.
+          const results = outcomes.map((o, index): ToolResultMessage => o.status === "completed" ? { ...o.result } : ({
             role: "toolResult", toolCallId: calls[index]!.id, toolName: calls[index]!.name,
             content: [{ type: "text", text: `Tool task ${o.status}` }], isError: true, timestamp: Date.now(),
           }));
@@ -436,7 +450,7 @@ export class DurableAgent extends Agent {
       if (this.restored && !this.resetPending) this.state.messages = messages;
       if (this.restored && !this.resetPending) await this.recoverHistory?.(copy(messages));
       this.queuePreview = [ ...this.queuePreview, ...(ledger?.steering ?? []).map(message => ({ mode: "steering" as const, message: message as unknown as AgentMessage })), ...(ledger?.followup ?? []).map(message => ({ mode: "followup" as const, message: message as unknown as AgentMessage })) ];
-      harness.subscribeCommits(publication => {
+      observeCommits(harness, publication => {
         for (const change of publication.changes) {
           if (change.type !== "entry" || change.value.conversationId !== this.root!.id || change.value.kind !== EVENT) continue;
           // A marker whose payload is not in memory came from another process; it is never replayed.

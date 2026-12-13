@@ -14,7 +14,7 @@ import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, estimateTokens } f
 import { applyContextEdits, buildSessionContext, sessionEntryToContextMessages } from "../core/session-context.js";
 import { clipUtf8, MAX_SUMMARY_BYTES, utf8Bytes } from "./bounds.js";
 import { nativeCompactionClaimed } from "./native-owner.js";
-import { modelCompactionKey } from "./threshold.js";
+import { KEPT_TAIL_TOOL_RESULT_MAX_BYTES, modelCompactionKey, registerKeptTailClaim } from "./threshold.js";
 import { recordCompactionDecline } from "./cancellation.js";
 import { NO_BUILTIN_ENRICHERS, runEnrichers, type CompactionEnricher } from "./enrichers.js";
 import { compileFabricBranchSummary } from "./branch-summary.js";
@@ -908,7 +908,7 @@ export const compileFabricSummary = (
 };
 
 /** Interim Fix A convention: serialized projected content, including JSON escaping. */
-export const KEPT_TAIL_TOOL_RESULT_MAX_BYTES = 50 * 1024;
+export { KEPT_TAIL_TOOL_RESULT_MAX_BYTES };
 
 interface OmittedToolReply {
   message: Extract<AgentMessage, { role: "toolResult" }>;
@@ -1268,6 +1268,7 @@ export const handleFabricBeforeTree = (
 
 // Keep the synchronous entrypoint for callers that already use the compaction engine.
 export const registerCompactionHook = (pi: ExtensionAPI, options: CompactionHookOptions): void => {
+  registerKeptTailClaim(pi);
   pi.on("session_before_compact", (event, context) => {
     if (nativeCompactionClaimed(pi, event, context, options)) return;
     return handleKeptTailBeforeCompact(event, context, pi, options.getEngine())

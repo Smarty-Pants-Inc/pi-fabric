@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,16 +7,15 @@ import { AgentMessageRouter } from "../src/providers/agents-message-router.js";
 import { fabricWakeCause, withFabricWakeAdmission } from "../src/fabric-provenance.js";
 import type { FabricControlCommand } from "../src/topology/control-plane.js";
 import type { MeshIdentity } from "../src/mesh/store.js";
+import { keptMainRoot } from "./kept-main-setup.js";
 
 const sender: MeshIdentity = { id: "agent:verified-worker", kind: "agent", name: "Worker" };
 const expected = (from = sender, via = "steer", verified = "mesh") => ({
   v: 1, channel: "fabric", sender: { id: from.id, kind: verified === "bridge" ? "remote" : from.kind, name: from.name, verified }, via,
 });
-const roots: string[] = [];
 const controllers: MainAgentController[] = [];
 afterEach(() => {
   controllers.splice(0).forEach(controller => controller.closeFollowUpDrain());
-  roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true }));
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -38,7 +36,7 @@ const fixture = (turnProvenance = true, entries: unknown[] = [], idle = false) =
     signal: new AbortController().signal,
     sessionManager: { getEntries: () => entries, isPersisted: () => false, getSessionId: () => "root" },
   } as unknown as ExtensionContext;
-  const main = new MainAgentController(pi as unknown as ExtensionAPI, "session:root", true, os.tmpdir(), "root");
+  const main = new MainAgentController(pi as unknown as ExtensionAPI, "session:root", true, keptMainRoot, "root");
   controllers.push(main);
   const router = new AgentMessageRouter(
     {} as any, { identity: sender } as any, main,
@@ -50,7 +48,7 @@ const fixture = (turnProvenance = true, entries: unknown[] = [], idle = false) =
   return { pi, main, router, context, emit };
 };
 const journal = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-provenance-")); roots.push(root);
+  const root = fs.mkdtempSync(path.join(keptMainRoot, "fabric-provenance-"));
   return path.join(root, "main-followups.json");
 };
 const toolBoundary = { message: { role: "assistant", stopReason: "toolUse" }, context: { pendingMessages: [] } };
@@ -239,8 +237,12 @@ describe("Fabric Main provenance at the Pi API", () => {
       expect(saved.handed).toBeUndefined();
       first.main.closeFollowUpDrain();
       const replay = fixture(true, [], true); replay.main.attachFollowUpDrain(replay.context, flushMs, file);
+      if (delivery === "nextTurn") {
+        expect(replay.pi.sendMessage).not.toHaveBeenCalled();
+        replay.emit("before_agent_start", { messageType: "user" });
+      }
       expect(replay.pi.sendMessage).toHaveBeenCalledOnce();
-      expect(replay.pi.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: delivery, triggerTurn: !ownerHalt,
+      expect(replay.pi.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: delivery, triggerTurn: delivery !== "nextTurn" && !ownerHalt,
         provenance: expected(sender, "replay", verification) });
       expect(replay.main.deliverAgent(request)).toMatchObject({ duplicate: true });
       expect(replay.pi.sendMessage).toHaveBeenCalledOnce();

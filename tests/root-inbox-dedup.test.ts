@@ -205,11 +205,25 @@ describe("confirmed persisted Main/inbox receipts (review F5)", () => {
     const file = h.manager().getSessionFile()!;
     const backup = `${file}.backup`;
     try {
+      const before = h.manager().getEntries();
+      const leaf = h.manager().getLeafId();
       fs.renameSync(file, backup); fs.mkdirSync(file);
-      // Injection is below the native in-memory index, at the real session append boundary.
-      expect(() => h.followUp()).toThrow();
+      try {
+        // Pi 1.10 rolls the in-memory index back when the real append fails.
+        expect(() => h.followUp()).toThrow();
+        expect(h.manager().getEntries()).toEqual(before);
+        expect(h.manager().getLeafId()).toBe(leaf);
+      } finally {
+        fs.rmdirSync(file); fs.renameSync(backup, file);
+      }
+      await inbox.next(h.session());
+      expect(h.receipts(inbox)).toEqual([]);
+      // Also exercise the older failure state: a carrier visible in memory but
+      // absent from the persisted session. Keep the divergent trace intact.
+      fs.copyFileSync(file, backup);
+      h.followUp();
+      fs.renameSync(file, `${file}.unconfirmed`); fs.renameSync(backup, file);
       expect(h.manager().getEntries().filter(entry => entry.type === "custom_message")).toHaveLength(1);
-      fs.rmSync(file, { recursive: true }); fs.renameSync(backup, file);
       await inbox.next(h.session()); // Drain BEFORE there is a shadow to recover.
       expect(h.receipts(inbox)).toEqual([]);
       h.main.closeFollowUpDrain(); h.reload();

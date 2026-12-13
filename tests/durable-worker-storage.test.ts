@@ -16,6 +16,16 @@ const prelude = () => `
   import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
   import { chmod, stat, readFile, writeFile, appendFile, unlink, mkdir, symlink, link } from 'node:fs/promises';
   import { join } from 'node:path';
+  // Newer storage accepts a batch of commits and publishes each stored sequence.
+  async function commit(storage, writes) {
+    if (storage.commit.length === 2) return storage.commit(writes, context);
+    const published = [];
+    const result = await storage.commit([writes], (index, seq) => published.push({ index, seq }), context);
+    assert.deepEqual(result, { kind: 'stored', stored: 1 });
+    assert.equal(published.length, 1);
+    assert.equal(published[0].index, 0);
+    return published[0].seq;
+  }
 `;
 function run(body: string) {
   return execFileSync(node, ["--input-type=module", "-e", prelude() + body], {
@@ -46,7 +56,7 @@ describe("durable worker exclusive storage (real Node SQLite)", () => {
         'import assert from "node:assert/strict"; import { openDurableWorkerStorage as acquire } from ' +
         JSON.stringify(${JSON.stringify(entry)}) + '; await assert.rejects(acquire(' + JSON.stringify(directory) + '), /locked/);']);
       const id = await owner.storage.mintId();
-      await owner.storage.commit([{ type: 'conversation', value: { id } }], context);
+      await commit(owner.storage, [{ type: 'conversation', value: { id } }]);
       assert.ok((await readFile(join(directory, 'store/main.jsonl'), 'utf8')).includes('conversation'));
       if (process.platform !== 'win32') {
         for (const [path, mode] of [[directory, 0o700], [join(directory, 'store'), 0o700],
@@ -80,12 +90,13 @@ describe("durable worker exclusive storage (real Node SQLite)", () => {
       };
       syncBuiltinESMExports();
       const owner = await acquire(join(process.cwd(), 'flush'));
-      await owner.storage.commit([{ type: 'conversation', value: { id: await owner.storage.mintId() } }], context);
+      flushed.length = 0;
+      await commit(owner.storage, [{ type: 'conversation', value: { id: await owner.storage.mintId() } }]);
       assert.ok(flushed.some(path => path.endsWith('main.jsonl')));
       flushed.length = 0;
       const id = await owner.storage.mintId();
-      await owner.storage.commit([{ type: 'document.create', record: { id, kind: 'flush-test', scope: { kind: 'session' } },
-        content: { kind: 'base', version: 1, value: { secret: 'payload' } } }], context);
+      await commit(owner.storage, [{ type: 'document.create', record: { id, kind: 'flush-test', scope: { kind: 'session' } },
+        content: { kind: 'base', version: 1, value: { secret: 'payload' } } }]);
       const payloadFlush = flushed.findIndex(path => path.endsWith('doc-' + id + '.jsonl'));
       const markerFlush = flushed.findIndex(path => path.endsWith('main.jsonl'));
       assert.ok(payloadFlush >= 0 && markerFlush > payloadFlush, JSON.stringify(flushed));
@@ -100,16 +111,18 @@ describe("durable worker exclusive storage (real Node SQLite)", () => {
       const fs = (await import('node:fs/promises')).default;
       const { syncBuiltinESMExports } = await import('node:module');
       const original = fs.open;
+      let denyFlush = false;
       fs.open = async (...args) => {
         const file = await original(...args);
-        if (String(args[0]).endsWith('main.jsonl')) file.sync = async () => { throw new Error('flush denied'); };
+        if (denyFlush && String(args[0]).endsWith('main.jsonl')) file.sync = async () => { throw new Error('flush denied'); };
         return file;
       };
       syncBuiltinESMExports();
       const owner = await acquire(join(process.cwd(), 'flush-failure'));
       const writes = [{ type: 'conversation', value: { id: await owner.storage.mintId() } }];
-      await assert.rejects(owner.storage.commit(writes, context), /poisoned/);
-      await assert.rejects(owner.storage.commit(writes, context), /poisoned/);
+      denyFlush = true; // Newer stores also flush the empty journal at creation.
+      await assert.rejects(commit(owner.storage, writes), /poisoned/);
+      await assert.rejects(commit(owner.storage, writes), /poisoned/);
       await owner.storage.close(context);
       await owner.release();
     `);
@@ -181,10 +194,10 @@ describe("durable worker exclusive storage (real Node SQLite)", () => {
     const directory = join(root, "crash");
     const child = spawn(node, ["--input-type=module", "-e", prelude() + `
       const owner = await acquire(${JSON.stringify(directory)});
-      await owner.storage.commit([{ type: 'conversation', value: { id: await owner.storage.mintId() } }], context);
+      await commit(owner.storage, [{ type: 'conversation', value: { id: await owner.storage.mintId() } }]);
       const docId = await owner.storage.mintId();
-      await owner.storage.commit([{ type: 'document.create', record: { id: docId, kind: 'crash-test', scope: { kind: 'session' } },
-        content: { kind: 'base', version: 1, value: { recovered: true } } }], context);
+      await commit(owner.storage, [{ type: 'document.create', record: { id: docId, kind: 'crash-test', scope: { kind: 'session' } },
+        content: { kind: 'base', version: 1, value: { recovered: true } } }]);
       // Simulate an interrupted next marker after a fully persisted commit.
       await appendFile(join(${JSON.stringify(directory)}, 'store/main.jsonl'), '{"format":');
       console.log('READY');

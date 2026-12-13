@@ -304,16 +304,30 @@ jobs:
         if: github.event_name == 'push'
         shell: bash
         run: |
-          stage="$RUNNER_TEMP/fabric-runtime"
+          stage=$(mktemp -d "$RUNNER_TEMP/fabric-runtime.XXXXXX")
           output="$RUNNER_TEMP/fabric-artifact"
-          mkdir -p "$stage" "$output"
+          mkdir -p "$output"
           git archive HEAD | tar -x -C "$stage"
-          cp -a dist node_modules "$stage/"
+          cp -a dist "$stage/"
+          # The test tree includes the development SDK. Production alone also installs
+          # locked peers; omit both so the runtime supplies the only copy of Pi.
+          (cd "$stage" && bun install --frozen-lockfile --production --omit=peer --ignore-scripts)
           git rev-parse HEAD > "$output/COMMIT"
           git rev-parse HEAD^{tree} > "$output/TREE"
           node --version > "$output/NODE-VERSION"
           bun --version > "$output/BUN-VERSION"
           tar -czf "$output/fabric-runtime.tar.gz" -C "$stage" .
+          # Check names in the actual archive, including aliases and nested dependencies.
+          python3 - "$output/fabric-runtime.tar.gz" <<'PY'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1]) as archive:
+              for entry in archive:
+                  if "/node_modules/" not in entry.name or not entry.name.endswith("/package.json"):
+                      continue
+                  package = json.load(archive.extractfile(entry))
+                  if package.get("name", "").startswith("@earendil-works/"):
+                      sys.exit(f"Private Pi package {package['name']} in {entry.name}")
+          PY
           (cd "$output" && sha256sum fabric-runtime.tar.gz > SHA256SUMS)
       - uses: actions/setup-node@v4
         with:

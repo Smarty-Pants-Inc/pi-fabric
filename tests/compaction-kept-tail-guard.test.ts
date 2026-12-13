@@ -92,7 +92,10 @@ describe("oversized projected kept-tail guard", () => {
       expect(result?.compaction).toMatchObject({ firstKeptEntryId: next, tokensBefore: event.preparation.tokensBefore, usage });
       expect(result?.compaction?.summary).toContain("Ordinary native task summary");
       expect(result?.compaction?.summary).toContain(notice(bytes(content), giant));
-      expect(result?.compaction?.details).toEqual({ readFiles: ["a.ts", "earlier.ts"], modifiedFiles: ["changed.ts"] });
+      // Pi adds summary timing and preserves encounter order. Check the exact file sets.
+      const files = result?.compaction?.details as { readFiles: string[]; modifiedFiles: string[] };
+      expect([...files.readFiles].sort()).toEqual(["a.ts", "earlier.ts"]);
+      expect(files.modifiedFiles).toEqual(["changed.ts"]);
       expect(h.requests).toHaveLength(1);
       const prompt = JSON.stringify(h.requests[0]!.messages);
       expect(prompt).toContain(notice(bytes(content), giant));
@@ -137,7 +140,8 @@ describe("oversized projected kept-tail guard", () => {
     expect(result?.compaction?.summary).not.toContain("omitted; raw entry");
     const prompt = JSON.stringify(h.requests[0]!.messages);
     expect(prompt).not.toMatch(/Normal sibling work|A{1000}|B{1000}|Abandoned overflow attempt/);
-    expect(result?.compaction?.details).toMatchObject({ modifiedFiles: ["changed.ts"] });
+    const files = result?.compaction?.details as { modifiedFiles: string[] };
+    expect([...files.modifiedFiles].sort()).toEqual(["changed.ts"]);
     expect(h.appendEntry).not.toHaveBeenCalled();
   });
 

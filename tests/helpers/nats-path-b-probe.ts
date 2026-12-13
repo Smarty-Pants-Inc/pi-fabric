@@ -139,15 +139,16 @@ export class WorkerClient {
   #cleanupProven = false;
   readonly forced: Array<{ pid: number; started: string }> = [];
 
-  constructor(configPath: string, env: NodeJS.ProcessEnv) {
+  constructor(configPath: string, env: NodeJS.ProcessEnv, traceRoot?: string) {
     const ownershipRoot = `${configPath}.ownership`;
     fs.mkdirSync(ownershipRoot, { mode: 0o700 });
     this.#launches = launchLog(ownershipRoot);
     const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
     fs.writeFileSync(configPath, `${JSON.stringify({ ...config,
       ownershipPreload: pathToFileURL(path.join(ownershipRoot, "launch-preload.mjs")).href })}\n`, { mode: 0o600 });
-    this.child = spawn(process.env.PI_FABRIC_PROBE_RUNTIME ?? "bun", [workerPath, configPath], {
-      cwd: repoRoot, env: { ...env, ...this.#launches.env }, stdio: ["pipe", "pipe", "pipe"],
+    const preload = traceRoot ? ["--preload", path.join(repoRoot, "tests/bun-trace-guard.mjs")] : [];
+    this.child = spawn(process.env.PI_FABRIC_PROBE_RUNTIME ?? "bun", [...preload, workerPath, configPath], {
+      cwd: repoRoot, env: { ...env, ...this.#launches.env, ...(traceRoot ? { TMPDIR: traceRoot } : {}) }, stdio: ["pipe", "pipe", "pipe"],
     });
     this.#tree = this.child.pid ? observeProcessTree(this.child.pid) : { processes: new Map() };
     for (const row of this.#tree.processes.values()) this.#retained.set(`${row.pid}:${row.processStartTime}`,
@@ -896,7 +897,10 @@ export async function runControlProbe(options: ControlProbeOptions) {
     const ownerConfig = workerConfigPath("owner", 0, ownerAgentDir, ownerRoot, hubBackend, ownerEventFile,
       options.holdAdmission ? { enabled: true, enteredFile: holdEnteredFile, releaseFile: holdReleaseFile,
         ...(options.operation ? { operation: options.operation } : {}) } : undefined);
-    const owner = new WorkerClient(ownerConfig, workerEnv(ownerAgentDir, projectRoot));
+    // Only the test's Bun owner replaces journals between admissions and on shutdown.
+    // Leave standalone benchmarks with external roots and custom runtime fixtures alone.
+    const traceRoot = process.env.VITEST_WORKER_ID && !process.env.PI_FABRIC_PROBE_RUNTIME ? runDir : undefined;
+    const owner = new WorkerClient(ownerConfig, workerEnv(ownerAgentDir, projectRoot), traceRoot);
     workers.push(owner);
     rssTimer = setInterval(sampleRss, 50);
     rssTimer.unref();

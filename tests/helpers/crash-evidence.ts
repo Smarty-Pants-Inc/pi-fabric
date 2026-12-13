@@ -2,6 +2,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+/** Mixed fixtures need live guarded journal renames and worker cleanup. Allocate
+ * directly under the pinned trace root, never a mutable tmpdir or an unguarded
+ * sibling. The caller owns no recursive teardown of this evidence directory. */
+export function createGuardedTraceDirectory(prefix: string): string {
+  const key = Symbol.for("pi-fabric.test-deletion-guard");
+  const guard = (process as typeof process & { [key]?: { root?: string } })[key];
+  if (!guard?.root || !prefix || /[/\\]/.test(prefix)) throw new Error("Expected a private guarded trace root and fixture name");
+  const traces = fs.mkdtempSync(path.join(guard.root, `${prefix}-traces-`));
+  console.warn(`Fixture traces kept in ${traces}`);
+  return traces;
+}
+
 /** Keep real session traces beside the disposable Vitest root, so test cleanup can never remove them. */
 export function createKeptTraceDirectory(prefix: string, overrideVariable = "FABRIC_TEST_TRACE_DIR"): string {
   return keptDirectory(`${prefix}-traces-`, overrideVariable, "Session traces");

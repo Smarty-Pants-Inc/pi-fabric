@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -8,16 +7,15 @@ import { MainAgentController } from "../src/main-agent.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { RootInbox } from "../src/topology/root-inbox.js";
 import { confirmedRootInboxSession, rootInboxMessage, rootInboxSession } from "./root-inbox-issued-fixture.js";
+import { createGuardedTraceDirectory } from "./helpers/crash-evidence.js";
 
-const roots: string[] = [];
 const me: MeshIdentity = { id: "session:recipient", name: "recipient", kind: "main" };
 const peer: MeshIdentity = { id: "session:sender", name: "sender", kind: "main" };
 const HOUR = 60 * 60_000;
 const TOPIC = "fleet.work.pi-fabric.3036";
 const withTopic = (data: unknown) => data && typeof data === "object" ? { topic: TOPIC, ...data } : data;
 const setup = (maxEventBytes = 64 * 1024) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-inbox-dedup-"));
-  roots.push(root);
+  const root = createGuardedTraceDirectory("fabric-inbox-dedup");
   const mesh = new MeshStore(path.join(root, "mesh"), maxEventBytes, 500);
   const entries: unknown[] = [];
   let now = Date.now();
@@ -34,7 +32,6 @@ const setup = (maxEventBytes = 64 * 1024) => {
 };
 afterEach(() => {
   vi.unstubAllEnvs();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
 describe("recipient-scoped shadow dedup (smarty-dev#3036)", () => {

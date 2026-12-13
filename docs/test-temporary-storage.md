@@ -1,10 +1,17 @@
 # Test temporary storage
 
-`bun run test -- <Vitest arguments>` uses `scripts/run-tests.mjs`. The launcher creates one private
+`node scripts/run-tests.mjs <Vitest arguments>` launches Vitest. The launcher creates one private
 run directory through `scripts/test-temp.ts`, then sets `TMPDIR`, `TMP` and `TEMP` before starting
 Vitest. `vitest.config.cts` reuses this owned root before fleet state or workers are created. Fixture
 directories and inherited child tools therefore stay beneath it. Direct config imports still create
 their own root. There is no shared `/tmp` fallback for long caller paths.
+
+Set `FABRIC_TEST_TRACE_DIR` to a private, persistent evidence directory before starting the run.
+Outside the Windows runner's stable job layout, the harness creates its private run directory
+there, not in disposable scratch. Without an override, keep the caller's temp directory. No exit
+hook or final copy is needed to preserve writes made before a worker dies. Treat the entire retained
+tree as sensitive. Do not remove it with caller cleanup. Choose a short evidence path for tests
+that need a short child `TMPDIR`; the existing path budgets still apply.
 
 The global setup is registered once on the root config, not on each project. Its teardown calls
 `cleanupIsolatedTestTemp()` after passing or failing runs. The config and setup share process-owned
@@ -12,14 +19,21 @@ cleanup callbacks. Each callback checks the original root and parent directory i
 current deletion-guard wrapper. Repeated cleanup is safe; a replacement directory is not removed.
 The exit fallback keeps the same pins and can retry a teardown blocked by a child handle.
 
+The worker guard and the owning cleanup callbacks both check for traces before recursive removal.
+They leave a trace-bearing tree in place (`TEST_TRACE_KEPT`), including incomplete files and their
+siblings. They do not follow symlinks into other trees. If inspection fails, removal is refused.
+Main still replaces and clears its active journal normally: before replacement or single-file
+removal, the guard retains the original inode under a fresh `kept-` directory with its run-relative
+path. If that link cannot be made, the operation fails rather than losing the file.
+
 The ordinary launcher starts Vitest in its own process group. It forwards `SIGTERM` and `SIGINT`,
 waits until the group has no active writer, then cleans its inode-pinned run root. It preserves the
 child's exit status, or reports `128 + signal` (143 for `SIGTERM`, 130 for `SIGINT`). This cleanup
 does not depend on Vitest teardown or the config process's exit callback.
 
-`SIGKILL` and a whole-scope timeout cannot run cleanup code. At the start of the next ordinary
-command, the helper scans direct `pi-fabric-vitest-*` children of the same caller `TMPDIR`. It
-removes only private harness-marked directories whose recorded owner pid and native process-start
+`SIGKILL` and a whole-scope timeout cannot run cleanup code. Without a trace override, the next
+ordinary command scans direct `pi-fabric-vitest-*` children of the same caller `TMPDIR`. It
+removes only trace-free private harness-marked directories whose recorded owner pid and native process-start
 identity no longer identify a live owner. On Linux, boot ID and kernel start ticks distinguish PID reuse.
 On other POSIX systems, whole-second `ps lstart` can preserve a stale root during same-second PID
 reuse, but never deletes a live-owner root; a later run sweeps it once the reusing process exits.
@@ -32,10 +46,9 @@ On Windows CI, the existing job-root adoption stays unchanged. A fresh private r
 itself is never adopted. Teardown does not remove this runner-owned path while an MSYS process can
 still pin its mount. The runner removes it at job end. Per-process fleet state keeps its own cleanup.
 
-The repository's deletion guard performs real deletes inside the pinned physical run root and
-refuses outside deletes locally. No archival recorded-delete preloader is shipped here. Any
-external recorder must delegate deletes inside this root, record or refuse outside requests, and
-must not archive deleted fixtures inside the tree. The `sol-brake-*` package-copy parents belong
+The repository's deletion guard performs real scratch deletes inside the pinned physical run root
+and refuses outside deletes locally. Any external recorder must respect the guard's retention
+decisions and record or refuse outside requests. The `sol-brake-*` package-copy parents belong
 to the separate `smarty-dev/bin/smarty-test-env` fix, not to this repository.
 
 Scope cut: smarty-dev#12182 carries the Unix-socket path budget for long fleet caller directories.

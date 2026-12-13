@@ -5,6 +5,7 @@
 // ponytail: a JS seam, not native race protection; helpers deleting through their own syscalls are out of reach.
 import fs from "node:fs";
 import { hostedOnly } from "../scripts/hosted-only.mjs";
+import { keepTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
@@ -126,18 +127,23 @@ function install() {
   const report = hostedOnly("outside-temp deletion reporting");
   const state = { report, root: pinRoot(), count: 0 };
 
-  /** An Error to refuse with, or undefined to delegate. */
-  const check = (operation, input, followFinal = false) => {
+  /** An Error to refuse with, or undefined to delegate. Only expose verified private targets. */
+  const check = (operation, input, followFinal = false, onPrivate) => {
     let raw;
+    let target;
     let outside;
     try {
       raw = rawPath(input);
       if (raw === undefined) return undefined; // Node rejects it before any syscall.
-      outside = state.root === undefined || !within(state.root, resolveTarget(raw, followFinal));
+      if (state.root !== undefined) target = resolveTarget(raw, followFinal);
+      outside = state.root === undefined || !within(state.root, target);
     } catch {
       outside = true; // Unresolvable: fail closed.
     }
-    if (!outside) return undefined;
+    if (!outside) {
+      onPrivate?.(target);
+      return undefined;
+    }
     state.count++;
     if (state.report) {
       const line = JSON.stringify({ path: raw ?? String(input), operation, caller: callerFrame() });
@@ -151,13 +157,25 @@ function install() {
     return error;
   };
 
+  const kept = Symbol("kept trace tree");
   const checkArgs = (operation, args, indexes, followFinal = false) => {
-    let first;
+    let first, target;
+    // For a rename only the destination can lose a revision. Check both
+    // operands before retaining anything, using the same physical resolution.
     for (const index of indexes) {
-      const error = check(operation, args[index], followFinal);
+      const error = check(operation, args[index], followFinal,
+        index === indexes.at(-1) ? path => { target = path; } : undefined);
       if (first === undefined && error) first = error;
     }
-    return first;
+    if (first || !target) return first;
+    if (!/rm|unlink|rename/i.test(operation)) return;
+    try {
+      if (/rm/i.test(operation) && args[1]?.recursive) {
+        if (keepTraceTree(target)) return kept;
+      } else {
+        pinTraceVersion(state.root, target);
+      }
+    } catch (error) { return error; }
   };
 
   // Node's filter covers root and recursive pairs, including its sync JS copy path.
@@ -191,6 +209,7 @@ function install() {
 
   const sync = (operation, original, indexes = [0], followFinal = false) => function guardedSync(...args) {
     const error = checkArgs(operation, args, indexes, followFinal);
+    if (error === kept) return;
     if (error) throw error;
     return Reflect.apply(original, this, args);
   };
@@ -198,14 +217,15 @@ function install() {
     const error = checkArgs(operation, args, indexes, followFinal);
     if (error) {
       const done = args.at(-1);
-      if (typeof done !== "function") throw error;
-      process.nextTick(done, error);
+      if (typeof done !== "function") throw error === kept ? new TypeError("Expected a callback") : error;
+      process.nextTick(done, error === kept ? null : error);
       return;
     }
     return Reflect.apply(original, this, args);
   };
   const promise = (operation, original, indexes = [0], followFinal = false) => function guardedPromise(...args) {
     const error = checkArgs(operation, args, indexes, followFinal);
+    if (error === kept) return Promise.resolve();
     if (error) return Promise.reject(error);
     return Reflect.apply(original, this, args);
   };

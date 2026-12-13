@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { windowsSecurityPowerShell } from "../src/storage/windows-powershell-command.ts";
 import { rememberFleetHost } from "./hosted-only.mjs";
+import { keepTraceTree } from "./test-traces.ts";
 
 // Pin immediately after creation or stale-marker validation: path ownership is not ownership of a replacement.
 const ownedRootCleanup = (directory: string, stillOwned: () => boolean = () => true): (() => void) => {
@@ -19,6 +20,10 @@ const ownedRootCleanup = (directory: string, stillOwned: () => boolean = () => t
       if (!current.isDirectory() || current.isSymbolicLink()
         || current.dev !== pin.dev || current.ino !== pin.ino
         || currentParent.dev !== parentPin.dev || currentParent.ino !== parentPin.ino) return;
+      // The config and launcher may never load the worker's fs guard. They
+      // must also keep traces left by a killed worker or an earlier crash.
+      try { if (keepTraceTree(directory)) return; }
+      catch (error) { console.error(String(error)); return; }
       // Config imports precede the deletion guard: look up the CURRENT wrapped remover.
       fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
@@ -249,7 +254,8 @@ export function sweepStaleTestTemp(base: string, identity: ProcessIdentity = tes
 /** Ordinary launcher entry: sweep before allocating and mark only this process's new root. */
 export function launcherTestTemp(): Record<"TMPDIR" | "TMP" | "TEMP", string> {
   const base = resolve(tmpdir());
-  sweepStaleTestTemp(base);
+  // A kept trace destination is never a scratch parent to sweep.
+  if (!process.env.FABRIC_TEST_TRACE_DIR) sweepStaleTestTemp(base);
   // A launcher is always a new owner, even if invoked from another run's environment.
   const inherited = process.env[testTempRunEnvironment];
   delete process.env[testTempRunEnvironment];
@@ -279,7 +285,18 @@ const inheritedLauncherRoot = (prefix: string): string | undefined => {
   return undefined;
 };
 
-/** Tests must never prune a real session's caches or leave their own behind. */
+/** Put the private run beneath the chosen evidence parent from the start.
+ * Nested config probes must stay inside the worker's existing private root. */
+function testTempBase(prefix: string): string {
+  const override = process.env.FABRIC_TEST_TRACE_DIR;
+  if (prefix !== testTempRunPrefix || !override || process.env.VITEST_WORKER_ID
+    || process.env.NODE_OPTIONS?.includes("test-deletion-guard.mjs")) return resolve(tmpdir());
+  const base = resolve(override);
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  return fs.realpathSync(base);
+}
+
+/** Tests must never prune a real session's caches. */
 export function isolatedTestTemp(prefix: string): Record<"TMPDIR" | "TMP" | "TEMP", string> {
   if (!prefix || prefix === "." || prefix === ".." || /[/\\]/.test(prefix)) {
     throw new Error("Test temp prefix must be a single name inside the test temp base");
@@ -291,7 +308,8 @@ export function isolatedTestTemp(prefix: string): Record<"TMPDIR" | "TMP" | "TEM
   }
   // Outside Windows runner jobs, long paths stay private. Socket fixtures that need shorter
   // paths must use a shorter caller TMPDIR or refuse explicitly; never use a shared /tmp fallback.
-  const directory = mkdtempSync(join(resolve(tmpdir()), prefix));
+  const directory = mkdtempSync(join(testTempBase(prefix), prefix));
+  if (prefix === testTempRunPrefix) console.warn(`Test trace root: ${directory}`);
   ownedTempCleanups().add(ownedRootCleanup(directory));
   return { TMPDIR: directory, TMP: directory, TEMP: directory };
 }

@@ -48,7 +48,9 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
   const preparing = gate(), preparation = gate(), completing = gate(), completion = gate();
-  const retryStarted = gate(), retryResponse = gate(), settled = gate();
+  const retryStarted = gate(), retryResponse = gate();
+  let settled = gate();
+  const alarms: string[] = [];
   const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
   const releases: Array<{ until: string; messageIds: string[] }> = [];
   const inputs: string[] = [];
@@ -90,7 +92,8 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
           });
           return send(message, options);
         });
-        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true, event => { releases.push(event); });
+        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true,
+          event => { releases.push(event); }, {}, event => { alarms.push(event.cause); });
         main.attachFollowUpDrain(ctx, flushMs, journal);
         // Register AFTER Main so the real drain sees the operation signal first.
         pi.on("session_before_compact", async event => {
@@ -126,8 +129,8 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
     handoffs, releases, inputs, turns, failures, journalItems, persisted, deliver,
     starts: () => starts,
     operation: () => operation,
-    outcomes, failedSettles, failedAt: () => failedAt,
-    observeDelivery: () => { observeRetry = true; },
+    alarms, outcomes, failedSettles, failedAt: () => failedAt,
+    observeDelivery: () => { settled = gate(); observeRetry = true; },
     async begin() {
       faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
         fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" })]);
@@ -329,6 +332,43 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, wallClock ? 70_000 : 15_000);
+});
+
+it.each([
+  ["OpenAI API error (503)", 60_000],
+  ["OpenAI API error (503):", 60_000],
+  ["cliproxyapi API error (400)", 60_000],
+  ["Server requested 90s retry delay (max: 60s). cliproxyapi API error (400)", 90_000],
+] as const)("keeps three %s failures on timed backoff in real Pi", async (errorMessage, initialDelay) => {
+  const f = await setup(120_000);
+  try {
+    // The pinned SDK predates Pi's sanitized format. Replay its successor's terminal
+    // messages through the real session, settlement hooks and timed inbox drain.
+    f.faux.setResponses([
+      ...Array.from({ length: 3 }, () => ({
+        ...fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+        recovery: { retryable: true },
+      })),
+      fauxAssistantMessage("recovered"),
+    ]);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    await f.session.prompt("start during the outage");
+    for (const delay of [initialDelay, 120_000, 240_000]) {
+      const receipt = f.deliver(`retry-${delay}`);
+      const until = new Date(f.failedAt() + delay).toISOString();
+      expect.soft(f.alarms).toEqual([]);
+      expect(receipt).toMatchObject({ triggered: false, reason: `provider-backoff until ${until}` });
+      const before = f.handoffs.length;
+      f.observeDelivery();
+      vi.advanceTimersByTime(delay - 1);
+      expect(f.handoffs).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      await f.waitForRetrySettlement();
+      expect(f.releases.at(-1)).toEqual({ until, messageIds: [receipt.messageId] });
+    }
+    expect(f.outcomes).toEqual(["error", "error", "error", "stop"]);
+    expect(f.alarms).toEqual([]);
+  } finally { await f.close(); }
 });
 
 describe("new deliveries after the provider block notice in real Pi", () => {

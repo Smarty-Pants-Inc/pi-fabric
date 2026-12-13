@@ -62,6 +62,7 @@ const realBrokerNatsSuites = [
   "tests/mesh-backend-migration-nats.test.ts",
   "tests/state-backend-nats-election.test.ts",
   "tests/state-backend-nats-publish-dedupe.test.ts",
+  "tests/state-backend-nats-publish-outcomes.test.ts",
   "tests/state-backend-nats-pull-recovery.test.ts",
   "tests/nats-auth-server.test.ts",
 ];

@@ -9,6 +9,7 @@ import { schemaRefAllowedInEnforce } from "./policy.js";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricSchemaConfig, FabricSchemaTrustedCommand } from "../config.js";
 import type { MeshIdentity, MeshStateEntry, MeshStore } from "../mesh/store.js";
+import { isMeshStateOutcomeUnknown } from "../mesh/state-outcome.js";
 import type { FabricInvocationContext } from "../protocol.js";
 import type { StateStore } from "../state/store.js";
 import {
@@ -44,7 +45,7 @@ interface BeforeImage {
 interface TransactionJournal {
   format: 1;
   id: string;
-  status: "prepared" | "applying" | "committed" | "rolled_back" | "quarantined";
+  status: "prepared" | "applying" | "confirming" | "committed" | "rolled_back" | "quarantined";
   before: BeforeImage[];
   createdAt: number;
   error?: string;
@@ -252,6 +253,10 @@ export class SchemaController {
         identity: this.identity,
       });
     } catch (error) {
+      if (isMeshStateOutcomeUnknown(error)) {
+        this.#activeHypotheses.delete(record.id); // endInvocation must not compensate the unresolved transition.
+        throw error;
+      }
       const certificateEntry = this.mesh.get(certificateKey);
       if (certificateEntry) {
         await this.mesh.put({
@@ -399,6 +404,11 @@ export class SchemaController {
 
       const workspaceEntry = this.#workspaceEntry();
       const nextGeneration = certificate.generation + 1;
+      // Persist the ambiguity boundary BEFORE sending: a killed writer cannot mark its own outcome unknown.
+      if (this.mesh.stateBackend === "nats") {
+        journal.status = "confirming";
+        atomicJsonWrite(journalPath, journal);
+      }
       await this.mesh.put({
         key: WORKSPACE_KEY,
         value: {
@@ -475,6 +485,12 @@ export class SchemaController {
         stateTransition,
       };
     } catch (error) {
+      if (isMeshStateOutcomeUnknown(error)) {
+        // Neither rollback nor endInvocation's abandonment writes are safe while the commit can still land.
+        this.#activeHypotheses.delete(input.hypothesisId);
+        this.#activeCertificates.delete(hashToken(input.certificate));
+        throw error;
+      }
       if (!consumed) throw error;
       if (committed) throw error;
       const rollbackError = journal ? this.#restoreBeforeImages(journal.before) : undefined;
@@ -851,7 +867,7 @@ export class SchemaController {
       const filePath = path.join(this.#journalRoot, name);
       try {
         const journal = JSON.parse(fs.readFileSync(filePath, "utf8")) as TransactionJournal;
-        if (journal.format !== 1 || journal.status !== "applying" || !Array.isArray(journal.before)) continue;
+        if (journal.format !== 1 || (journal.status !== "applying" && journal.status !== "confirming") || !Array.isArray(journal.before)) continue;
         const workspace = this.#workspaceEntry()?.value as SchemaWorkspaceRecord | undefined;
         if (
           workspace?.lastOutcome === "committed" &&
@@ -861,6 +877,8 @@ export class SchemaController {
           atomicJsonWrite(filePath, journal);
           continue;
         }
+        // Absence from a local projection is not a negative acknowledgement. Retain for reconciliation.
+        if (journal.status === "confirming") continue;
         const rollbackError = this.#restoreBeforeImages(journal.before);
         journal.status = rollbackError ? "quarantined" : "rolled_back";
         journal.error = rollbackError ? `crash recovery failed: ${rollbackError}` : "recovered incomplete transaction";

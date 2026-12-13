@@ -130,6 +130,8 @@ export interface MeshCommitEffects {
  *    replayable from state. A throw rejects the `writeBatch` promise, but the commit stands.
  */
 export interface StateBackendBatchInput {
+  /** NATS: aborting after a send stops waiting, not the server-side commit. */
+  signal?: AbortSignal;
   identity: MeshIdentity;
   ops: MeshBatchOperation[];
   prepare?: (view: MeshBatchView, fileRead?: unknown) => MeshBatchOperation[];
@@ -149,6 +151,7 @@ export interface StateBackendBatchInput {
 }
 
 export interface StateBackendPutInput {
+  signal?: AbortSignal;
   key: string;
   value: unknown;
   identity: MeshIdentity;
@@ -157,6 +160,7 @@ export interface StateBackendPutInput {
 }
 
 export interface StateBackendDeleteInput {
+  signal?: AbortSignal;
   key: string;
   ifVersion?: number;
 }

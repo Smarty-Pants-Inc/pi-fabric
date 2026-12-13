@@ -6,6 +6,7 @@ import type { NativeRecoveryBinding, NativeRecoveryCustodyReader, NativeRecovery
 import { appendDeliveryOutcome } from "../mesh/delivery-outcomes.js";
 import { MeshBackgroundQueue } from "../core/atomic-write.js";
 import type { MeshEvent, MeshIdentity, MeshStore } from "../mesh/store.js";
+import { saveMeshCheckpoint } from "../mesh/state-outcome.js";
 import {
   INBOX_HORIZON_MS, ROOT_ID_PREFIX, ROOT_INBOX_ACTION_KINDS, compareRootInboxEvents, crossIdentityReceipts, deliveryIdentity,
   eventReceipt, eventReceipts, isConfirmedRootInboxSession, rootInboxBudget, topicWorkReceipt, workKey,
@@ -1168,7 +1169,7 @@ export class RootInbox {
     if (text === this.#saved) { if (!this.#ackRecovery.size) this.#ackGenerationSaved = generation; return; }
     if (!now && this.#now() - this.#savedAt < SAVE_INTERVAL_MS) return;
     const immediate = immediateSnapshot(this.#state);
-    await this.mesh.put({ key: this.key, value: JSON.parse(text) as RootInboxState, identity: this.identity });
+    await saveMeshCheckpoint(this.mesh, this.key, JSON.parse(text) as RootInboxState, this.identity);
     this.#saved = text;
     if (!this.#ackRecovery.size) this.#ackGenerationSaved = generation;
     this.#savedImmediate = immediate;

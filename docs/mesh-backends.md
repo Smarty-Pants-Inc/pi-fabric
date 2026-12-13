@@ -54,11 +54,16 @@ placement retries, backoff, subsequent pending requests and post-create leader r
 `MeshStateNatsUnavailableError` (`FABRIC_MESH_STATE_NATS_UNAVAILABLE`, `reason: "placement-unavailable"`,
 `natsErrCode: 10005`), with the original sanitized cause. Other API/configuration/permission errors do not gain retries;
 the existing bounded transport-election/lost-ack handling is unchanged. Restore the peers, then retry the operation.
-- **A lost ack:** the CAS stored the batch, if at all, at exactly its base sequence plus 1. If the same-ID retry
-finds the original publish still in progress (JetStream `10158`), the backend waits within the remaining write
-budget for the projector to apply that batch ID at that sequence, without publishing again. If the retry instead
-fails the CAS, the backend reads that one message and compares the batch ID. An unconfirmed in-flight publish or
-a purged message means an unknown outcome (`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`), never a rerun.
+- **Write confirmation:** the projector must apply the exact encoded batch (ID, CAS base and all changes) at
+`base + 1` within the original write budget. Even a duplicate ACK alone does not prove content. The existing
+lost-ACK retries reuse the same ID and bytes. JetStream `10158` stops sending and waits only for projection;
+a CAS refusal after a lost ACK also checks the stored message at that slot. Only an unambiguous first-attempt
+CAS refusal permits a fresh plan. A conflict after a lost ACK, missing proof, wrong slot, late delivery or
+cancellation after sending (`writeSignal` on the store or `signal` on the write) means
+`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`, **not** a retryable lock timeout. The batch can still land. No
+commit callbacks run for an uncertain write; reconcile durable state before taking any further action. In
+particular, a pending state proposal isn't a rejection and an unresolved schema workspace commit retains its
+`confirming` journal for reconciliation rather than rolling the files back.
 - **Bounded replay:** every `snapshotEvery` messages (default 10 000; `compact()` on demand) a writer publishes a
 snapshot of the model, in chunks on the batch subject and one end record on `<stream>.snapshot`, as one CAS chain right
 after the model's sequence. It then purges the stream below the first chunk. Any commit inside the chain abandons the

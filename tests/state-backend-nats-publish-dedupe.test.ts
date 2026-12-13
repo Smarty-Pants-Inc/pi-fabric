@@ -51,8 +51,8 @@ it.skipIf(!binary)("an identical same-ID retry after a committed R3 publish is a
 
 // With no quorum the leader can reserve a message ID but cannot commit it. Keep the client on
 // that leader so the actual native timeout and the reply to the retry are both observable.
-it.skipIf(!binary || process.platform === "win32").each([true, false])(
-  "reconciles an in-flight R3 publish without sending again (quorum restored: %s)", async restore => {
+it.skipIf(!binary || process.platform === "win32").each(["restore", "expire", "wrong content", "abort"])(
+  "reconciles an in-flight R3 publish without sending again (%s)", async scenario => {
     cluster = await startNatsElectionCluster(binary!);
     const stream = "NATS_PENDING_PUBLISH";
     const subject = `${stream}.state`;
@@ -73,33 +73,51 @@ it.skipIf(!binary || process.platform === "win32").each([true, false])(
       const direct = await connectJetStream([host.clientUrl], { replicas: 3 });
       port = direct;
       const opened = await captureNatsConsumer(host.clientUrl, stream, () => NatsStateBackend.open({ port: direct,
-        stream, subject, snapshotSubject: `${stream}.snapshot`, maxEventBytes: 1024 * 1024, lockTimeoutMs: restore ? 5_000 : 2_000 }));
+        stream, subject, snapshotSubject: `${stream}.snapshot`, maxEventBytes: 1024 * 1024, lockTimeoutMs: scenario === "expire" ? 2_000 : 5_000 }));
       backend = opened.value;
       await waitForNatsConsumerReady(host.clientUrl, stream, opened.consumer);
 
+      const controller = new AbortController();
       const publish = direct.publish;
       const ids: string[] = [];
       const errors: (string | number)[] = [];
       direct.publish = async (topic, data, options) => {
         ids.push(options.msgID);
+        // Reserve the same ID with a different operation. The second (unaltered) frame still sees a native
+        // 10158; only the body stored by the real leader distinguishes these two outcomes.
+        if (scenario === "wrong content" && ids.length === 1) {
+          const other = JSON.parse(Buffer.from(data).toString());
+          other.changes[0].put.value = 44;
+          data = Buffer.from(JSON.stringify(other));
+        }
         try { return await publish(topic, data, options); }
         catch (error) {
           errors.push(error instanceof JetStreamApiError ? error.code : (error as Error).name);
-          if (restore && error instanceof JetStreamApiError && error.code === 10158) {
-            for (const peer of peers) expect(peer.child.kill("SIGCONT")).toBe(true);
+          if (scenario !== "expire" && error instanceof JetStreamApiError && error.code === 10158) {
+            if (scenario === "abort") setImmediate(() => controller.abort());
+            else for (const peer of peers) expect(peer.child.kill("SIGCONT")).toBe(true);
           }
           throw error;
         }
       };
       for (const peer of peers) expect(peer.child.kill("SIGSTOP")).toBe(true);
-      const write = backend.put({ key: "ns/x", value: 43, identity: { id: "writer", name: "writer", kind: "agent" } });
-      if (restore) {
-        await expect(write).resolves.toMatchObject({ value: 43, version: 1 });
+      const start = performance.now();
+      const write = backend.put({ key: "ns/x", value: 43, signal: controller.signal,
+        identity: { id: "writer", name: "writer", kind: "agent" } });
+      if (scenario === "restore") await expect(write).resolves.toMatchObject({ value: 43, version: 1 });
+      else await expect(write).rejects.toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
+      if (scenario === "abort") {
+        expect(controller.signal.aborted).toBe(true);
+        expect(performance.now() - start).toBeLessThan(3_000);
+        const applied = new Promise<void>(resolve => opened.value.subscribeStateChanges(resolve));
+        for (const peer of peers) expect(peer.child.kill("SIGCONT")).toBe(true);
+        await applied;
+      }
+      if (scenario === "expire") expect(backend.get("ns/x")).toBeUndefined();
+      else {
+        expect(backend.get("ns/x")).toMatchObject({ value: scenario === "wrong content" ? 44 : 43, version: 1 });
         expect(backend.diagnostics().nats).toMatchObject({ appliedSeq: 1, casRetries: 0 });
         expect((await manager.streams.info(stream)).state).toMatchObject({ last_seq: 1, messages: 1 });
-      } else {
-        await expect(write).rejects.toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
-        expect(backend.get("ns/x")).toBeUndefined();
       }
       expect(errors).toEqual(["TimeoutError", 10158]);
       expect(ids).toHaveLength(2);

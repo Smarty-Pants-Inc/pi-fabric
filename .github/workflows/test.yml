@@ -556,7 +556,7 @@ jobs:
             monitors=()
             for i in $(seq 1 "$nodes"); do monitors+=("n$i=http://127.0.0.1:$((8221 + i))"); done
             node scripts/nats-cluster-readiness.mjs "${monitors[@]}"
-            env NATS_SERVER_REQUIRED=1 NATS_STATE_PROFILE="$profile" NATS_SERVER_URL=nats://127.0.0.1:4222 NATS_MONITOR_URL=http://127.0.0.1:8222 bunx vitest run --retry=0 tests/mesh-state-backend.test.ts tests/mesh-state-backend-multiprocess.test.ts tests/mesh-backend-migration-nats.test.ts
+            env NATS_SERVER_REQUIRED=1 NATS_STATE_PROFILE="$profile" NATS_SERVER_URL=nats://127.0.0.1:4222 NATS_MONITOR_URL=http://127.0.0.1:8222 bunx vitest run --retry=0 tests/mesh-state-backend.test.ts tests/mesh-state-backend-multiprocess.test.ts tests/mesh-backend-migration-nats.test.ts tests/state-backend-nats-publish-outcomes.test.ts
             if [ "$profile" = cluster ]; then
               bunx vitest run --retry=0 tests/state-backend-nats-election.test.ts
               env NATS_EXPECTED_SERVER_VERSION=2.14.7 NATS_SERVER_REQUIRED=1 bunx vitest run --retry=0 tests/nats-transport-replicas.test.ts

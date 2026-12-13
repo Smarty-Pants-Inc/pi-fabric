@@ -98,6 +98,7 @@ import { MeshStore, meshOutageAlarmSink, RUNTIME_MESH_READ_CACHE_MS, type MeshBa
 import { CommitOutbox, withStateFence } from "../mesh/commit-outbox.js";
 import { MeshBackgroundQueue, MeshBackgroundRetry } from "../core/atomic-write.js";
 import { isMeshWriteDeferred } from "../core/atomic-write.js";
+import { isMeshStateOutcomeUnknown } from "../mesh/state-outcome.js";
 import { FabricControlPlane, controlOwnerIncarnation, controlActorBindingOptions, type FabricControlAcceptance, type FabricControlCommand } from "../topology/control-plane.js";
 import { MeshConsumptionPausedError, assertMeshConsumption } from "../topology/mesh-consumption.js";
 import { ParticipantDirectory } from "../topology/participant-directory.js";
@@ -1634,7 +1635,13 @@ export class ResidentHost {
           prepare: () => plan.stage([], [{ kind: "delivery", key: id, payload: record(rootId()) }], { durable: true }),
           afterCommit: view => { chosen = plan.run(view) === 1; } });
         await this.#deliveryCommits.retire().catch(() => undefined);
-      } catch { /* no commit: the original mailbox below */ }
+      } catch (error) {
+        // An unresolved route can still materialize in the durable outbox. Never choose a second mailbox.
+        if (isMeshStateOutcomeUnknown(error)) {
+          this.#deliveryCommitsRecovered = false;
+          throw error;
+        }
+      }
       if (!chosen) persist(this.config.rootId); // Unknown custody keeps the original mailbox.
     } else persist(rootId);
     this.#scheduleIdleCheck();
@@ -1691,7 +1698,7 @@ export class ResidentHost {
         // A restart after put but before unlink replays the SAME private delivery id. A CAS
         // conflict (including a consumed tombstone) means it was handed off already.
         if (!(error instanceof Error && error.message.startsWith(`Mesh compare-and-swap failed for ${key}: expected version 0,`))) {
-          if (isMeshWriteDeferred(error)) throw error; // no truncated rewrite for a refused write
+          if (isMeshWriteDeferred(error) || isMeshStateOutcomeUnknown(error)) throw error; // retain the exact outbox item
           await this.mesh.put({
             key, value: { ...publish, message: detachedPreview(publish.message, Math.max(1, this.config.mesh.eventContextChars)), data: { fabricTruncated: true } },
             identity: this.identity, ifVersion: 0,

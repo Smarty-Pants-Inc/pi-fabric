@@ -71,7 +71,10 @@ const CONNECTION_ERROR = /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIME
 /** The HTTP status at the head of a pi-ai formatted provider error, if any. */
 const statusOf = (message: string): number | undefined => {
   const head = message.replace(SERVER_RETRY_DELAY, "").slice(0, 200);
-  const match = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head);
+  // Pi's privacy-preserving Anthropic envelope can end at the status,
+  // without a colon or a provider body. Only recognize that exact label.
+  const match = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head) ??
+    /^Anthropic API error \((\d{3})\)$/.exec(head);
   const status = match ? Number(match[1]) : undefined;
   return status !== undefined && status >= 400 && status <= 599 ? status : undefined;
 };

@@ -46,44 +46,54 @@ export const runIncomingHeapProbe = () => {
   let headerVersion = 3;
   let currentSessionId = "heap-probe";
   let renderer: Renderer | undefined;
-  let start: ((event: unknown, context: unknown) => void) | undefined;
+  const handlers = new Map<string, (event: unknown, context: unknown) => void>();
   registerIncomingMessageRenderers({
-    on: (_name: string, callback: (event: unknown, context: unknown) => void) => { start = callback; },
+    on: (name: string, callback: (event: unknown, context: unknown) => void) => { handlers.set(name, callback); },
     registerMessageRenderer: (type: string, callback: Renderer) => {
       if (type === "pi-fabric-inbox") renderer = callback;
     },
   } as never, () => "collapsed");
-  start!({}, { sessionManager: {
-    getBranch: () => branch,
+  // The renderer updates its indexes at lifecycle boundaries, not on render.
+  const context = { sessionManager: {
+    getEntries: () => branch,
     getHeader: () => ({ version: headerVersion }),
     getSessionId: () => currentSessionId,
-  } });
+  } };
+  const rebuild = (event: "session_start" | "session_tree") => handlers.get(event)!({ type: event }, context);
   const render = (message: unknown): string[] => renderer!(message, { expanded: false, outputPad: 0 }, theme)?.render?.(200) ?? [];
 
   const first = agentEntry("entry-1", "old");
   branch = [first];
+  rebuild("session_start");
   render(inbox("old-copy", "old"));
   const oldSuppressed = render(inbox("old-copy-2", "old")).length === 0;
 
   const appended = agentEntry("entry-2", "new");
   branch = [first, appended];
+  handlers.get("message_end")!({ type: "message_end", message: { ...appended, role: "custom" } }, context);
   const appendSuppressed = render(inbox("new-copy", "new")).length === 0;
 
   const replacement = agentEntry("replacement", "replacement");
   branch = [replacement, appended]; // Same length/last ID, changed earlier prefix.
+  rebuild("session_tree");
   const sameLengthResetShown = render(inbox("old-after-fork", "old")).length > 0;
   branch = [agentEntry("replacement", "replacement"), agentEntry("entry-2", "new")];
+  rebuild("session_tree");
   const stableIdsSuppress = render(inbox("new-after-reload", "new")).length === 0;
   branch = [];
+  rebuild("session_tree");
   const shrinkResetShown = render(inbox("new-after-shrink", "new")).length > 0;
 
   branch = [agentEntry("reused-id", "before-version")];
+  rebuild("session_tree");
   render(inbox("before-version-copy", "before-version"));
   headerVersion++;
   branch = [agentEntry("reused-id", "after-version")];
+  rebuild("session_start");
   const versionResetShown = render(inbox("before-version-visible", "before-version")).length > 0;
   currentSessionId = "next-session";
   branch = [agentEntry("reused-id", "after-session")];
+  rebuild("session_start");
   const sessionResetShown = render(inbox("after-version-visible", "after-version")).length > 0;
 
   return {
@@ -99,6 +109,7 @@ export const runIncomingHeapProbe = () => {
       const slicedIdProbe = history.every((entry, index) =>
         entry.content.length === PARENT_BYTES && entry.id.length === 32 && entry.id === historyId(index));
       branch = history;
+      rebuild("session_tree");
       render(inbox("history-probe", "not-delivered")); // Actual registered inbox/index path.
       const historySuppressed = render(inbox("history-delivered-copy", "history-99")).length === 0;
       const references = [new WeakRef(history), ...history.map(entry => new WeakRef(entry))];

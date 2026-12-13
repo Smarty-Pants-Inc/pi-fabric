@@ -1,14 +1,12 @@
 /**
  * smarty-dev#8742: tell a provider error a retry cannot fix from one that backoff can.
  *
- * Pi exposes only the failed assistant message on an error turn: `stopReason`, the formatted
- * `errorMessage`, and `diagnostics`. Its `after_provider_response` hook fires only for a
- * successful response, and the SDK error object (status, headers, parsed body) is reduced to its
- * message before any extension sees it. The most structured evidence left is therefore the HTTP
- * status and the JSON body that every pi-ai provider formats into `errorMessage`:
+ * Pi exposes the failed assistant message, not the SDK error object. Alongside recovery and
+ * diagnostics, `errorMessage` can carry an HTTP status and, on older hosts, a JSON body:
  *
- * - Anthropic SDK: `409 {"type":"error","error":{"type":"invalid_request_error","message":"..."}}`
- * - OpenAI SDK via formatProviderError: `<provider> API error (409): {"type":"...",...}` or `409: {...}`
+ * - Pi's sanitized format: `<provider> API error (503)` with an optional `: <detail>`
+ * - Older Anthropic SDK: `409 {"type":"error","error":{"type":"invalid_request_error","message":"..."}}`
+ * - Older OpenAI SDK via formatProviderError: `<provider> API error (409): {"type":"...",...}` or `409: {...}`
  *
  * Pi drops response headers on errors. A bare 409 stays a conflict throttle; a 409 with a
  * non-retryable body type is non-retryable. A retry-after value survives only when Pi reports
@@ -68,12 +66,19 @@ const known = (value: string | undefined, allowed: ReadonlySet<string>): string 
 const SERVER_RETRY_DELAY = /^Server requested (\d+)s retry delay \(max: \d+s\)(?:\.\s*|$)/;
 const CONNECTION_ERROR = /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)\b|^(?:(?:API )?connection (?:error|refused|reset|timed out)|socket (?:hang up|timeout|timed out)|request timed out|fetch failed)\b/i;
 
+// A sanitized status needs a Pi error label and a boundary (end of line, closing wrapper
+// or separator). Match against the original text so clipping the prefix cannot create a boundary.
+const SANITIZED_STATUS = /^[\s\S]{0,200}?\b(?:error|request failed) \((\d{3})\)(?=[ \t]*(?:$|[\r\n)\]}.,;]|- ))/;
+
 /** The HTTP status at the head of a pi-ai formatted provider error, if any. */
-const statusOf = (message: string): number | undefined => {
-  const head = message.replace(SERVER_RETRY_DELAY, "").slice(0, 200);
-  const match = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head);
-  const status = match ? Number(match[1]) : undefined;
-  return status !== undefined && status >= 400 && status <= 599 ? status : undefined;
+const statusOf = (message: string): { status: number; sanitized: boolean } | undefined => {
+  const text = message.replace(SERVER_RETRY_DELAY, "");
+  const head = text.slice(0, 200);
+  const legacy = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head);
+  const match = legacy ?? SANITIZED_STATUS.exec(text);
+  if (!match) return undefined;
+  const status = Number(match[1]);
+  return status >= 400 && status <= 599 ? { status, sanitized: !legacy } : undefined;
 };
 
 interface ErrorBody { type?: string | undefined; code?: string | undefined; message?: string | undefined }
@@ -143,7 +148,8 @@ const routingMiss = (status: number, body: ErrorBody | undefined, message: strin
  * Classify a failed turn's assistant message; undefined when the turn did not fail. Non-retryable:
  * an HTTP 4xx other than 408, 429 and a throttling 409 (a 409 needs a non-retryable body type),
  * or the gateway's `compaction_affinity_missing`, except the gateway's exact 400 routing miss while
- * it restarts (see routingMiss). 429, 5xx and connection failures are retryable but do not share
+ * it restarts (see routingMiss). When only a sanitized status survives, keep Pi's retry decision
+ * and server delay. 429, 5xx and connection failures are retryable but do not share
  * the same hold policy. Unknown failures are basis "default", which Main counts toward its
  * unclassified-failure alarm.
  */
@@ -161,7 +167,8 @@ export const classifyProviderError = (turn: FailedTurn | undefined): ProviderErr
   if (diagnostics.some(diagnostic => diagnostic?.type === "provider_limit")) {
     return { retryable: true, backoff: "rate-limit", ...retryAfter, short: "provider_limit", basis: "diagnostic" };
   }
-  const status = statusOf(message);
+  const http = statusOf(message);
+  const status = http?.status;
   const body = bodyOf(message);
   const type = known(body?.type, KNOWN_TYPES) ?? known(body?.code, KNOWN_TYPES);
   const affinity = body?.code === AFFINITY || body?.type === AFFINITY || body?.message?.includes(AFFINITY) === true ||
@@ -174,8 +181,15 @@ export const classifyProviderError = (turn: FailedTurn | undefined): ProviderErr
   };
   const structuredAffinity = body?.code === AFFINITY || body?.type === AFFINITY;
   if (status !== undefined) {
-    if (status === 429) return { ...verdict(true, "status"), backoff: "rate-limit", ...retryAfter };
-    if (status === 408 || status >= 500) return { ...verdict(true, "status"), ...retryAfter };
+    // Pi classified the original response before stripping the reason (including the
+    // restart-time routing miss below). A bare label cannot contradict that evidence.
+    const sanitized = http?.sanitized && body === undefined;
+    if (status === 429 || (sanitized && retryAfterMs > 0)) {
+      return { ...verdict(true, "status"), backoff: "rate-limit", ...retryAfter };
+    }
+    if (status === 408 || status >= 500 || (sanitized && recovery?.retryable === true)) {
+      return { ...verdict(true, "status"), ...retryAfter };
+    }
     if (structuredAffinity) return verdict(false, "body");
     const bodyType = body?.type ?? body?.code;
     if (status === 409) return bodyType !== undefined && NON_RETRYABLE_TYPES.has(bodyType) ? verdict(false, "body") : verdict(true, "status");

@@ -25,6 +25,13 @@ describe("actor activation policy failures", () => {
     expect(activationBlockClass(failure.code)).toBe("hard");
   });
 
+  it("keeps an unreadable root lane retryable, not a model refusal", () => {
+    const laneUnresolved = "model example/opus (role task-agent) requires modelReason (host-approved model exception) " +
+      "(smarty-dev#1: lane-unresolved); modelReason must cite a ref listed in the host model-exceptions.json; no worker started";
+    expect(classifyActivationFailure({ lastError: laneUnresolved, laneUnresolved: true }))
+      .toMatchObject({ code: "lane-unresolved", transient: true });
+  });
+
   it("only retries the admission exit without a permanent cause", () => {
     expect(classifyActivationFailure({ lastError: exit })).toMatchObject({ code: "child-exit-before-admission", transient: true });
     expect(classifyActivationFailure({ lastError: exit, error: `${exit}:\n${denial}` })).toMatchObject({ code: "model-policy", transient: false });

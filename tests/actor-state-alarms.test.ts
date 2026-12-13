@@ -32,7 +32,7 @@ const waitFor = async (predicate: () => boolean, timeoutMs = 15_000): Promise<vo
 };
 const settle = () => new Promise(resolve => setTimeout(resolve, 250)); // about a dozen 20 ms sweeps
 
-const setup = (persistent = false) => {
+const setup = (persistent = false, tmpdirBudgetBytes?: number) => {
   const realNow = Date.now.bind(Date);
   const clock = { skew: 0, now: undefined as number | undefined };
   vi.spyOn(Date, "now").mockImplementation(() => clock.now ?? realNow() + clock.skew);
@@ -40,6 +40,7 @@ const setup = (persistent = false) => {
   roots.push(root);
   const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
   const agents = new AgentManager(process.cwd(), { ...DEFAULT_FABRIC_CONFIG.agents }, {
+    ...(tmpdirBudgetBytes === undefined ? {} : { shortTmpdirSource: () => ({ tmpdir: root, budgetBytes: tmpdirBudgetBytes }) }),
     workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(root, "runs") });
   const identity: MeshIdentity = { id: "session:test", name: "main", kind: "main", sessionId: "test" };
   const onDeliver = vi.fn<(request: FabricActorDeliveryRequest) => void | boolean | Promise<void | boolean>>();
@@ -269,7 +270,8 @@ describe("actor state alarms (smarty-dev#9332)", () => {
     // Fewer than three failures: the streak alarm has not fired; the drop alarm did.
     expect(s.alarms("actor-activation-blocked", actor.id)).toHaveLength(0);
     await s.actors.tell(actor.id, "FAIL_DIRECTIVE two");
-    await waitFor(() => !s.actors.status(actor.id).inFlightRun && s.actors.status(actor.id).queued === 0);
+    // During launch the queue is already empty but there is no run id yet. Wait for settlement.
+    await waitFor(() => s.actors.status(actor.id).activationBlocked?.count === 2);
     await settle();
     expect(s.alarms("actor-event-dropped", actor.id)).toHaveLength(1);
     s.clock.skew = 6 * HOUR + 1_000;
@@ -290,7 +292,8 @@ describe("actor state alarms (smarty-dev#9332)", () => {
   }, 60_000);
 
   it("unknown block: one failure with code unknown alarms once it is 30 min old, not after three failures", async () => {
-    const s = setup();
+    // Force the run-local TMPDIR fallback: its advisory is not evidence of a policy refusal.
+    const s = setup(false, 0);
     const actor = await s.actors.create({ name: "unknown", instructions: "Respond.", responseMode: "directive" });
     await s.actors.ask(actor.id, "FAIL_DIRECTIVE");
     expect(s.actors.status(actor.id).activationBlocked).toMatchObject({ code: "unknown", count: 1 });

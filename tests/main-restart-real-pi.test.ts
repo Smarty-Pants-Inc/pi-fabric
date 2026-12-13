@@ -18,7 +18,8 @@ describe("Main startup after a lost volatile handoff (smarty-dev#25435)", () => 
     const kept = createKeptTraceDirectory("main-restart");
     const journal = path.join(root, "main-followups", "journal.json");
     const counter = path.join(kept, "effects.jsonl");
-    const sessions = path.join(root, "sessions");
+    // Pi writes the session straight into the kept trace directory.
+    const sessions = path.join(kept, "sessions");
     const original = SessionManager.create(root, sessions);
     if (scenario !== "unflushed") {
       original.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
@@ -45,68 +46,71 @@ describe("Main startup after a lost volatile handoff (smarty-dev#25435)", () => 
     fs.mkdirSync(path.dirname(journal));
     const before = JSON.stringify({ version: 1, items: [item] });
     fs.writeFileSync(journal, before);
+    fs.writeFileSync(path.join(kept, "before.json"), before, { flag: "wx" });
     if (scenario === "halted") fs.writeFileSync(`${journal}.delivered`, JSON.stringify({ version: 1, ids: [], halted: true }));
-
-    const wake = scenario === "lost" || scenario === "drain off";
-    const faux = fauxProvider();
-    const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
-    modelRuntime.registerNativeProvider(faux.provider);
-    faux.setResponses([
-      ...(wake ? [fauxAssistantMessage(fauxToolCall("count_effect", {}), { stopReason: "toolUse" }), fauxAssistantMessage("counted")] : []),
-      fauxAssistantMessage("independent response"),
-    ]);
-    const starts: string[] = [];
-    const notifications: string[] = [];
-    let main!: MainAgentController;
-    const agentDir = path.join(root, "agent");
-    const loader = new DefaultResourceLoader({
-      cwd: root, agentDir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-      extensionFactories: [{ name: "restart", factory: pi => {
-        pi.registerTool({
-          name: "count_effect", label: "counter", description: "append a counter row", parameters: Type.Object({}),
-          execute: async call => {
-            fs.appendFileSync(counter, `${JSON.stringify({ call })}\n`);
-            return { content: [{ type: "text", text: "counted" }], details: {} };
-          },
-        });
-        pi.on("message_start", ({ message }) => {
-          if (message.role === "custom" && message.customType === customType) starts.push((message.details as { id: string }).id);
-        });
-        pi.on("session_start", (event, context) => {
-          main = new MainAgentController(pi, id, true, root, sessionId);
-          main.attachFollowUpDrain(context, scenario === "drain off" ? 0 : 60_000, journal, 600, undefined, undefined, event.reason === "startup");
-        });
-      } }],
-    });
-    await loader.reload();
-    const file = original.getSessionFile()!;
-    const { session } = await createAgentSession({
-      cwd: root, agentDir, modelRuntime, model: faux.getModel(), tools: ["count_effect"], resourceLoader: loader,
-      sessionManager: scenario === "unflushed" ? original : SessionManager.open(file, sessions),
-      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
-    });
+    // Main rewrites its journal in private temp; keep a create-only copy on every exit.
     try {
-      await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), notify: text => notifications.push(text) } });
-      await session.waitForIdle();
-      expect(starts).toEqual(wake ? [item.id] : []);
-      expect(faux.getPendingResponseCount()).toBe(1);
-      if (uncertain.includes(scenario)) {
-        expect(notifications.join(" ")).toContain("delivery is uncertain");
-        expect(JSON.parse(fs.readFileSync(journal, "utf8")).items).toMatchObject([{ id: item.id, restartHold: true }]);
-      }
-      if (scenario !== "halted") {
-        await session.prompt("independent input");
+      const wake = scenario === "lost" || scenario === "drain off";
+      const faux = fauxProvider();
+      const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
+      modelRuntime.registerNativeProvider(faux.provider);
+      faux.setResponses([
+        ...(wake ? [fauxAssistantMessage(fauxToolCall("count_effect", {}), { stopReason: "toolUse" }), fauxAssistantMessage("counted")] : []),
+        fauxAssistantMessage("independent response"),
+      ]);
+      const starts: string[] = [];
+      const notifications: string[] = [];
+      let main!: MainAgentController;
+      const agentDir = path.join(root, "agent");
+      const loader = new DefaultResourceLoader({
+        cwd: root, agentDir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        extensionFactories: [{ name: "restart", factory: pi => {
+          pi.registerTool({
+            name: "count_effect", label: "counter", description: "append a counter row", parameters: Type.Object({}),
+            execute: async call => {
+              fs.appendFileSync(counter, `${JSON.stringify({ call })}\n`);
+              return { content: [{ type: "text", text: "counted" }], details: {} };
+            },
+          });
+          pi.on("message_start", ({ message }) => {
+            if (message.role === "custom" && message.customType === customType) starts.push((message.details as { id: string }).id);
+          });
+          pi.on("session_start", (event, context) => {
+            main = new MainAgentController(pi, id, true, root, sessionId);
+            main.attachFollowUpDrain(context, scenario === "drain off" ? 0 : 60_000, journal, 600, undefined, undefined, event.reason === "startup");
+          });
+        } }],
+      });
+      await loader.reload();
+      const file = original.getSessionFile()!;
+      const { session } = await createAgentSession({
+        cwd: root, agentDir, modelRuntime, model: faux.getModel(), tools: ["count_effect"], resourceLoader: loader,
+        sessionManager: scenario === "unflushed" ? original : SessionManager.open(file, sessions),
+        settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
+      });
+      try {
+        await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), notify: text => notifications.push(text) } });
         await session.waitForIdle();
-        expect(faux.getPendingResponseCount()).toBe(0);
         expect(starts).toEqual(wake ? [item.id] : []);
+        expect(faux.getPendingResponseCount()).toBe(1);
+        if (uncertain.includes(scenario)) {
+          expect(notifications.join(" ")).toContain("delivery is uncertain");
+          expect(JSON.parse(fs.readFileSync(journal, "utf8")).items).toMatchObject([{ id: item.id, restartHold: true }]);
+        }
+        if (scenario !== "halted") {
+          await session.prompt("independent input");
+          await session.waitForIdle();
+          expect(faux.getPendingResponseCount()).toBe(0);
+          expect(starts).toEqual(wake ? [item.id] : []);
+        }
+        expect(fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").trim().split("\n").length : 0).toBe(wake ? 1 : 0);
+        expect(fs.existsSync(journal)).toBe(!wake && scenario !== "already appended");
+      } finally {
+        main?.closeFollowUpDrain();
+        session.dispose();
       }
-      expect(fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").trim().split("\n").length : 0).toBe(wake ? 1 : 0);
-      expect(fs.existsSync(journal)).toBe(!wake && scenario !== "already appended");
     } finally {
-      main?.closeFollowUpDrain();
-      session.dispose();
-      fs.writeFileSync(path.join(kept, "before.json"), before, { flag: "wx" });
-      for (const source of [file, journal, `${journal}.delivered`]) {
+      for (const source of [journal, `${journal}.delivered`]) {
         if (fs.existsSync(source)) fs.writeFileSync(path.join(kept, path.basename(source)), fs.readFileSync(source), { flag: "wx" });
       }
     }

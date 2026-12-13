@@ -11,11 +11,10 @@ from that SDK before loading extensions. It never launches a fallback CLI.
 When Bun launches the parent worker, the SDK runs through `node` on PATH
 and requires Node.js 24+, matching Fabric's declared engine.
 
-For `pi-durable`, provision `@earendil-works/pi-durable@1.1.0` and
-`@earendil-works/chord@1.1.0` as optional peers visible to Fabric in the
-runtime installation. Use a shared dependency tree with the runtime's Pi AI.
-The default `pi` runner needs neither engine. The durable worker fails closed
-if its engine or selected runtime SDK is missing.
+For `pi-durable`, the selected Pi runtime must supply `@earendil-works/pi-durable`
+and `@earendil-works/chord` from the same release as its SDK. The worker binds
+both engines and their Pi AI imports to that runtime. It rejects a missing
+or mismatched engine. The default `pi` runner needs neither engine.
 
 Set `agents.runner: "pi"` (or `runner: "pi"` per request) for the previous Pi CLI
 worker. Existing explicit configurations and stored actor runners are not
@@ -24,17 +23,15 @@ runtime's native `cli.js` using `PI_FABRIC_PI_BINARY`.
 
 ## Updating the development SDK
 
-Once a compatible host is published, set `PI_VERSION` to its exact version and
-update all four development pins and the lockfile together in Bash:
+After verifying the release artifact and publishing the same packages, run
+`bun run pin:pi /path/to/verified/pi-runtime` with the directory containing
+`node_modules`. This checks the six package identities, release versions and
+shared resolution before updating the development pins, both engine peer pins
+and the lockfile. Review the lockfile against the approved release before use.
 
-```sh
-bun add --dev --exact --ignore-scripts @earendil-works/{pi-agent-core,pi-ai,pi-coding-agent,pi-tui}@"$PI_VERSION"
-```
-
-The SDK tests read the coding-agent development pin. For a local compatibility
+SDK tests read the coding-agent development pin. For a local compatibility
 build, set `FABRIC_TEST_PI_VERSION` to the expected version of the installed
-candidate. This checks the selected host; it does not switch packages. Keep
-Durable and Chord on their separately qualified engine versions.
+candidate. This checks the selected host; it does not switch packages.
 
 ## Full Pi/Fabric host
 
@@ -104,8 +101,7 @@ the separate ID explicitly.
 Exports include `PiDurableRunner`, `PiDurableRunnerOptions`,
 `PiDurableStorageOptions`, `PiDurableStorageLease`, `PiDurableLocator`, and
 `PiDurableMessageOptions`. Import/construction stays lazy and does not register a
-runner. First use checks pinned `@earendil-works/pi-durable@1.1.0` and
-`@earendil-works/chord@1.1.0`. Credentials remain in Models/environment, never in
+runner. First use checks both engines against Fabric's exact Durable peer pin. Credentials remain in Models/environment, never in
 a locator.
 
 ### Leaf host setup

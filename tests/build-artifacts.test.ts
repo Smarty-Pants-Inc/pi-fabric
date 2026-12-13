@@ -36,6 +36,10 @@ describe("published build artifact guards", () => {
     const pin = manifest.devDependencies["@earendil-works/pi-coding-agent"];
     expect(pin).toMatch(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
     expect(manifest.dependencies["pi-fabric-worker-sdk"]).toBeUndefined();
+    for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
+      expect(manifest.devDependencies[name]).toBe(pin);
+      expect(manifest.peerDependencies[name]).toBe(pin);
+    }
     for (const name of Object.keys(manifest.peerDependencies)) {
       expect(manifest.peerDependenciesMeta[name]?.optional).toBe(true);
       expect(manifest.dependencies[name]).toBeUndefined();

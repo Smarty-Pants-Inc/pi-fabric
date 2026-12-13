@@ -25,7 +25,18 @@ try {
     if (!sdk) throw new Error("Durable workers require the selected Pi runtime's native cli.js and SDK (PI_FABRIC_PI_BINARY)");
     const sdkEntry = pathToFileURL(path.join(sdk, "index.js")).href;
     process.env.PI_PACKAGE_DIR = path.dirname(sdk);
-    const peers = ["@earendil-works/pi-coding-agent", "@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-tui", "typebox"];
+    // Durable and Chord ship with the selected runtime. Never take either
+    // from Fabric's installation: it may belong to a different release.
+    const fromSdk = module.createRequire(sdkEntry);
+    const { version } = fromSdk("../package.json");
+    for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
+      const peer = fromSdk(`${name}/package.json`);
+      if (peer.name !== name || peer.version !== version) {
+        throw new Error(`Durable workers require ${name}@${version} from the selected Pi runtime`);
+      }
+    }
+    const peers = ["@earendil-works/pi-coding-agent", "@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-tui",
+      "@earendil-works/pi-durable", "@earendil-works/chord", "typebox"];
     // Install before loading the engine: even its transitive AI imports must
     // resolve from this SDK. Package self-reference also covers SDK subpaths.
     module.registerHooks({

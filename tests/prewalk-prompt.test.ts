@@ -86,8 +86,8 @@ describe("prewalk prompt isolation", () => {
     expect(handler).toContain("restoreBorrowedInPlaceMain");
     // Recovery must precede the eager activation that may auto-arm: a restarted
     // process otherwise arms on the executor before Main can snap back.
-    expect(handler.indexOf("restoreBorrowedInPlaceMain")).toBeLessThan(
-      handler.indexOf("state.ensure(context)"),
-    );
+    const activation = handler.search(/await state\.ensure\(context(?:,|\))/);
+    expect(activation).toBeGreaterThanOrEqual(0);
+    expect(handler.indexOf("restoreBorrowedInPlaceMain")).toBeLessThan(activation);
   });
 });

@@ -17,6 +17,7 @@ import { createInterface } from "node:readline";
 import { EventEmitter } from "node:events";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import { removeAfterPinning } from "../scripts/test-traces.js";
 import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { normalizeFabricConfig, type FabricConfig } from "../src/config.js";
 import { FabricRuntimeState } from "../src/fabric-runtime-state.js";
@@ -342,7 +343,7 @@ async function cleanupPathB(root: string, sender: ReturnType<typeof runtimeFor>,
       try { await attempt(() => broker?.stop() ?? Promise.resolve()); }
       finally {
         vi.restoreAllMocks(); vi.unstubAllEnvs();
-        try { fs.rmSync(root, { recursive: true, force: true }); } catch (error) { failures.push(error); }
+        try { fs.rmSync(root, removeAfterPinning); } catch (error) { failures.push(error); }
       }
     }
   }
@@ -569,6 +570,7 @@ describe.skipIf(!binary || process.platform !== "linux")("Path B cross-process a
         senderSnapshotPaths: Object.keys(before).sort(), senderSnapshotUnchanged: true }));
     } finally {
       await cleanupPathB(root, sender, owner, inspector, broker);
+      expect(fs.existsSync(root)).toBe(false);
       expect(owner?.forced ?? []).toEqual([]); // Normal shutdown is still natural code 0, never a force-pass.
     }
   }, 90_000);

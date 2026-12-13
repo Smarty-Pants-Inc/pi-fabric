@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
 import fs from "node:fs";
+import { removeAfterPinning } from "../scripts/test-traces.js";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -245,7 +246,7 @@ describe("MeshStore", () => {
     if (damage === "unreadable") { fs.rmSync(index); fs.mkdirSync(index); }
     if (damage === "missing-segment") fs.rmSync(path.join(archiveDir, entry.file));
     if (damage === "short-segment") fs.truncateSync(path.join(archiveDir, entry.file), 10);
-    if (damage === "missing-root") fs.rmSync(archiveDir, { recursive: true, force: true });
+    if (damage === "missing-root") fs.rmSync(archiveDir, removeAfterPinning);
     if (damage === "missing-config") fs.rmSync(path.join(store.root, MESH_ARCHIVE_CONFIG));
     await expect(store.publish(packet)).rejects.toMatchObject({ name: "MeshDedupeRecoveryError", retryable: true });
     expect(fs.existsSync(base + ".pending.json")).toBe(true);

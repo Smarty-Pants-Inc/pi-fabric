@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
+import { removeAfterPinning } from "../scripts/test-traces.js";
 import { sweepStaleTestTemp } from "../scripts/test-temp.js";
 
 const scratch = () => fs.mkdtempSync(join(tmpdir(), "history-"));
@@ -20,7 +21,7 @@ it.each([
     const root = scratch();
     const file = join(root, "nested", name);
     fs.mkdirSync(dirname(file), { recursive: true });
-    fs.writeFileSync(file, "{");
+    fs.writeFileSync(file, "!");
     const inode = fs.statSync(file).ino;
     const sibling = join(root, "context");
     fs.writeFileSync(sibling, "same fixture");
@@ -34,7 +35,7 @@ it.each([
     await new Promise<void>((resolve, reject) => (fs.rmdir as typeof fs.rm)(Buffer.from(root), recursive,
       error => error ? reject(error) : resolve()));
     expect(fs.statSync(file).ino).toBe(inode);
-    expect(fs.readFileSync(file, "utf8")).toBe("{");
+    expect(fs.readFileSync(file, "utf8")).toBe("!");
     expect(fs.readFileSync(sibling, "utf8")).toBe("same fixture");
   });
 
@@ -64,11 +65,23 @@ it("preserves a Pi session through a harness close with asynchronous removal ret
   expect(SessionManager.open(file).getEntries()).toEqual(manager.getEntries());
 });
 
+it("keeps guard inspection out of product directory-read counters", () => {
+  const released = join(scratch(), ".lock.released.fixture");
+  fs.mkdirSync(released);
+  fs.writeFileSync(join(released, "owner"), "sentinel");
+  const reads = vi.spyOn(fs, "readdirSync");
+  try {
+    rmSync(released, cleanup);
+    expect(fs.existsSync(released)).toBe(false);
+    expect(reads).not.toHaveBeenCalled();
+  } finally { reads.mockRestore(); }
+});
+
 it("refuses uncertain cleanup before delegating and still removes ordinary scratch", async () => {
   const root = scratch();
   const file = join(root, "session.jsonl");
   fs.writeFileSync(file, "");
-  const listing = vi.spyOn(fs, "readdirSync").mockImplementationOnce(() => { throw new Error("unreadable"); });
+  const listing = vi.spyOn(fs, "lstatSync").mockImplementationOnce(() => { throw new Error("unreadable"); });
   try { await expect(rm(root, cleanup)).rejects.toThrow(/Refusing recursive cleanup/); }
   finally { listing.mockRestore(); }
   expect(fs.statSync(file).size).toBe(0);
@@ -113,8 +126,8 @@ it.each(["normal", "throw", "kill"])("keeps child traces through %s, owner clean
     import { launcherTestTemp, cleanupIsolatedTestTemp } from ${JSON.stringify(helper)};
     const root = launcherTestTemp().TMPDIR;
     const fixture = fs.mkdtempSync(join(root, "fixture-"));
-    fs.writeFileSync(join(fixture, "session.jsonl"), '{"type":"session"}\\n');
-    fs.writeFileSync(join(fixture, "followups.json"), '{"items":[');
+    fs.writeFileSync(join(fixture, "session.jsonl"), 'sentinel A');
+    fs.writeFileSync(join(fixture, "followups.json"), 'sentinel B');
     fs.writeSync(1, fixture);
     process.once("exit", () => fs.unlinkSync(join(fixture, "followups.json")));
     try {
@@ -135,6 +148,51 @@ it.each(["normal", "throw", "kill"])("keeps child traces through %s, owner clean
     if (mode === "throw") expect(child.stderr).toContain("synthetic failure");
   }
   sweepStaleTestTemp(base, () => null);
-  expect(fs.readFileSync(join(child.stdout, "session.jsonl"), "utf8")).toBe('{"type":"session"}\n');
-  expect(fs.readFileSync(join(child.stdout, "followups.json"), "utf8")).toBe('{"items":[');
+  expect(fs.readFileSync(join(child.stdout, "session.jsonl"), "utf8")).toBe("sentinel A");
+  expect(fs.readFileSync(join(child.stdout, "followups.json"), "utf8")).toBe("sentinel B");
+});
+
+it("does not delegate a marked removal if another trace arrives while pinning", async () => {
+  const root = scratch();
+  const first = join(root, "session.jsonl");
+  const late = join(root, "followups.json");
+  fs.writeFileSync(first, "sentinel");
+  const link = fs.linkSync;
+  const linking = vi.spyOn(fs, "linkSync").mockImplementationOnce((source, destination) => {
+    link(source, destination);
+    fs.writeFileSync(late, "late sentinel");
+  });
+  try { await expect(rm(root, removeAfterPinning)).rejects.toThrow(/Refusing recursive cleanup/); }
+  finally { linking.mockRestore(); }
+  expect(fs.readFileSync(first, "utf8")).toBe("sentinel");
+  expect(fs.readFileSync(late, "utf8")).toBe("late sentinel");
+});
+
+it.each(["copy", "mismatch", "volatile", "collision"])("verifies a create-only fallback before native removal: %s", async mode => {
+  const root = scratch();
+  const file = join(root, "session.jsonl");
+  const sentinel = Buffer.from([0xff, 0]);
+  fs.writeFileSync(file, sentinel);
+  const copy = fs.copyFileSync;
+  const link = vi.spyOn(fs, "linkSync").mockImplementationOnce(() => { throw Object.assign(new Error("no links"), { code: "EXDEV" }); });
+  let saved = "";
+  const copying = vi.spyOn(fs, "copyFileSync").mockImplementationOnce((source, destination, flags) => {
+    saved = String(destination);
+    if (mode === "collision") fs.writeFileSync(saved, "existing");
+    copy(source, destination, flags);
+    if (mode === "mismatch") fs.writeFileSync(saved, "wrong");
+    if (mode === "volatile") { fs.appendFileSync(file, "!"); fs.appendFileSync(saved, "!"); }
+  });
+  try {
+    if (mode === "copy") {
+      await rm(root, { ...removeAfterPinning, maxRetries: 20, retryDelay: 100 });
+      expect(fs.existsSync(root)).toBe(false);
+      expect(fs.readFileSync(saved)).toEqual(sentinel);
+    } else {
+      await expect(rm(root, removeAfterPinning)).rejects.toThrow(/Refusing recursive cleanup/);
+      rmSync(root, cleanup);
+      expect(fs.readFileSync(file).subarray(0, 2)).toEqual(sentinel);
+      if (mode === "collision") expect(fs.readFileSync(saved, "utf8")).toBe("existing");
+    }
+  } finally { copying.mockRestore(); link.mockRestore(); }
 });

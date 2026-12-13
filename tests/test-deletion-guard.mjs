@@ -5,7 +5,8 @@
 // ponytail: a JS seam, not native race protection; helpers deleting through their own syscalls are out of reach.
 import fs from "node:fs";
 import { hostedOnly } from "../scripts/hosted-only.mjs";
-import { isTestTrace, keepTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
+import { isTestTrace, keepTraceTree, pinBeforeRemoval, pinTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
+import threads from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
@@ -18,7 +19,8 @@ const stateKey = Symbol.for("pi-fabric.test-deletion-guard");
 const windows = process.platform === "win32";
 
 const selfUrl = new URL(import.meta.url);
-const inheritedRoot = selfUrl.searchParams.get("root");
+const threadRoot = "pi-fabric.test-deletion-guard.root";
+const inheritedRoot = selfUrl.searchParams.get("root") ?? threads.getEnvironmentData(threadRoot) ?? null;
 selfUrl.search = "";
 selfUrl.hash = "";
 const guardHref = selfUrl.href;
@@ -188,7 +190,15 @@ function install() {
       // marks the test failed. Cleanup must leave even a lone trace in place.
       const { refused, cleanup } = state.traceScope();
       const keepName = (refused || cleanup) && method !== "rename" && isTestTrace(target);
-      if (keepName || (treeRemoval && args[1]?.recursive)) {
+      const recursive = treeRemoval && args[1]?.recursive;
+      const live = !refused && !cleanup && target !== state.root;
+      if (recursive && live && args[1][pinBeforeRemoval] === true) {
+        pinTraceTree(state.root, target);
+      } else if (recursive && live && method === "rm" && isTestTrace(target)
+        && lstat(target, { throwIfNoEntry: false })?.isFile()) {
+        // rm({ recursive: true }) is also used to retire individual cache files.
+        pinTraceVersion(state.root, target);
+      } else if (keepName || recursive) {
         if (keepTraceTree(target)) return kept;
       } else {
         pinTraceVersion(state.root, target);
@@ -281,6 +291,19 @@ function install() {
   fs.cp = cpCallback("cp", fs.cp);
   fs.cpSync = cpSync("cpSync", fs.cpSync);
   fs.promises.cp = cpPromise("promises.cp", fs.promises.cp);
+  // Workers do not inherit a late NODE_OPTIONS change. Node also skips
+  // --import for CommonJS eval workers, so preload synchronously with --require.
+  // Environment data carries the same ceiling even with a custom Worker env.
+  threads.setEnvironmentData(threadRoot, state.root ?? sep);
+  const preload = `--require=${guardPath}`;
+  threads.Worker = class Worker extends threads.Worker {
+    constructor(file, options) {
+      // Node tolerates an inherited --expose-gc (the history project) but
+      // rejects it in explicit Worker options. Leave caller options intact.
+      const args = options?.execArgv ?? process.execArgv.filter(arg => arg !== "--expose-gc");
+      super(file, { ...options, execArgv: args.includes(preload) ? args : [preload, ...args] });
+    }
+  };
   syncBuiltinESMExports();
 
   process.once("exit", () => {

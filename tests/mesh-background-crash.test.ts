@@ -16,7 +16,7 @@ beforeAll(async () => {
 });
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 const probe = (mode: string): Promise<{ code: number | null; output: string }> => new Promise((resolve, reject) => {
-  const cwd = path.join(root, mode); fs.mkdirSync(cwd);
+  const cwd = fs.mkdtempSync(path.join(root, `${mode}-`)); // A retry must not replace the prior attempt's evidence.
   const child = spawn(process.execPath, ["--unhandled-rejections=strict", bundle, cwd, mode], { env: process.env });
   let output = "";
   child.stdout.on("data", chunk => { output += chunk; });

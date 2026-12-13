@@ -21,7 +21,7 @@ if (mode) {
   const file = join(fixture, cases[mode]);
   it("writes the trace before the failure point", () => {
     fs.mkdirSync(dirname(file), { recursive: true });
-    fs.writeFileSync(file, "{");
+    fs.writeFileSync(file, Buffer.from([0xff]));
     fs.writeFileSync(join(base, "original-path"), relative(base, file), { flag: "wx" });
     if (mode === "kill") process.kill(process.pid, "SIGKILL");
     if (mode === "failure") throw new Error("synthetic failure");

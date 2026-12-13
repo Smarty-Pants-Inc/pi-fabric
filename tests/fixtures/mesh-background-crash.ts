@@ -5,6 +5,7 @@ import path from "node:path";
 import { CapturedToolCatalog } from "../../src/capture/catalog.js";
 import { DEFAULT_FABRIC_CONFIG, normalizeFabricConfig } from "../../src/config.js";
 import { FabricRuntimeState } from "../../src/fabric-runtime-state.js";
+import { configureFabricDiagnostics, fabricDiagnosticsFile, flushFabricDiagnostics } from "../../src/core/diagnostics.js";
 import { MeshStore } from "../../src/mesh/store.js";
 import { withStateFence } from "../../src/mesh/commit-outbox.js";
 import { MeshProvider } from "../../src/providers/mesh-provider.js";
@@ -97,6 +98,7 @@ if (mode === "foreground") {
   await provider.invoke("put", { key: "probe", value: 2 }, {} as FabricInvocationContext);
   assert.equal(mesh.get("probe")?.value, 2);
 } else if (mode.startsWith("directory-")) {
+  configureFabricDiagnostics(mode);
   const directory = new ParticipantDirectory(mesh, { enabled: true, hostId: identity.id, rootId: identity.id, identity,
     heartbeatMs: mode === "directory-change" ? 60_000 : 100, leaseMs: 180_000,
     // Change refreshes do not retry an outage; use the resident host's admission lane.
@@ -119,6 +121,12 @@ if (mode === "foreground") {
   assert.ok(directory.list().some(value => value.name === "after"));
   assert.ok(mesh.listAll("topology/hosts/")[0]!.version > initial);
   await directory.close();
+  // ParticipantDirectory sends retries to private diagnostics, not the user's pane.
+  await flushFabricDiagnostics();
+  for (const line of fs.readFileSync(fabricDiagnosticsFile(mode), "utf8").trim().split("\n")) {
+    const row = JSON.parse(line);
+    if (row.source === "src/topology/participant-directory.ts" && row.level === "warning") console.log(row.message);
+  }
 } else if (mode === "actor-presence") {
   const agents = new AgentManager(root, { ...DEFAULT_FABRIC_CONFIG.agents, enabled: false }, { workerPath: path.join(root, "unused.mjs"), runRoot: path.join(root, "runs") });
   const actors = new ActorManager("crash-probe", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},

@@ -25,13 +25,37 @@ siblings. They do not follow symlinks into other trees. If inspection fails, rem
 A single session, journal, or `.delivered` index is enough, even without its companion files.
 The check includes nested Main records such as routes, successors and rotations under `main-followups`.
 
-During a running test, Main can replace and clear its active journal: before replacement or
-single-file removal the guard retains the original inode under a fresh `kept-` directory with its
-run-relative path. If the link fails, the guard refuses the operation and leaves the file in place.
-After a refusal in that attempt, and during test teardown and Node exit, even single-file `rm`
-and `unlink` leave traces at their original paths. A refusal does not affect a concurrent test or
-retry. `tests/test-trace-lifecycle.test.ts` checks those paths after separate `bunx vitest run`
-commands pass, fail, hit the deletion guard or lose a worker.
+During a running test, Main can replace or clear its active journal. The guard pins the old
+revision before replacement or single-file removal. This includes `rm` with `recursive: true`
+on a regular file, such as a memory cache. After a refusal in that attempt, and during teardown
+and Node exit, even single-file `rm` and `unlink` leave traces at their original paths. A refusal
+does not affect a concurrent test or retry. `tests/test-trace-lifecycle.test.ts` checks those paths
+after separate `bunx vitest run` commands pass, fail, hit the guard or lose a worker.
+
+### When removal is the behavior under test
+
+Only a live, private operation marked with the `pinBeforeRemoval` symbol in its `rm` options can
+retire a trace-bearing directory. The marker never grants access to a path. These are the callers:
+
+- `tests/nats-auth-path-b-actor-ask.test.ts`: `cleanupPathB` removes the private tree after joining
+  the runtime owners and shutting down the broker. Emergency teardown stays unmarked.
+- `tests/residency-commit-fence.test.ts`: the successful native retry after the simulated `EBUSY`
+  must remove the closed host's directory. Other harness closes keep their original paths.
+- `tests/mesh-store.test.ts`: the missing-root case must remove the archive before testing recovery.
+- `scripts/probe-native-process-placement.mjs`: the isolated profile and its scratch must be gone
+  when the placement probe returns.
+
+The guard first links each trace to its run-relative name under a fresh private `kept-` directory.
+On filesystems without hard links it accepts only a create-exclusive copy with identical bytes and
+an unchanged source. The `.pins` file records source and retained identities and lengths, never
+payloads. Uncertain inspection, a changing file, collision or failed verification stops the operation
+before native removal. `tests/test-trace-workers.test.ts` and `tests/test-trace-retention.test.ts`
+exercise the marked path with plain byte sentinels, including copy failure and nested Workers.
+
+Node children inherit the guard through `NODE_OPTIONS`. Worker threads, including CommonJS eval
+Workers, get a synchronous `--require` preload and the same private ceiling via Worker environment
+data. Native non-Node binaries such as `nats-server` do not run the JavaScript guard. The guard
+does not cover direct syscalls or turn JavaScript path checks into race-proof filesystem operations.
 
 The ordinary launcher starts Vitest in its own process group. It forwards `SIGTERM` and `SIGINT`,
 waits until the group has no active writer, then cleans its inode-pinned run root. It preserves the

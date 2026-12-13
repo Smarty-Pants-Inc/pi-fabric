@@ -40,15 +40,27 @@ type Details = { id: string; items?: Array<{ id: string }> };
 const ids = (details: Details): string[] => (details.items ?? [details]).map(item => item.id);
 type JournalItem = { id: string; handed?: boolean };
 
+// Main rewrites its journal atomically, which the suite's deletion guard allows only in
+// private temp. Keep the journal there while the case runs, then write a copy beside the
+// kept Pi session (create-only, never replacing a file) before the private directory is removed.
+const keepJournal = (root: string, traces: string) => {
+  for (const name of fs.readdirSync(root)) {
+    if (name.startsWith("followups.json")) fs.writeFileSync(path.join(traces, name), fs.readFileSync(path.join(root, name)), { flag: "wx" });
+  }
+};
+
 const setup = async (flushMs: number, nativeRetries?: number) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-backoff-real-pi-"));
   const journal = path.join(root, "followups.json");
-  const manager = SessionManager.create(root, createKeptTraceDirectory("main-backoff-real-pi"));
+  const traces = createKeptTraceDirectory("main-backoff-real-pi");
+  const manager = SessionManager.create(root, traces);
   const faux = fauxProvider();
   const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
   modelRuntime.registerNativeProvider(faux.provider);
   const preparing = gate(), preparation = gate(), completing = gate(), completion = gate();
-  const retryStarted = gate(), retryResponse = gate(), settled = gate();
+  const retryStarted = gate(), retryResponse = gate();
+  let settled = gate();
+  const alarms: string[] = [];
   const handoffs: Array<{ ids: string[]; idle: boolean; triggerTurn: boolean | undefined }> = [];
   const releases: Array<{ until: string; messageIds: string[] }> = [];
   const inputs: string[] = [];
@@ -85,7 +97,8 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
           });
           return send(message, options);
         });
-        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true, event => { releases.push(event); });
+        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true,
+          event => { releases.push(event); }, {}, event => { alarms.push(event.cause); });
         main.attachFollowUpDrain(ctx, flushMs, journal);
         // Register AFTER Main so the real drain sees the operation signal first.
         pi.on("session_before_compact", async event => {
@@ -129,8 +142,8 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
     handoffs, releases, inputs, turns, failures, journalItems, persisted, deliver,
     starts: () => starts,
     operation: () => operation,
-    outcomes, failedSettles, failedAt: () => failedAt,
-    observeDelivery: () => { observeRetry = true; },
+    alarms, outcomes, failedSettles, failedAt: () => failedAt,
+    observeDelivery: () => { settled = gate(); observeRetry = true; },
     async begin() {
       faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
         fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" })]);
@@ -182,6 +195,7 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
       } finally {
         vi.useRealTimers();
         session.dispose();
+        keepJournal(root, traces);
         // Only the private directory made by this fixture is removed.
         fs.rmSync(root, { recursive: true, force: true });
       }
@@ -198,7 +212,8 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
     const useWallClock = wallClock && !rateLimit;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-connection-real-pi-"));
     const agentDir = path.join(root, "agent");
-    const manager = SessionManager.create(root, createKeptTraceDirectory("main-connection-real-pi"));
+    const traces = createKeptTraceDirectory("main-connection-real-pi");
+    const manager = SessionManager.create(root, traces);
     const request = gate(), failed = gate(), recovered = gate();
     const errors: string[] = [];
     const handoffs: Array<{ at: number; ids: string[] }> = [];
@@ -331,9 +346,47 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
       session.dispose();
       server.closeAllConnections();
       await closeServer();
+      keepJournal(root, traces);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, wallClock ? 70_000 : 15_000);
+});
+
+it.each([
+  ["OpenAI API error (503)", 60_000],
+  ["OpenAI API error (503):", 60_000],
+  ["cliproxyapi API error (400)", 60_000],
+  ["Server requested 90s retry delay (max: 60s). cliproxyapi API error (400)", 90_000],
+] as const)("keeps three %s failures on timed backoff in real Pi", async (errorMessage, initialDelay) => {
+  const f = await setup(120_000);
+  try {
+    // The pinned SDK predates Pi's sanitized format. Replay its successor's terminal
+    // messages through the real session, settlement hooks and timed inbox drain.
+    f.faux.setResponses([
+      ...Array.from({ length: 3 }, () => ({
+        ...fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+        recovery: { retryable: true },
+      })),
+      fauxAssistantMessage("recovered"),
+    ]);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    await f.session.prompt("start during the outage");
+    for (const delay of [initialDelay, 120_000, 240_000]) {
+      const receipt = f.deliver(`retry-${delay}`);
+      const until = new Date(f.failedAt() + delay).toISOString();
+      expect.soft(f.alarms).toEqual([]);
+      expect(receipt).toMatchObject({ triggered: false, reason: `provider-backoff until ${until}` });
+      const before = f.handoffs.length;
+      f.observeDelivery();
+      vi.advanceTimersByTime(delay - 1);
+      expect(f.handoffs).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      await f.waitForRetrySettlement();
+      expect(f.releases.at(-1)).toEqual({ until, messageIds: [receipt.messageId] });
+    }
+    expect(f.outcomes).toEqual(["error", "error", "error", "stop"]);
+    expect(f.alarms).toEqual([]);
+  } finally { await f.close(); }
 });
 
 describe("new deliveries after the provider block notice in real Pi", () => {

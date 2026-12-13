@@ -84,7 +84,8 @@ describe("replacement session activation admission", () => {
     await h.sessionReady({ reason, sessionGeneration: "ready-generation" }, readyContext);
     expect(bootstrap).toHaveBeenCalledTimes(1);
     expect(ensure).toHaveBeenCalledTimes(1);
-    expect(ensure).toHaveBeenCalledWith(readyContext);
+    // A replacement is never a process startup, so restart recovery stays off.
+    expect(ensure).toHaveBeenCalledWith(readyContext, false);
     expect(eager).toHaveBeenCalledTimes(1);
     expect(eager).toHaveBeenCalledWith(readyContext);
     expect(rootWake.mock.calls.at(-1)?.[0]).toEqual(expect.any(Function));
@@ -104,7 +105,8 @@ describe("replacement session activation admission", () => {
     expect(bootstrap).toHaveBeenCalledTimes(1);
     expect(bootstrap).toHaveBeenCalledWith(context);
     expect(ensure).toHaveBeenCalledTimes(1);
-    expect(ensure).toHaveBeenCalledWith(context);
+    // Only a process startup reconciles handoffs left by an abrupt exit.
+    expect(ensure).toHaveBeenCalledWith(context, reason === "startup");
   });
 
   it("keeps the documented session_start fallback on hosts without session_ready", async () => {
@@ -119,7 +121,7 @@ describe("replacement session activation admission", () => {
     expect(bootstrap).toHaveBeenCalledTimes(1);
     expect(bootstrap).toHaveBeenCalledWith(context);
     expect(ensure).toHaveBeenCalledTimes(1);
-    expect(ensure).toHaveBeenCalledWith(context);
+    expect(ensure).toHaveBeenCalledWith(context, false);
   });
 
   it("invalidates a pending ready continuation on shutdown", async () => {

@@ -36,6 +36,10 @@ after separate `bunx vitest run` commands pass, fail, hit the guard or lose a wo
 
 ### Live removals
 
+Only registered `afterEach`, `afterAll` and `onTestFinished` callbacks have teardown scope while
+running. A `finally` in the test body is live. So are delayed timers and promise continuations
+from setup, previous tests and completed hooks, even if they run during another test.
+
 During module collection, `beforeAll`, a test body or a running Node child, recursive `rm` and
 `rmdir` inside private scratch have their native effect. The guard pins every trace before delegating, including when product
 code removes a cost ledger or a probe retires a large task tree. No opt-in is needed. The caller
@@ -64,6 +68,9 @@ The ordinary launcher starts Vitest in its own process group. It forwards `SIGTE
 waits until the group has no active writer, then cleans its inode-pinned run root. It preserves the
 child's exit status, or reports `128 + signal` (143 for `SIGTERM`, 130 for `SIGINT`). This cleanup
 does not depend on Vitest teardown or the config process's exit callback.
+
+Trace-bearing run roots are never swept. There is no automatic age or size limit on retained
+traces. With `FABRIC_TEST_TRACE_DIR` set, the launcher does not sweep that parent at all.
 
 `SIGKILL` and a whole-scope timeout cannot run cleanup code. Without a trace override, the next
 ordinary command scans direct `pi-fabric-vitest-*` children of the same caller `TMPDIR`. It

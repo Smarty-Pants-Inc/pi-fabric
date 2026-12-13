@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { isMainThread } from "node:worker_threads";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 
 // One trace per real Vitest invocation: a recognized sibling must not mask a lost file.
 const cases = {
@@ -67,6 +67,34 @@ if (mode) {
       expect({ collection, setup, nested, continuation: await continuation, body: retire() }).toEqual({
         collection: true, setup: true, nested: true, continuation: true, body: true,
       });
+    });
+  });
+
+  describe.sequential("escaped callbacks stay live", () => {
+    // The sentinel is an empty file. Resume the original chains, not a new
+    // callback in the observing test's scope. No timing race between cases.
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    const delayed: Promise<boolean>[] = [];
+    beforeAll(() => {
+      delayed.push(new Promise(resolve => setTimeout(() => resolve(ready.then(retire)), 0)));
+    });
+    afterEach(async () => {
+      await Promise.resolve();
+      expect(retire()).toBe(false);
+    });
+    it("starts work in a previous test and its finish hook", () => {
+      delayed.push(ready.then(retire));
+      onTestFinished(() => {
+        expect(retire()).toBe(false);
+        delayed.push(ready.then(retire));
+      });
+    });
+    it("really removes from a setup timer, finished contexts and finally", async () => {
+      try {
+        release();
+        expect(await Promise.all(delayed)).toEqual([true, true, true]);
+      } finally { expect(retire()).toBe(true); }
     });
   });
 

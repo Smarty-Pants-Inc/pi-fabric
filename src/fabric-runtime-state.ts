@@ -731,7 +731,7 @@ export class FabricRuntimeState {
   async initialize(
     context: ExtensionContext,
     bootstrapConfig?: FabricConfig,
-    options: { lifecycle?: () => boolean } = {},
+    options: { lifecycle?: () => boolean; startup?: boolean } = {},
   ): Promise<void> {
     // FabricState passes its activation lease; direct callers (tests, standalone hosts) keep a
     // lease bound to this same ctx, else bind for the runtime's life.
@@ -1202,6 +1202,7 @@ export class FabricRuntimeState {
           owns: id => mainInboxOwns(meshRoot, mainAgentId, id),
           active: () => this.#meshActivationReady() && live.current() && mainInboxActive(meshRoot, mainAgentId, inboxActivation),
         } : undefined,
+        undefined, options.startup,
       );
       if (meshConfig.enabled && mainAgent.local && mainAgent.id === `session:${sessionId}` && !this.#mainDrain) {
         // D3 seat drain (smarty-dev#15310): owner-only, local socket; never a mesh path.

@@ -1614,7 +1614,9 @@ describe("Main non-owner automatic decline and compaction recovery in a real Pi 
         sessionManager: SessionManager.inMemory(root), noTools: "all",
         settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: {
           enabled: true, keepRecentTokens: 1,
-          reserveTokens: faux.getModel().contextWindow - 1_000,
+          // Leave room for Pi's initial system projection on both host lines.
+          // Only the deliberately large second question should cross the threshold.
+          reserveTokens: faux.getModel().contextWindow - 4_000,
         } }),
       });
       sessions.push(session);
@@ -1626,14 +1628,17 @@ describe("Main non-owner automatic decline and compaction recovery in a real Pi 
           fauxAssistantMessage("peer before"), fauxAssistantMessage("peer after"),
         ]);
         await session.prompt("first question");
-        await session.prompt(`second question ${"x".repeat(8_000)}`);
+        expect(operationSignals).toHaveLength(0);
+        await session.prompt(`second question ${"x".repeat(24_000)}`);
         if (outcome === "automatic-decline") {
           expect(failures).toMatchObject([{ reason: "threshold", aborted: true, willRetry: false }]);
           // Pi 0.87 omits outcome; installed-host probes must observe the aborted settlement.
           expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "aborted"]);
         } else {
           expect(failures).toMatchObject([{ reason: "threshold", aborted: false, willRetry: false, errorMessage: "Auto-compaction failed: Summarization failed: summarizer unavailable" }]);
-          expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "error"]);
+          // Pi #339 preserves a completed turn if failed threshold compaction
+          // still fits the window. The failure event above remains mandatory.
+          expect(settlements).toEqual(settlements[0] === "unknown" ? ["unknown", "unknown"] : ["completed", "completed"]);
           recovering = true;
           await session.compact(); // Successful native operation, without any user input.
           expect(recovered).toBe(1);

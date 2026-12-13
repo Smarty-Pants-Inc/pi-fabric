@@ -148,11 +148,16 @@ This enforces both directions:
 
 This pairing check handles parallel calls, delayed results, reverse or
 malformed ordering, and malformed prior boundaries. During session compaction,
-the last tool-call group sets a minimum tail size. Only that required suffix
-can exceed `keepRecentTokens` or use space left by a shorter summary. The
-rendered result still has to meet the safety ceilings. If no legal cut keeps
-the group, Fabric warns and stops. Without a protected group, Fabric can use
-compact-all (`firstKeptEntryId: ""`) when no non-crossing boundary fits.
+only a pending tool exchange sets a minimum tail size. After context edits,
+the live conversation must end with an assistant tool call and its results,
+with no later assistant reply or new turn. A completed exchange is ordinary
+history, even when it contains the last tool call in the session. A new call
+protects its own group, not earlier chat.
+
+Only the pending group can exceed `keepRecentTokens` or use space left by a
+shorter summary. The rendered result still has to meet the safety ceilings.
+Without a protected group, Fabric can use compact-all (`firstKeptEntryId: ""`)
+when no non-crossing boundary fits.
 If the rendered deterministic summary would push the calibrated projection
 over the target, Fabric cancels
 the compaction to avoid persisting an expanding or over-budget result. If
@@ -417,13 +422,21 @@ extension so it receives the offer before its handler runs. Do not claim an
 operation your handler has already passed on: Pi will not call it again, and
 skipping Fabric's guard can leave an oversized preview in the retry.
 
-Without a claim, Fabric keeps the last assistant tool-call message and all
-its results in order after the summary, even if the group exceeds the usual
-`keepRecentTokens` budget. Guarded results keep their call IDs and visible
-spill paths. If the group and summary cannot fit the input window, Fabric
-warns and stops the turn with the session input intact. This fallback is not
-a server checkpoint. On a server-capable route, check that the native
-extension is installed, enabled and claiming the operation.
+Without a claim, Fabric keeps the pending assistant tool-call message and
+its parallel results in order after the summary so the next assistant can
+use them. Guarded results keep their call IDs and visible spill paths. Once
+the assistant replies or a new turn starts, later compactions can summarize
+that exchange. If keeping the pending group prevents a safe cut, Fabric
+warns and stops the turn with the session input intact. An unrelated summary
+decline does not abort the turn just because history contains a tool call.
+
+There is one recovery case for an oversized result without a spill file.
+If the group itself exceeds the available input budget and none of its
+results has a saved spill path, Fabric can move the whole exchange into
+Pi’s summary. It replaces oversized bodies with notices and appends the
+exact call IDs and raw session entry IDs for **all** results in that group.
+The retry can use these references without resending the oversized body.
+The raw session stays unchanged. This fallback is not a server checkpoint.
 
 For earlier replies over 50 KiB of serialized projected content, the kept-tail
 guard substitutes a notice in the summary input. A preview can cross this

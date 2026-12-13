@@ -141,19 +141,17 @@ describe("oversized projected kept-tail guard", () => {
     expect(h.appendEntry).not.toHaveBeenCalled();
   });
 
-  it("rewinds a prepared summary that already contains the final tool group", async () => {
-    const { manager } = fixture();
+  it("finds giants anywhere after the original kept boundary, not only its first tool group", async () => {
+    const { manager, first } = fixture();
     reply(manager, "a", text("small first reply"));
-    const next = manager.appendMessage(assistant([toolCall("b")]));
-    reply(manager, "b", text("x".repeat(100_000)));
-    const first = user(manager, "Retain this later request.");
+    manager.appendMessage(assistant([toolCall("b")]));
+    const giant = reply(manager, "b", text("x".repeat(100_000)));
+    const next = user(manager, "Retain this later request.");
     const h = harness(manager);
     const result = await handleKeptTailBeforeCompact(eventFor(manager, first), h.context, h.pi);
     expect(result?.compaction?.firstKeptEntryId).toBe(next);
-    expect(result?.compaction?.summary).not.toContain("omitted; raw entry");
-    const prompt = JSON.stringify(h.requests[0]!.messages);
-    expect(prompt).toContain("small first reply");
-    expect(prompt).not.toMatch(/x{1000}|b\.ts|Retain this later request/);
+    expect(result?.compaction?.summary).toContain(notice(bytes(text("x".repeat(100_000))), giant));
+    expect(JSON.stringify(h.requests[0]!.messages)).toContain("small first reply");
   });
 
   it("omits only earlier giants and keeps the latest parallel group without a marker", async () => {
@@ -174,34 +172,6 @@ describe("oversized projected kept-tail guard", () => {
     manager.appendCompaction(compaction.summary, compaction.firstKeptEntryId, compaction.tokensBefore, compaction.details, true, compaction.usage);
     expect(JSON.stringify(manager.buildSessionContext())).not.toContain("x".repeat(1000));
     expect(manager.getEntry(giant)).toMatchObject({ message: { content: text("x".repeat(100_000)) } });
-  });
-
-  it.each(["tool-group stop", "summary failure"])("leaves a %s unmarked even below the model threshold", async cause => {
-    const { manager, first } = fixture();
-    reply(manager, "a", text("x".repeat(100_000)));
-    const h = harness(manager);
-    const abort = vi.fn();
-    let handler!: (event: SessionBeforeCompactEvent, context: ExtensionContext) => unknown;
-    const pi = { ...h.pi, on(name: string, callback: typeof handler) { if (name === "session_before_compact") handler = callback; } } as unknown as ExtensionAPI;
-    registerCompactionHook(pi, { getEngine: () => "fabric", getThresholdTokens: () => 100_000 });
-    const event = eventFor(manager, first);
-    event.reason = "threshold";
-    if (cause === "tool-group stop") event.preparation.settings.reserveTokens = 110_000;
-    else h.auth.mockResolvedValue({ ok: false, error: "summary auth denied" } as never);
-    expect(await handler(event, { ...h.context, abort })).toStrictEqual({ cancel: true });
-    if (cause === "tool-group stop") expect(abort).toHaveBeenCalledOnce();
-    else expect(h.auth).toHaveBeenCalledOnce();
-  });
-
-  it("stops when the group fits alone but the rendered summary exceeds the window", async () => {
-    const { manager, first } = fixture();
-    reply(manager, "a", text("x".repeat(100_000)));
-    const h = harness(manager);
-    const event = eventFor(manager, first);
-    event.preparation.settings.reserveTokens = 128_000 - 25_030;
-    expect(await handleKeptTailBeforeCompact(event, h.context, h.pi)).toEqual({ cancel: true });
-    expect(h.requests).toHaveLength(1);
-    expect(h.notify).toHaveBeenCalledWith(expect.stringMatching(/Cannot fit.*tool-call group/), "warning");
   });
 
   it.each(["auth", "cancel", "summary", "summary-aborted"] as const)("vetoes %s failure without an unsafe native fallback or boundary append", async failure => {
@@ -234,13 +204,13 @@ describe("oversized projected kept-tail guard", () => {
   it.each([registerCompactionHook, registerLazyCompactionHook])("runs before either current engine and before threshold vetoes (%#)", async register => {
     const { manager, first } = fixture();
     reply(manager, "a", text("x".repeat(100_000)));
-    user(manager, "kept");
+    const next = user(manager, "kept");
     const h = harness(manager);
     let handler!: (event: SessionBeforeCompactEvent, context: ExtensionContext) => unknown;
     const pi = { ...h.pi, on(name: string, callback: typeof handler) { if (name === "session_before_compact") handler = callback; } } as unknown as ExtensionAPI;
     register(pi, { getEngine: () => "pi", getThresholdTokens: () => 1_000_000 });
     const event = eventFor(manager, first); event.reason = "threshold";
     const result = await handler(event, h.context);
-    expect(result).toMatchObject({ compaction: { firstKeptEntryId: first } });
+    expect(result).toMatchObject({ compaction: { firstKeptEntryId: next } });
   });
 });

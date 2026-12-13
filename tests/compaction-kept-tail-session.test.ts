@@ -24,6 +24,7 @@ it.each([
   { size: 100_000, register: registerLazyCompactionHook, owner: "fabric" },
   { size: 12_000, register: registerCompactionHook, owner: "fabric" },
   { size: 100_000, register: registerCompactionHook, owner: "too-large" },
+  { size: 100_000, register: registerLazyCompactionHook, owner: "summary-too-large" },
   { size: 100_000, register: registerLazyCompactionHook, owner: "declined" },
   { size: 100_000, register: registerLazyCompactionHook, owner: "checkpoint" },
   { size: 100_000, register: registerCompactionHook, owner: "cancel" },
@@ -41,7 +42,8 @@ it.each([
   const huge = spillPath ? "X".repeat(10_000) + '"'.repeat(size - 10_000) : "X".repeat(size);
   const preview = spillPath ? `${huge.slice(0, 45_000)} Full output saved to: ${JSON.stringify(spillPath)}` : huge;
   const projectedContent = [{ type: "text" as const, text: preview }];
-  const tooLarge = owner === "too-large";
+  const summaryTooLarge = owner === "summary-too-large";
+  const tooLarge = owner === "too-large" || summaryTooLarge;
   const warnings: string[] = [];
   let originalGroup: unknown[] = [];
   const requestKinds: string[] = [];
@@ -83,7 +85,7 @@ it.each([
       const provider: Provider = {
         id: "offline-kept-tail-session", name: "Offline kept-tail fixture",
         auth: { apiKey: { name: "Offline", check: async () => ({ type: "api_key", source: "fixture" }), resolve: async () => ({ auth: {} }) } },
-        getModels: () => [{ id: "fixture", name: "Fixture", provider: "offline-kept-tail-session", api: "offline-kept-tail-session", baseUrl: "http://invalid.local", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: tooLarge ? 10_000 : 8_000_000, maxTokens: 2048 }],
+        getModels: () => [{ id: "fixture", name: "Fixture", provider: "offline-kept-tail-session", api: "offline-kept-tail-session", baseUrl: "http://invalid.local", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: summaryTooLarge ? 12_500 : tooLarge ? 10_000 : 8_000_000, maxTokens: 2048 }],
         // The API-specific path does not consume the provider-neutral reasoning option.
         stream: (model, context) => provider.streamSimple(model, context),
         streamSimple(model, context, options) {
@@ -99,7 +101,7 @@ it.each([
           if (isSummary) {
             summaryInputs.push(request);
             summaryReasoning.push(options?.reasoning);
-            message.content = [{ type: "text", text: ordinarySummary }];
+            message.content = [{ type: "text", text: summaryTooLarge ? ordinarySummary.repeat(15) : ordinarySummary }];
           } else if (hasGiant) {
             message.content = [{ type: "text", text: "ABANDONED_OVERFLOW_ATTEMPT" }];
             message.stopReason = "error";
@@ -166,10 +168,33 @@ it.each([
     else expect(offered?.reason).toBe("overflow");
     const checkpoints = manager.getBranch().filter(entry => entry.type === "compaction");
     expect(manager.getBranch().some(entry => entry.type === "custom" && entry.customType === "fabric.kept-tail-boundary")).toBe(false);
-    if (owner === "cancel" || tooLarge || !spillPath) {
-      expect(requestKinds).toEqual(tooLarge ? ["tool-call"] : ["tool-call", "provider-overflow"]);
+    if (owner === "cancel" || tooLarge) {
+      expect(requestKinds).toEqual(!tooLarge ? ["tool-call", "provider-overflow"]
+        : summaryTooLarge ? ["tool-call", "native-summary"] : ["tool-call"]);
       expect(checkpoints).toHaveLength(0);
       if (owner !== "cancel") expect(warnings).toContainEqual(expect.stringMatching(/cannot fit.*tool-call group.*intact/i));
+    } else if (!spillPath) {
+      // The entire result is in the raw log. A multi-megabyte body cannot be
+      // retried verbatim, but the checkpoint must not lose its address.
+      expect(requestKinds).toEqual(["tool-call", "provider-overflow", "native-summary", "retry-answer"]);
+      expect(checkpoints).toHaveLength(1);
+      const compact = checkpoints[0]!;
+      const bytes = Buffer.byteLength(JSON.stringify(projectedContent));
+      expect(compact.summary).toContain(ordinarySummary);
+      expect(compact.usage).toEqual(usage);
+      expect(summaryReasoning).toEqual(["high"]);
+      expect(summaryInputs[0]).toContain("answer the ordinary task");
+      expect(summaryInputs[0]).toContain("SIBLING_RESULT");
+      for (const text of [compact.summary, ...summaryInputs, ...retryInputs]) {
+        expect(text).toContain(`${bytes} bytes from giant_fixture omitted; raw entry ${giantId} kept in the session file`);
+        expect(text).not.toMatch(/X{1000}|ABANDONED_OVERFLOW_ATTEMPT/);
+      }
+      for (const entry of manager.getBranch()) {
+        if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+        expect(compact.summary).toContain(entry.id);
+        expect(compact.summary).toContain(entry.message.toolCallId);
+      }
+      expect(session.getLastAssistantText()).toBe("Recovered answer.");
     } else {
       expect(checkpoints).toHaveLength(1);
       const compact = checkpoints[0]!;
@@ -203,10 +228,15 @@ it.each([
     const restored = SessionManager.open(manager.getSessionFile()!);
     expect(restored.buildSessionContext()).toEqual(manager.buildSessionContext());
     const messages = restored.buildSessionContext().messages;
-    const start = messages.findIndex(message => message.role === "assistant");
-    expect(messages.slice(start, start + 3)).toEqual(originalGroup);
-    if (checkpoints.length) expect(messages[start - 1]?.role).toBe("compactionSummary");
-    else expect(messages[start - 1]?.role).toBe("user");
+    if (!spillPath) {
+      expect(JSON.stringify(messages)).not.toMatch(/X{1000}|ABANDONED_OVERFLOW_ATTEMPT/);
+      expect(messages.some(message => message.role === "toolResult")).toBe(false);
+    } else {
+      const start = messages.findIndex(message => message.role === "assistant");
+      expect(messages.slice(start, start + 3)).toEqual(originalGroup);
+      if (checkpoints.length) expect(messages[start - 1]?.role).toBe("compactionSummary");
+      else expect(messages[start - 1]?.role).toBe("user");
+    }
   } finally {
     session?.dispose();
     await rm(cwd, { recursive: true, force: true });

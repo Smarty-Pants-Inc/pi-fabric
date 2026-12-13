@@ -1511,8 +1511,20 @@ describe("Main manual compaction completion authority in a real Pi session", () 
             await session.reload();
             expect(mains).toHaveLength(2);
           }
+          // Newer Pi reports a late deadline as a failed compaction. Respect
+          // the real backoff instead of mistaking delayed delivery for a halt.
+          const timedOut = outcome === "late-deadline" && phase === "before" && failures.length > 0;
+          if (timedOut) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
           const result = mains.at(-1)!.deliverAgent({ from: { id: "session:peer", name: "peer", kind: "main" },
             message: `peer ${phase} reload`, delivery, deliveryId: `completion-${phase}` });
+          if (timedOut) {
+            expect(result).toMatchObject({ triggered: false, reason: expect.stringContaining("provider-backoff until ") });
+            const until = Date.parse(result.reason!.replace("provider-backoff until ", ""));
+            await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+            expect(starts).toBe(initialStarts);
+            await vi.advanceTimersByTimeAsync(1);
+            vi.useRealTimers();
+          }
           await session.waitForIdle();
           const received = session.messages.filter(message => message.role === "custom" && message.customType === "pi-fabric-agent-message");
           expect(received).toHaveLength(phase === "before" ? 1 : 2);
@@ -1532,6 +1544,7 @@ describe("Main manual compaction completion authority in a real Pi session", () 
           expect(faux.state.callCount - initialCalls).toBe(2);
         }
       } finally {
+        vi.useRealTimers();
         session.abortCompaction();
         releaseCompletion?.();
         await compacting;

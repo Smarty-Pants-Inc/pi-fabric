@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import { messageRenderOptions } from "./helpers/message-render-options.js";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { HANDOFF_COMPLETION_MESSAGE_TYPE, queueHandoffCompletion } from "../src/agents/handoff-completion.js";
 import { registerHandoffCompletionRenderer } from "../src/ui/handoff-completion.js";
@@ -64,7 +65,7 @@ describe("handoff completion message", () => {
     expect(type).toBe(HANDOFF_COMPLETION_MESSAGE_TYPE);
     const message = { ...send("Implemented guard; tests passed; commit abc123"), role: "custom", timestamp: 1 };
     for (const expanded of [false, true]) {
-      const component = render(message, { expanded, outputPad: 1 }, {} as never)!;
+      const component = render(message, messageRenderOptions(expanded), {} as never)!;
       const lines = component.render(40);
       const text = lines.join("\n");
       expect(text).toContain("abc123");
@@ -72,7 +73,7 @@ describe("handoff completion message", () => {
       expect(text).not.toContain("Do not redo");
       expect(lines.every(line => visibleWidth(line) <= 40)).toBe(true);
     }
-    const restored = render({ ...message, details: undefined }, { expanded: true, outputPad: 0 }, {} as never)!;
+    const restored = render({ ...message, details: undefined }, messageRenderOptions(true, 0), {} as never)!;
     expect(restored.render(80).join("\n")).toContain("See the handoff tool result");
   });
 });

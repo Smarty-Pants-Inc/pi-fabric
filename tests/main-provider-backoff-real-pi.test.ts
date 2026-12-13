@@ -314,7 +314,9 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
       if (!useWallClock) await vi.advanceTimersByTimeAsync(1_000); // Existing one-shot Main recovery, not a fixture retry.
       await bounded(failed.promise, "BLOCKED after the second refused turn");
       await bounded(session.waitForIdle(), "failed Main idle");
-      expect(errors).toEqual(["Connection error.", "Connection error."]);
+      // Newer Pi includes the socket cause. Require two identical refusals on our own port.
+      expect(["Connection error.", `Connection error.: connect ECONNREFUSED 127.0.0.1:${port}`]).toContain(errors[0]);
+      expect(errors).toEqual([errors[0], errors[0]]);
       expect(body).toBe("");
       await listen(port);
       const restoredAt = Date.now();

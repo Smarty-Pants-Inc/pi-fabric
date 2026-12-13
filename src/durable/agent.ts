@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { harnessModels } from "./models.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord";
@@ -417,7 +418,7 @@ export class DurableAgent extends Agent {
         const value = Reflect.get(target, key, target);
         return typeof value === "function" ? value.bind(target) : value;
       } });
-      const harness = await Harness.open(borrowed, { models: this.durableOptions.models, registry: this.registry }, BACKGROUND_CONTEXT);
+      const harness = await Harness.open(borrowed, { models: harnessModels(this.durableOptions.models), registry: this.registry }, BACKGROUND_CONTEXT);
       this.engine = harness;
       this.root = await harness.root(BACKGROUND_CONTEXT);
       const ledger = await harness.snapshot(Ledger, this.root.id, BACKGROUND_CONTEXT);

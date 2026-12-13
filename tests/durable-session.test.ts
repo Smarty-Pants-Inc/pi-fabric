@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -237,7 +237,8 @@ describe("durable public SDK host", () => {
       expect(options?.headers).toMatchObject({ "x-model-header": "configured", "x-extension": "present" });
       // Faux has no HTTP payload/raw event parser; exercise the supplied provider callbacks.
       expect(await options?.onPayload?.({ original: true }, model)).toEqual({ changed: true });
-      await options?.onProviderStreamEvent?.({ type: "offline" }, model);
+      const notify: ((event: { type: "provider_stream_event" }, selected: typeof model) => void | Promise<void>) | undefined = options?.onProviderStreamEvent;
+      await notify?.({ type: "provider_stream_event" }, model);
       return fauxAssistantMessage("instrumented");
     }]);
     const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false },

@@ -1,7 +1,6 @@
 import { fabricToolLoadout } from "./core/tool-ownership.js";
 import { notifyDiagnostic, setPrewalkStatus } from "./core/diagnostics.js";
 import type { Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { TSchema } from "@earendil-works/pi-ai";
 import { Container, Text, type Component } from "@earendil-works/pi-tui";
 
 type AnyToolDefinition = ToolDefinition<any, any, any>;
@@ -19,7 +18,7 @@ import {
   withCodePreviewShell,
 } from "./ui/code-preview-shell.js";
 import { fabricExecTitleHintCached } from "./ui/fabric-title-hint.js";
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { queueHandoffFailureContinuation } from "./agents/handoff-continuation.js";
 import {
   createFabricPersistedExecutionDetails,
@@ -366,7 +365,7 @@ export const createFabricExecTool = (
       const maxLimit = context.expanded
         ? lines.length
         : Math.min(lines.length, baseLimit + MAX_FABRIC_CODE_TRANSFER_LINES);
-      const renderCodePreview = (limit: number, width: number): string[] => {
+      const renderCodePreview = (limit: number, width: number) => {
         const shown = lines.slice(0, limit);
         const lineNumberWidth = String(Math.max(1, shown.length)).length;
         const preview = shown

@@ -113,7 +113,7 @@ const render = (
   options: Partial<FabricConversationTranscriptRenderOptions> = {},
 ) => renderer.render(transcript, width, renderOptions(options));
 
-const plain = (lines: string[]) => lines.map(stripTerminalSequences);
+const plain = (lines: readonly string[]) => lines.map(stripTerminalSequences);
 
 describe("focused conversation native component rendering", () => {
   it("dispatches user and assistant messages through the exact native components with native spacing", () => {

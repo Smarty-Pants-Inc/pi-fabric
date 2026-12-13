@@ -1193,9 +1193,12 @@ describe("a delivery id across a kill, in real Pi sessions", () => {
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const persist = (manager as unknown as { _persist(entry: unknown): void })._persist.bind(manager);
     let failures = 0;
+    let insertedBeforeFailure = false;
     (manager as unknown as { _persist(entry: unknown): void })._persist = (entry) => {
       const value = entry as { type?: string; customType?: string };
       if (failures === 0 && value.type === "custom_message" && value.customType === "pi-fabric-agent-message") {
+        // Newer hosts roll back the in-memory insert when persistence throws.
+        insertedBeforeFailure = manager.getEntries().some(item => JSON.stringify(item).includes("rec-eio"));
         failures++;
         throw new Error("EIO: session file unwritable");
       }
@@ -1212,7 +1215,7 @@ describe("a delivery id across a kill, in real Pi sessions", () => {
     expect(failures).toBe(1);
     const file = manager.getSessionFile()!;
     const onDisk = () => fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes('"deliveryId":"rec-eio"')).length;
-    expect(manager.getEntries().some((entry) => JSON.stringify(entry).includes("rec-eio"))).toBe(true); // in memory only
+    expect(insertedBeforeFailure).toBe(true);
     expect(onDisk()).toBe(0);
     // Boundaries passed (turn_end, agent_settled); a later entry was written after the failed one.
     expect(fs.readFileSync(journal, "utf8")).toContain("rec-eio");

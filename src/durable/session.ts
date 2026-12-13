@@ -1,13 +1,13 @@
 // Worker-only: keep the SDK and durable engine out of Fabric's registration graph.
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { AgentOptions, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentOptions, AgentState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import type { Storage } from "@earendil-works/pi-durable";
 import {
   AgentSession, convertToLlm, DefaultResourceLoader, getAgentDir, ModelRuntime,
   SessionManager, SettingsManager,
-  type CreateAgentSessionOptions, type ExtensionRunner,
+  type AfterProviderResponseEvent, type CreateAgentSessionOptions, type ExtensionRunner, type ProviderStreamEvent,
 } from "@earendil-works/pi-coding-agent";
 import { DurableAgent } from "./agent.js";
 
@@ -108,17 +108,25 @@ export async function createDurableAgentSession(
       const runner = extensionRunnerRef.current;
       return runner?.hasHandlers("before_provider_request") ? runner.emitBeforeProviderRequest(payload) : payload;
     },
-    onResponse: async response => {
+    onResponse: async (response, requestModel?: AgentState["model"]) => {
       const runner = extensionRunnerRef.current;
-      if (runner?.hasHandlers("after_provider_response")) {
-        await runner.emit({ type: "after_provider_response", status: response.status, headers: response.headers });
-      }
+      if (!runner?.hasHandlers("after_provider_response")) return;
+      // A one-argument notification exposes only the status, never provider headers.
+      const { status } = response;
+      const type = "after_provider_response";
+      const event = requestModel && "headers" in response
+        ? { type, status, headers: response.headers }
+        : status === undefined ? { type } : { type, status };
+      await runner.emit(event as AfterProviderResponseEvent);
     },
-    onProviderStreamEvent: async (data, requestModel) => {
+    onProviderStreamEvent: async (data: unknown, requestModel?: AgentState["model"]) => {
       const runner = extensionRunnerRef.current;
-      if (runner?.hasHandlers("provider_stream_event")) {
-        await runner.emit({ type: "provider_stream_event", data, provider: requestModel.provider, api: requestModel.api, model: requestModel.id });
-      }
+      if (!runner?.hasHandlers("provider_stream_event")) return;
+      // The one-argument host sends a data-free notification, not a raw frame.
+      const event = requestModel
+        ? { type: "provider_stream_event", data, provider: requestModel.provider, api: requestModel.api, model: requestModel.id }
+        : { type: "provider_stream_event" };
+      await runner.emit(event as ProviderStreamEvent);
     },
     sessionId: sessionManager.getSessionId(),
     steeringMode: settingsManager.getSteeringMode(), followUpMode: settingsManager.getFollowUpMode(),

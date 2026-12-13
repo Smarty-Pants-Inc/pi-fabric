@@ -5,6 +5,8 @@ import { registerIncomingMessageRenderers } from "../src/ui/incoming-messages.js
 import { rootInboxMessage } from "../src/topology/root-inbox.js";
 import type { MeshEvent, MeshIdentity } from "../src/mesh/store.js";
 
+import { messageRenderOptions } from "./helpers/message-render-options.js";
+
 type CustomMessage = Parameters<MessageRenderer>[0];
 
 const theme = {
@@ -44,7 +46,7 @@ const harness = () => {
   const context = { sessionManager } as unknown as ExtensionContext;
   for (const handler of handlers.get("session_start") ?? []) handler({}, context);
   const render = (value: CustomMessage): readonly string[] | undefined =>
-    renderers.get(value.customType)!(value, { expanded: false, outputPad: 1 }, theme)?.render(200);
+    renderers.get(value.customType)!(value, messageRenderOptions(false), theme)?.render(200);
   return {
     render,
     renderer: renderers.get("pi-fabric-inbox")!,

@@ -13,8 +13,10 @@ type Advance = (publication: CommitPublication) => void;
 // Both APIs deliver committed entries synchronously until the harness closes.
 function observeCommits(harness: { subscribeCommits(advance: Advance): void } |
   { observeCommits(observer: { advance: Advance; end(): void }): void }, advance: Advance): void {
-  if ("observeCommits" in harness) harness.observeCommits({ advance, end() {} });
-  else harness.subscribeCommits(advance);
+  // Pi 1.2 also has an internal observeCommits *function* listener. Its
+  // public subscribeCommits is the discriminator for the old API.
+  if ("subscribeCommits" in harness) harness.subscribeCommits(advance);
+  else harness.observeCommits({ advance, end() {} });
 }
 
 // This is deliberately a worker-only module. The Harness scheduler owns both

@@ -72,6 +72,7 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
 
   it.each([
     { scenario: "different release", ...mismatch, target: "hub" },
+    { scenario: "ongoing release drift after the recipient changes", ...mismatch, target: "handoff" },
     { scenario: "same release", install: hubRelease, agentRelease: hubRelease, comparison: "match", target: "hub" },
     { scenario: "agent without an advertised release", install: "unversioned", agentRelease: null, comparison: "unknown",
       warning: unknownWarning, target: "hub" },
@@ -85,17 +86,21 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
     fs.mkdirSync(runtime, { mode: 0o700 });
     const open = (name: string) => new MeshStore(path.join(root, name), 256 * 1024, 500, { stateBackend: "file" });
     const hub = open("hub"), agent = open("agent");
+    let passed = false;
     try {
       const owner = await nativeRoot(hub, "owner");
       const sender = await nativeRoot(agent, "sender");
-      const to = target === "hub" ? owner.id : sender.id;
+      const spoke = target === "spoke" || target === "legacy-spoke";
+      const recipients = target === "handoff" ? [owner.id, (await nativeRoot(hub, "successor")).id] : [spoke ? sender.id : owner.id];
       const cursor = path.join(root, "cursor.json");
-      const env = { PATH: process.env.PATH, HOME: root, XDG_RUNTIME_DIR: runtime, TMPDIR: root, NODE_OPTIONS: process.env.NODE_OPTIONS,
-        PI_FABRIC_MESH_STATE_BACKEND: "file", PI_FABRIC_MESH_ALARM_TO: to };
+      const baseEnv = { PATH: process.env.PATH, HOME: root, XDG_RUNTIME_DIR: runtime, TMPDIR: root, NODE_OPTIONS: process.env.NODE_OPTIONS,
+        PI_FABRIC_MESH_STATE_BACKEND: "file" };
       const releaseAlarms = (mesh: MeshStore) => mesh.read({ topic: "ops.owner" }).filter(event => event.kind === "bridge.release.alarm");
       // Restart the same link twice with its cursor and both meshes intact.
-      const starts = target === "hub" && comparison === "mismatch" ? 3 : 1;
+      const starts = comparison === "mismatch" ? 3 : 1;
       for (let start = 1; start <= starts; start++) {
+        const to = recipients[start - 1] ?? recipients.at(-1)!;
+        const env = { ...baseEnv, PI_FABRIC_MESH_ALARM_TO: to };
         const output = path.join(traces, `start-${start}`);
         fs.mkdirSync(output);
         const child = spawn(process.execPath, [bin(hubRelease), "run", "--mesh", hub.root, "--name", "hub", "--remote", "remote",
@@ -133,20 +138,20 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
           const releaseAlarm = { from: alarmSender, to, text: warning, data: expectedStatus };
           if (warning) await vi.waitFor(() => {
             expect(stderr.split("\n").filter(line => line.startsWith("mesh-bridge: WARN "))).toEqual([`mesh-bridge: WARN hub <-> remote: ${warning}`]);
-            expect(releaseAlarms(hub)[0]).toMatchObject(releaseAlarm);
+            expect(releaseAlarms(hub).filter(event => event.to === to)).toMatchObject([releaseAlarm]);
           }, { timeout: 2_000 });
           else {
             expect(stderr).not.toContain("mesh-bridge: WARN ");
             expect(releaseAlarms(hub)).toEqual([]);
           }
-          if (target !== "hub") {
+          if (spoke) {
             // This known alarm follows the release alarm on the same sender, topic and route.
             const control = await hub.publish({ topic: "ops.owner", kind: "bridge.delivery-age.alarm", from: alarmSender, to });
             await vi.waitFor(() => {
               ready();
-              expect(agent.read({ topic: "ops.owner" }).filter(event => event.kind === control.kind)).toMatchObject([
-                { from: alarmSender, to, verification: "bridge", data: { bridge: { id: control.id } } },
-              ]);
+              const controls = agent.read({ topic: "ops.owner" }).filter(event => event.kind === control.kind);
+              expect(controls).toHaveLength(start);
+              expect(controls.at(-1)).toMatchObject({ from: alarmSender, to, verification: "bridge", data: { bridge: { id: control.id } } });
             }, { timeout: 10_000 });
             if (target === "spoke") expect(releaseAlarms(agent)).toMatchObject([{ ...releaseAlarm, verification: "bridge",
               data: { ...expectedStatus, bridge: { from: "hub", id: releaseAlarms(hub)[0]!.id } } }]);
@@ -170,13 +175,19 @@ describe.skipIf(process.platform === "win32")("bridge agent release over a real 
         }
       }
       if (warning) {
-        expect(releaseAlarms(hub)).toHaveLength(1);
-        expect(releaseAlarms(hub)[0]!.dedupeKey).toBe(`bridge-release:hub:remote:${hubRelease}:${agentRelease ?? "unknown"}`);
+        expect(releaseAlarms(hub)).toMatchObject(recipients.map(to => ({
+          to, dedupeKey: `bridge-release:hub:remote:${hubRelease}:${agentRelease ?? "unknown"}:${to}`,
+        })));
       }
+      passed = true;
     } finally {
       hub.closeState();
       agent.closeState();
-      retainMeshFiles(root, traces);
+      try { retainMeshFiles(root, traces); }
+      catch (error) {
+        if (passed) throw error;
+        console.warn("Could not retain mesh fixtures after test failure", error);
+      }
     }
   }, 45_000);
 });

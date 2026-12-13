@@ -1,14 +1,12 @@
 /**
  * smarty-dev#8742: tell a provider error a retry cannot fix from one that backoff can.
  *
- * Pi exposes only the failed assistant message on an error turn: `stopReason`, the formatted
- * `errorMessage`, and `diagnostics`. Its `after_provider_response` hook fires only for a
- * successful response, and the SDK error object (status, headers, parsed body) is reduced to its
- * message before any extension sees it. The most structured evidence left is therefore the HTTP
- * status and the JSON body that every pi-ai provider formats into `errorMessage`:
+ * Pi exposes the failed assistant message, not the SDK error object. Alongside recovery and
+ * diagnostics, `errorMessage` can carry an HTTP status and, on older hosts, a JSON body:
  *
- * - Anthropic SDK: `409 {"type":"error","error":{"type":"invalid_request_error","message":"..."}}`
- * - OpenAI SDK via formatProviderError: `<provider> API error (409): {"type":"...",...}` or `409: {...}`
+ * - Pi's sanitized format: `<provider> API error (503)` with an optional `: <detail>`
+ * - Older Anthropic SDK: `409 {"type":"error","error":{"type":"invalid_request_error","message":"..."}}`
+ * - Older OpenAI SDK via formatProviderError: `<provider> API error (409): {"type":"...",...}` or `409: {...}`
  *
  * Pi drops response headers on errors. A bare 409 stays a conflict throttle; a 409 with a
  * non-retryable body type is non-retryable. A retry-after value survives only when Pi reports
@@ -68,10 +66,15 @@ const known = (value: string | undefined, allowed: ReadonlySet<string>): string 
 const SERVER_RETRY_DELAY = /^Server requested (\d+)s retry delay \(max: \d+s\)(?:\.\s*|$)/;
 const CONNECTION_ERROR = /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)\b|^(?:(?:API )?connection (?:error|refused|reset|timed out)|socket (?:hang up|timeout|timed out)|request timed out|fetch failed)\b/i;
 
+// A sanitized status needs a Pi error label and a boundary (end of line, closing wrapper
+// or separator). Match against the original text so clipping the prefix cannot create a boundary.
+const SANITIZED_STATUS = /^[\s\S]{0,200}?\b(?:error|request failed) \((\d{3})\)(?=[ \t]*(?:$|[\r\n)\]}.,;]|- ))/;
+
 /** The HTTP status at the head of a pi-ai formatted provider error, if any. */
 const statusOf = (message: string): number | undefined => {
-  const head = message.replace(SERVER_RETRY_DELAY, "").slice(0, 200);
-  const match = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head);
+  const text = message.replace(SERVER_RETRY_DELAY, "");
+  const head = text.slice(0, 200);
+  const match = /^\s*(\d{3})(?=[\s:]|$)/.exec(head) ?? /\((\d{3})\):/.exec(head) ?? SANITIZED_STATUS.exec(text);
   const status = match ? Number(match[1]) : undefined;
   return status !== undefined && status >= 400 && status <= 599 ? status : undefined;
 };

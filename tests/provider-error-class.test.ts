@@ -66,6 +66,46 @@ describe("classifyProviderError (smarty-dev#8742)", () => {
     expect(classifyProviderError({ stopReason: "aborted", errorMessage: "409" })).toBeUndefined();
   });
 
+  it.each([500, 502, 503, 504, 529, 429, 400, 401, 403, 404, 422])("reads Pi's sanitized HTTP %s without publishing the label", status => {
+    const retryable = status >= 500 || status === 429;
+    for (const label of ["OpenAI API error", "Anthropic API error", "offline API error", "Provider request failed"]) {
+      const message = `${label} (${status})`;
+      const extra = retryable ? { recovery: { retryable: true } } : {};
+      expect(classifyProviderError(failed(message, extra)), message).toEqual({
+        retryable, status, basis: "status", short: String(status), ...(status === 429 ? { backoff: "rate-limit" } : {}),
+      });
+    }
+  });
+
+  it.each([500, 502, 503, 504, 529, 429, 400, 401, 403, 404, 422])("keeps HTTP %s inside a provider error wrapper", status => {
+    const label = `cliproxyapi API error (${status})`;
+    const expected = { retryable: status >= 500 || status === 429, status, basis: "status", short: String(status),
+      ...(status === 429 ? { backoff: "rate-limit" } : {}) };
+    for (const message of [`wrapped [${label}] after request`, `wrapped [${label}: private detail] after request`,
+      `outer: ${label}\nprivate detail`, `request failed (${label})`, `${label} - private detail`]) {
+      expect(classifyProviderError(failed(message)), message).toEqual(expected);
+    }
+  });
+
+  it.each(["OpenAI API error (503):", "Anthropic API error (503): stream ended without completing", "503: upstream", "503 upstream"])(
+    "keeps the status from %s", message => {
+      expect(classifyProviderError(failed(message))).toEqual({ retryable: true, status: 503, basis: "status", short: "503" });
+    });
+
+  it("keeps a sanitized 429 protected through Pi's delay prefix or usage hint", () => {
+    const message = "OpenAI API error (429)";
+    const expected = { retryable: true, status: 429, basis: "status", short: "429", backoff: "rate-limit" };
+    expect(classifyProviderError(failed(`Server requested 90s retry delay (max: 60s). ${message}`)))
+      .toEqual({ ...expected, retryAfterMs: 90_000 });
+    expect(classifyProviderError(failed(`${message}\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage`))).toEqual(expected);
+  });
+
+  it.each(["OpenAI API error (500 ms)", "token count (503)", "prompt (429 tokens)", "OpenAI API error (500) tokens",
+    "request count (500)", "issued (2026)", "wrapped [token count (429)] after request", "upstream connection reset by peer",
+    "no status", "OpenAI API error (600)", "OpenAI API error (5000)"])("does not infer an HTTP status from %s", message => {
+    expect(classifyProviderError(failed(message))).toEqual({ retryable: true, basis: "default", short: "unclassified" });
+  });
+
   it("classifies the incident's gateway 409 from status and body, as Anthropic and OpenAI SDKs format it", () => {
     expect(classifyProviderError(failed(anthropic(409, "invalid_request_error", affinity)))).toEqual({
       retryable: false, status: 409, type: "invalid_request_error", code: "compaction_affinity_missing", basis: "body",
@@ -195,6 +235,8 @@ describe("classifyProviderError (smarty-dev#8742)", () => {
   });
 
   it("falls back to the exact gateway token only when no status or body survived", () => {
+    expect(classifyProviderError(failed(`Provider error: ${affinity} (503)`)))
+      .toEqual({ retryable: false, basis: "text", code: "compaction_affinity_missing", short: "compaction_affinity_missing" });
     expect(classifyProviderError(failed(`Provider error: ${affinity}`))).toMatchObject({ retryable: false, basis: "text", short: "compaction_affinity_missing" });
     expect(classifyProviderError(failed("the request was invalid"))).toMatchObject({ retryable: true, basis: "default", short: "unclassified" });
   });

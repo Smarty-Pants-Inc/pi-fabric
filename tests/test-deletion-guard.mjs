@@ -5,7 +5,7 @@
 // ponytail: a JS seam, not native race protection; helpers deleting through their own syscalls are out of reach.
 import fs from "node:fs";
 import { hostedOnly } from "../scripts/hosted-only.mjs";
-import { keepTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
+import { isTestTrace, keepTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
@@ -125,7 +125,18 @@ function callerFrame() {
 
 function install() {
   const report = hostedOnly("outside-temp deletion reporting");
-  const state = { report, root: pinRoot(), count: 0 };
+  // Plain Node children have one lifetime. Vitest supplies a separate scope
+  // for each attempt so one refusal cannot change another test's behavior.
+  const child = { refused: false, cleanup: false };
+  const state = { report, root: pinRoot(), count: 0, traceScope: () => child };
+  process.prependOnceListener("exit", () => {
+    child.cleanup = true;
+    state.traceScope = () => child;
+  });
+  const refuse = error => {
+    state.traceScope().refused = true;
+    return error;
+  };
 
   /** An Error to refuse with, or undefined to delegate. Only expose verified private targets. */
   const check = (operation, input, followFinal = false, onPrivate) => {
@@ -154,7 +165,7 @@ function install() {
     error.code = "ERR_TEST_DELETION_GUARD";
     error.path = raw ?? String(input);
     error.syscall = operation;
-    return error;
+    return refuse(error);
   };
 
   const kept = Symbol("kept trace tree");
@@ -168,14 +179,21 @@ function install() {
       if (first === undefined && error) first = error;
     }
     if (first || !target) return first;
-    if (!/rm|unlink|rename/i.test(operation)) return;
+    // The callback, sync and promise forms share the same deletion policy.
+    const method = operation.replace(/^promises\./, "").replace(/Sync$/, "");
+    const treeRemoval = method === "rm" || method === "rmdir";
+    if (!treeRemoval && method !== "unlink" && method !== "rename") return;
     try {
-      if (/rm/i.test(operation) && args[1]?.recursive) {
+      // A finally block can run immediately after a refusal, before Vitest
+      // marks the test failed. Cleanup must leave even a lone trace in place.
+      const { refused, cleanup } = state.traceScope();
+      const keepName = (refused || cleanup) && method !== "rename" && isTestTrace(target);
+      if (keepName || (treeRemoval && args[1]?.recursive)) {
         if (keepTraceTree(target)) return kept;
       } else {
         pinTraceVersion(state.root, target);
       }
-    } catch (error) { return error; }
+    } catch (error) { return refuse(error); }
   };
 
   // Node's filter covers root and recursive pairs, including its sync JS copy path.

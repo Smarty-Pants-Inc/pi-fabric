@@ -22,9 +22,16 @@ The exit fallback keeps the same pins and can retry a teardown blocked by a chil
 The worker guard and the owning cleanup callbacks both check for traces before recursive removal.
 They leave a trace-bearing tree in place (`TEST_TRACE_KEPT`), including incomplete files and their
 siblings. They do not follow symlinks into other trees. If inspection fails, removal is refused.
-Main still replaces and clears its active journal normally: before replacement or single-file
-removal, the guard retains the original inode under a fresh `kept-` directory with its run-relative
-path. If that link cannot be made, the operation fails rather than losing the file.
+A single session, journal, or `.delivered` index is enough, even without its companion files.
+The check includes nested Main records such as routes, successors and rotations under `main-followups`.
+
+During a running test, Main can replace and clear its active journal: before replacement or
+single-file removal the guard retains the original inode under a fresh `kept-` directory with its
+run-relative path. If the link fails, the guard refuses the operation and leaves the file in place.
+After a refusal in that attempt, and during test teardown and Node exit, even single-file `rm`
+and `unlink` leave traces at their original paths. A refusal does not affect a concurrent test or
+retry. `tests/test-trace-lifecycle.test.ts` checks those paths after separate `bunx vitest run`
+commands pass, fail, hit the deletion guard or lose a worker.
 
 The ordinary launcher starts Vitest in its own process group. It forwards `SIGTERM` and `SIGINT`,
 waits until the group has no active writer, then cleans its inode-pinned run root. It preserves the

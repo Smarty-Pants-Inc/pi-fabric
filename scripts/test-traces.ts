@@ -1,13 +1,21 @@
 import fs from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
+
+const traceDirectory = /^(?:main-(?:followups|restart|delivery)|follow-ups|journal|delivery-outcomes|terminal-notices)$/i;
 
 // A session need not have a complete header (or even a first byte). Match by
 // name, including atomic-write staging files, never by parsing the payload.
-function isTestTrace(path: string): boolean {
+export function isTestTrace(path: string): boolean {
   const name = basename(path);
-  if (/\.(?:jsonl|delivered)(?:\.|$)/i.test(name)) return true;
+  // A delivery index can outlive the journal and need not have a JSON suffix.
+  if (/\.(?:jsonl|delivered)(?:\.|~|$)/i.test(name)) return true;
   if (!/\.json/i.test(name)) return false;
-  if (/followups|journal/i.test(name) || /^(?:main-followups|journal)$/i.test(basename(dirname(path)))) return true;
+  // Match the journal prefix, not SQLite's -journal suffix or arbitrary JSON metadata.
+  if (/^(?:main-)?journal/i.test(name) || /(?:^|-)followups\.json/i.test(name)
+    || /^main-(?:restart|delivery)\.json/i.test(name)) return true;
+  // Main also stores opaque record names under routes, successors and rotations.
+  // Check ancestors even when cleanup starts below the mailbox itself.
+  if (dirname(path).split(sep).some(part => traceDirectory.test(part))) return true;
   // Standalone Main drains can supply their own journal names instead of the mesh layout.
   return /^(?:root|reload|file|unflushed|memory|incremental|main-agent-abort-wake-.*)\.json/i.test(name);
 }

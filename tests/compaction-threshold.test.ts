@@ -49,7 +49,7 @@ describe("model-linked compaction thresholds", () => {
       branchEntries: [],
     } as unknown as SessionBeforeCompactEvent;
 
-    expect(handler?.(event, context)).toEqual({ cancel: true });
+    expect(handler?.(event, context)).toStrictEqual({ cancel: true, decline: "threshold" });
     expect(handler?.({ ...event, preparation: { tokensBefore: 80_000 } } as SessionBeforeCompactEvent, context))
       .toBeUndefined();
     expect(handler?.({ ...event, reason: "overflow" } as SessionBeforeCompactEvent, context))
@@ -103,7 +103,7 @@ describe("model-linked compaction thresholds", () => {
       branchEntries: [],
     } as unknown as SessionBeforeCompactEvent;
 
-    expect(handler?.(event, context)).toEqual({ cancel: true });
+    expect(handler?.(event, context)).toStrictEqual({ cancel: true, decline: "threshold" });
     expect(handler?.({ ...event, preparation: { tokensBefore: 150_000 } } as SessionBeforeCompactEvent, context))
       .toBeUndefined();
     expect(handler?.({ ...event, reason: "overflow" } as SessionBeforeCompactEvent, context))

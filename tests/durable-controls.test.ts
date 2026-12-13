@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { harnessModels } from "../src/durable/models.js";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { awaitWithContext, BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -27,7 +28,7 @@ it("reconciles a newly admitted, aborted follow-up before closing the completion
   })] }));
   const context = BACKGROUND_CONTEXT;
   const storage = new durable.MemoryStorage();
-  const harness = await durable.Harness.open(storage, { models, registry }, context);
+  const harness = await durable.Harness.open(storage, { models: harnessModels(models), registry }, context);
   try {
     const conversation = await harness.root(context, { agent: { model: { provider: "offline", modelId: "test" } } });
     const initial = await conversation.submit({ type: "input", content: "hello", requestId: "run" }, context);

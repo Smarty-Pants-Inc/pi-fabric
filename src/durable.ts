@@ -6,6 +6,7 @@ import type { Harness, HarnessOptions, ModelRef, Registry, Storage, Conversation
 import type { FabricHostedRunner, FabricHostedRunContext, FabricHostedReporter, FabricHostedLiveness } from "./agents/runner-registry.js";
 import type { AgentUsage } from "./agents/types.js";
 import { durableInput } from "./durable-input.js";
+import { harnessModels, type DurableModels } from "./durable/models.js";
 import { openDurableControls, type PiDurableControls, type PiDurableMessageOptions } from "./durable-controls.js";
 export type { PiDurableMessageOptions } from "./durable-controls.js";
 
@@ -21,7 +22,7 @@ export interface PiDurableRunnerOptions {
   id?: string;
   label?: string;
   residentModule?: string;
-  models: HarnessOptions["models"];
+  models: DurableModels;
   registry: Registry;
   env: NonNullable<HarnessOptions["env"]>;
   allowedModels: readonly ModelRef[];
@@ -166,7 +167,7 @@ export function createPiDurableRunner(options: PiDurableRunnerOptions): PiDurabl
       // Deliberately import only requested tool implementations; no registry hooks, sections or tasks.
       const registry = rt.durable.createRegistry();
       registry.install(rt.durable.defineExtension({ name: "fabric.durable.tools", tools: selected.tools }));
-      const harness = await rt.durable.Harness.open(lease.storage, { models: options.models, registry, env: options.env, settings: { compaction: { enabled: false }, retry: { enabled: false }, stream: { maxRetries: 0 } } }, rt.context.BACKGROUND_CONTEXT);
+      const harness = await rt.durable.Harness.open(lease.storage, { models: harnessModels(options.models), registry, env: options.env, settings: { compaction: { enabled: false }, retry: { enabled: false }, stream: { maxRetries: 0 } } }, rt.context.BACKGROUND_CONTEXT);
       const run: OpenRun = { harness, lease, ownerKey, reporters: new Set() };
       runs.set(runId, run);
       return run;

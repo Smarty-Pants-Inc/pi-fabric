@@ -15,6 +15,7 @@ import { selectNatsSyncAlways } from "./nats-monitor-config.js";
 
 /** NATS JetStream API error codes used here. */
 const WRONG_LAST_SEQUENCE = 10071;
+const DUPLICATE_MESSAGE_IN_PROGRESS = 10158;
 const STREAM_NOT_FOUND = 10059;
 // JSClusterNoPeersErrF: HTTP 400, "no suitable peers for placement", including an offline peer.
 const CLUSTER_NO_PEERS = 10005;
@@ -402,7 +403,10 @@ export const connectJetStream = async (servers: string[], options: ConnectJetStr
           ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }) });
         return { seq: ack.seq, duplicate: ack.duplicate };
       } catch (error) {
-        if (apiCode(error) === WRONG_LAST_SEQUENCE) throw new NatsWrongLastSequenceError(expectLastSequence, (error as Error).message);
+        const code = apiCode(error);
+        if (code === WRONG_LAST_SEQUENCE) throw new NatsWrongLastSequenceError(expectLastSequence, (error as Error).message);
+        // The cluster reserved this ID but has no committed sequence yet. Do not classify it as a resend signal.
+        if (code === DUPLICATE_MESSAGE_IN_PROGRESS && error instanceof Error) throw Object.assign(error, { publishInProgress: true });
         // No answer (the ack may be lost): the backend retries with the same id. Anything else is final.
         // (nats-core's error classes, by name: @nats-io/transport-node does not re-export them.)
         if (error instanceof Error && isTransientReadError(error)) throw Object.assign(error, { transient: true });

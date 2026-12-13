@@ -3,12 +3,12 @@
 // clustered dedupe map answers before the expected-sequence check); a non-duplicate with a wrong expectation still
 // fails the CAS. Owned cluster helper, puts only: no product delete or purge. Runs in the dedicated nats-* CI job.
 import { connect } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { JetStreamApiError, jetstreamManager } from "@nats-io/jetstream";
 import { afterEach, expect, it } from "vitest";
-import { NatsWrongLastSequenceError } from "../src/mesh/state-backend-nats.js";
+import { MeshStateNatsOutcomeUnknownError, NatsStateBackend, NatsWrongLastSequenceError, type JetStreamPort } from "../src/mesh/state-backend-nats.js";
 import { connectJetStream } from "../src/mesh/state-backend-nats-client.js";
 import { startNatsElectionCluster, stopNatsElectionCluster, type NatsElectionCluster } from "./helpers/nats-election-cluster.js";
-import { waitForNatsStreamReady } from "./helpers/nats-consumer-ready.js";
+import { captureNatsConsumer, waitForNatsConsumerReady, waitForNatsStreamReady } from "./helpers/nats-consumer-ready.js";
 
 const binary = process.env.NATS_BIN;
 let cluster: NatsElectionCluster | undefined;
@@ -48,3 +48,65 @@ it.skipIf(!binary)("an identical same-ID retry after a committed R3 publish is a
     await port.close();
   }
 }, 60_000);
+
+// With no quorum the leader can reserve a message ID but cannot commit it. Keep the client on
+// that leader so the actual native timeout and the reply to the retry are both observable.
+it.skipIf(!binary || process.platform === "win32").each([true, false])(
+  "reconciles an in-flight R3 publish without sending again (quorum restored: %s)", async restore => {
+    cluster = await startNatsElectionCluster(binary!);
+    const stream = "NATS_PENDING_PUBLISH";
+    const subject = `${stream}.state`;
+    const seed = await connectJetStream([cluster.seedUrl], { replicas: 3 });
+    try { await seed.ensureStream(stream, [subject, `${stream}.snapshot`], { maxMsgSize: 1024 * 1024 }); }
+    finally { await seed.close(); }
+    await waitForNatsStreamReady(cluster.seedUrl, stream);
+    const nc = await connect({ servers: [cluster.seedUrl], ignoreClusterUpdates: true });
+    let port: JetStreamPort | undefined;
+    let backend: NatsStateBackend | undefined;
+    try {
+      const manager = await jetstreamManager(nc);
+      const leader = (await manager.streams.info(stream)).cluster?.leader;
+      const host = cluster.nodes.find(node => node.name === leader);
+      if (!host) throw new Error("no stream leader among owned nodes");
+      const peers = cluster.nodes.filter(node => node !== host);
+      expect(peers).toHaveLength(2);
+      const direct = await connectJetStream([host.clientUrl], { replicas: 3 });
+      port = direct;
+      const opened = await captureNatsConsumer(host.clientUrl, stream, () => NatsStateBackend.open({ port: direct,
+        stream, subject, snapshotSubject: `${stream}.snapshot`, maxEventBytes: 1024 * 1024, lockTimeoutMs: restore ? 5_000 : 2_000 }));
+      backend = opened.value;
+      await waitForNatsConsumerReady(host.clientUrl, stream, opened.consumer);
+
+      const publish = direct.publish;
+      const ids: string[] = [];
+      const errors: (string | number)[] = [];
+      direct.publish = async (topic, data, options) => {
+        ids.push(options.msgID);
+        try { return await publish(topic, data, options); }
+        catch (error) {
+          errors.push(error instanceof JetStreamApiError ? error.code : (error as Error).name);
+          if (restore && error instanceof JetStreamApiError && error.code === 10158) {
+            for (const peer of peers) expect(peer.child.kill("SIGCONT")).toBe(true);
+          }
+          throw error;
+        }
+      };
+      for (const peer of peers) expect(peer.child.kill("SIGSTOP")).toBe(true);
+      const write = backend.put({ key: "ns/x", value: 43, identity: { id: "writer", name: "writer", kind: "agent" } });
+      if (restore) {
+        await expect(write).resolves.toMatchObject({ value: 43, version: 1 });
+        expect(backend.diagnostics().nats).toMatchObject({ appliedSeq: 1, casRetries: 0 });
+        expect((await manager.streams.info(stream)).state).toMatchObject({ last_seq: 1, messages: 1 });
+      } else {
+        await expect(write).rejects.toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
+        expect(backend.get("ns/x")).toBeUndefined();
+      }
+      expect(errors).toEqual(["TimeoutError", 10158]);
+      expect(ids).toHaveLength(2);
+      expect(ids[1]).toBe(ids[0]);
+    } finally {
+      for (const node of cluster.nodes) node.child.kill("SIGCONT");
+      if (backend) backend.close(); else await port?.close();
+      await nc.drain();
+    }
+  }, 60_000);

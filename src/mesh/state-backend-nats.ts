@@ -77,8 +77,8 @@ export interface JetStreamPort {
   /**
    * Publishes with `expect.lastSequence` and `msgID`. A wrong last sequence throws `NatsWrongLastSequenceError`; no
    * answer (a timeout, no responders, a dropped connection: the ack may be lost) throws an error with `transient: true`;
-   * anything else (an oversized payload, a permission) is final. `timeoutMs`: this one attempt's native request
-   * timeout (the backend's min(remaining write budget, NATS_PUBLISH_ATTEMPT_TIMEOUT_MS)); omitted, the SDK default.
+   * an in-flight duplicate (10158) throws with `publishInProgress: true`; anything else is final. `timeoutMs`: this
+   * attempt's native timeout (min(remaining write budget, NATS_PUBLISH_ATTEMPT_TIMEOUT_MS)); omitted, the SDK default.
    */
   publish(subject: string, data: Uint8Array, options: { expectLastSequence: number; msgID: string; timeoutMs?: number }): Promise<{ seq: number; duplicate: boolean }>;
   /** Delivers every message after `afterSeq`, in order, then each new one as it is stored; a broken delivery calls `onError`. */
@@ -518,6 +518,8 @@ export class NatsStateBackend implements StateBackend {
   #snapshot: NatsSnapshot = EMPTY;
   /** The highest sequence this process knows the stream holds (acks and deliveries). */
   #knownSeq = 0;
+  /** Only outstanding publishes: zero until the projector applies that batch, then its exact sequence. */
+  readonly #publishing = new Map<string, number>();
   #waiters: { seq: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
   #failure: unknown;
   #consumer: NatsProjectionConsumer | undefined;
@@ -831,6 +833,7 @@ export class NatsStateBackend implements StateBackend {
       if (message.seq > before.seq) {
         const record = decode(message.data);
         this.#snapshot = applyNatsRecord(before, message, record, this.#options.maxStateTombstones ?? DEFAULT_TOMBSTONES, this.#limits);
+        if (record.type === "batch" && this.#publishing.has(record.id)) this.#publishing.set(record.id, message.seq);
         // Invalidate BEFORE any existing waiter, outbox, or state-change callback can observe the new projection.
         this.#syncObservationBinding();
         if (this.#snapshot.epoch !== before.epoch || this.#snapshot.status !== before.status) this.#invalidatePrefixObservations();
@@ -1062,6 +1065,8 @@ export class NatsStateBackend implements StateBackend {
         throw new MeshStateNatsLimitError(`a batch of ${data.byteLength} bytes is over the stream's message limit (${this.#limits.maxMessageBytes})`);
       }
       let seq: number;
+      // Delivery can precede the reply, even when the reply says the first copy was still in flight.
+      this.#publishing.set(id, 0);
       try {
         seq = await this.#publish(data, snapshot.seq, id, deadline);
       } catch (error) {
@@ -1081,7 +1086,7 @@ export class NatsStateBackend implements StateBackend {
           continue;
         }
         seq = committed;
-      }
+      } finally { this.#publishing.delete(id); }
       this.#knownSeq = Math.max(this.#knownSeq, seq);
       await this.#appliedThrough(seq);
       const after = this.#snapshot;
@@ -1095,7 +1100,8 @@ export class NatsStateBackend implements StateBackend {
   /**
    * One publish of one batch. A lost ack (a timeout, a dropped connection) is retried with the SAME bytes, message id
    * and expected sequence. If the first copy was stored, the duplicate window answers the retry with a duplicate ACK
-   * at its original sequence (never stored twice); once the id expired, or another writer moved the stream, the retry
+   * at its original sequence (never stored twice). If still in flight, await its projection without sending again.
+   * Once the id expired, or another writer moved the stream, the retry
    * fails the expected sequence and the caller finds the batch in the stream by its id. If it was not stored and
    * nothing else was, the retry stores it. Each attempt's native timeout is min(remaining budget,
    * NATS_PUBLISH_ATTEMPT_TIMEOUT_MS) so one silent request cannot eat the whole budget; no attempt starts past the
@@ -1114,11 +1120,26 @@ export class NatsStateBackend implements StateBackend {
       try { return (await this.#options.port.publish(this.#options.subject, data, { expectLastSequence: base, msgID, timeoutMs })).seq; }
       catch (error) {
         if (error instanceof NatsWrongLastSequenceError) { error.afterLostAck = lostAck; throw error; }
+        if (lostAck && (error as { publishInProgress?: unknown })?.publishInProgress === true) {
+          return this.#confirmInFlight(msgID, base + 1, deadline);
+        }
         lostAck = true;
         if (this.#closed || (error as { transient?: unknown })?.transient !== true) throw error;
         if (performance.now() >= deadline) throw new MeshStateNatsOutcomeUnknownError(msgID, (error as Error).message);
       }
     }
+  }
+
+  /** The leader reserves the ID before Raft commits. Only our projected batch at its CAS slot proves success:
+   * a foreign writer or a snapshot that jumped past the slot cannot confirm it. */
+  async #confirmInFlight(id: string, seq: number, deadline: number): Promise<number> {
+    const remaining = deadline - performance.now();
+    if (!this.#closed && remaining > 0) {
+      try { await this.#appliedThrough(seq, remaining); }
+      catch { throw new MeshStateNatsOutcomeUnknownError(id, `could not observe stream sequence ${seq}`); }
+      if (this.#publishing.get(id) === seq) return seq;
+    }
+    throw new MeshStateNatsOutcomeUnknownError(id, `in-flight publish not confirmed at stream sequence ${seq}`);
   }
 
   /**

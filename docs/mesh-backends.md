@@ -54,9 +54,11 @@ placement retries, backoff, subsequent pending requests and post-create leader r
 `MeshStateNatsUnavailableError` (`FABRIC_MESH_STATE_NATS_UNAVAILABLE`, `reason: "placement-unavailable"`,
 `natsErrCode: 10005`), with the original sanitized cause. Other API/configuration/permission errors do not gain retries;
 the existing bounded transport-election/lost-ack handling is unchanged. Restore the peers, then retry the operation.
-- **A lost ack:** the CAS stored the batch, if at all, at exactly its base sequence plus 1. After a retry fails the
-CAS, the backend reads that one message and compares the batch id, so the batch is never run twice. If a purge
-removed that message meanwhile, the outcome is unknown (`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`), never a rerun.
+- **A lost ack:** the CAS stored the batch, if at all, at exactly its base sequence plus 1. If the same-ID retry
+finds the original publish still in progress (JetStream `10158`), the backend waits within the remaining write
+budget for the projector to apply that batch ID at that sequence, without publishing again. If the retry instead
+fails the CAS, the backend reads that one message and compares the batch ID. An unconfirmed in-flight publish or
+a purged message means an unknown outcome (`FABRIC_MESH_STATE_NATS_OUTCOME_UNKNOWN`), never a rerun.
 - **Bounded replay:** every `snapshotEvery` messages (default 10 000; `compact()` on demand) a writer publishes a
 snapshot of the model, in chunks on the batch subject and one end record on `<stream>.snapshot`, as one CAS chain right
 after the model's sequence. It then purges the stream below the first chunk. Any commit inside the chain abandons the

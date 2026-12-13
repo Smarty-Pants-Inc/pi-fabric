@@ -345,8 +345,9 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       const error = (errorMessage: string) => fauxAssistantMessage("", { stopReason: "error", errorMessage });
       let receivedWork = false;
       f.faux.setResponses([
-        error("Unstructured interruption"),
-        ...Array.from({ length: 1 + nativeRetries }, () => error("503 service unavailable")),
+        // Pi now classifies unstructured failures as retryable:false. Drive a
+        // retryable outage through both full native retry budgets instead.
+        ...Array.from({ length: 2 * (1 + nativeRetries) }, () => error("503 service unavailable")),
         context => {
           receivedWork = JSON.stringify(context.messages).includes("new actionable work");
           return deliveryOutcome === "error" ? error("Unstructured interruption") : fauxAssistantMessage("new delivery processed");
@@ -356,7 +357,7 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       await bounded(f.failedSettles.promise, "two failed settlements");
       await f.session.waitForIdle();
       expect(f.outcomes).toEqual(["error", "error"]);
-      expect(f.faux.state.callCount).toBe(2 + nativeRetries);
+      expect(f.faux.state.callCount).toBe(2 * (1 + nativeRetries));
       const blocked = () => f.session.messages.filter(message => message.role === "custom" &&
         message.customType === "pi-fabric-provider-blocked");
       expect(blocked()).toMatchObject([{ content: "BLOCKED: provider error: 503", display: true }]);
@@ -384,7 +385,7 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       expect(f.outcomes).toEqual(["error", "error", deliveryOutcome]);
       expect(blocked()).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1_800_000);
-      expect(f.faux.state.callCount).toBe(3 + nativeRetries);
+      expect(f.faux.state.callCount).toBe(2 * (1 + nativeRetries) + 1);
     } finally { await f.close(); }
   });
 });

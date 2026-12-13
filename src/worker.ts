@@ -513,8 +513,8 @@ const main = async (): Promise<void> => {
   // Opaque launchers have no supplied native discovery API. Keep discovery
   // disabled, but replay the personal profile's explicit non-Fabric extensions
   // so its guard policy survives. Native launchers retain their own discovery.
-  // The release fence is for the pi CLI launcher; the durable host is Fabric's own
-  // pinned SDK and keeps native discovery (upstream pi-durable).
+  // The release fence is for the Pi CLI launcher. Durable uses the selected
+  // runtime's SDK directly and keeps native discovery.
   const opaqueFabricLauncher = options.runner === "pi" && options.fabricExtensionPath && !piReleaseSdk;
   if (!options.extensions || opaqueFabricLauncher) piArguments.push("--no-extensions");
   if (options.judgment) piArguments.push("--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes", "--no-approve", "--no-auto-compaction");
@@ -767,7 +767,7 @@ const main = async (): Promise<void> => {
         : {}),
       // Preserve the selected launcher for Fabric loaded inside this child.
       // Herdr's server environment need not contain the owner's binary pin.
-      ...(options.runner === "pi" ? { PI_FABRIC_PI_BINARY: options.piBinary } : {}),
+      ...(isPi ? { PI_FABRIC_PI_BINARY: options.piBinary } : {}),
       PI_FABRIC_RESIDENT_PROBE_WORKER_PID: residentProbeNonce ? String(process.pid) : "",
       PI_FABRIC_RESIDENT_PROBE_NONCE: residentProbeNonce ?? "",
       PI_FABRIC_ACTIVATION_WORKER_PID: activationWindow ? String(process.pid) : "",

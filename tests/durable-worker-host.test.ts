@@ -26,7 +26,8 @@ async function worker(name: string, extra: string[] = [], environment: NodeJS.Pr
   const effect = path.join(cwd, "effect.txt");
   const child = spawn(process.execPath, [entry, "--mode", "rpc", "--durable-directory", path.join(cwd, "durable"), "--durable-run-id", name,
     "--session", path.join(cwd, "session.jsonl"), ...(discover ? [] : ["--no-extensions"]), "-e", extension, "--model", "durable-offline/test", ...extra],
-    { cwd, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, DURABLE_TEST_FAUX_MODULE: import.meta.resolve("@earendil-works/pi-ai/providers/faux"), DURABLE_TEST_FILE: fixture, DURABLE_TEST_EFFECT: effect, ...environment }, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
+    { cwd, env: { ...process.env, PI_CODING_AGENT_DIR: agentDir,
+      PI_FABRIC_PI_BINARY: path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"), DURABLE_TEST_FAUX_MODULE: import.meta.resolve("@earendil-works/pi-ai/providers/faux"), DURABLE_TEST_FILE: fixture, DURABLE_TEST_EFFECT: effect, ...environment }, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
   const messages: any[] = []; let pending = "", stderr = ""; const change = new Set<() => void>();
   child.stdout.on("data", chunk => {
     pending += chunk.toString();

@@ -42,7 +42,7 @@ export async function resolveDurableProjectTrust(options: {
   return store.get(options.cwd) ?? options.defaultProjectTrust === "always";
 }
 
-// The pinned worker SDK has its own ExtensionRunner identity. Use the fork's
+// The selected runtime SDK owns the ExtensionRunner identity. Use the fork's
 // existing, strictly validated task-entry registration before extensions load.
 // Keep the symbol inline: the extension's startup graph must not gain a chunk
 // shared with this worker-only module.

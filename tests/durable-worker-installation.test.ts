@@ -19,19 +19,22 @@ afterEach(async () => {
 
 // A Pi-managed installation has production dependencies, but no physical host
 // peers. Do not symlink the checkout's node_modules or leave fixtures inside it.
-function installation() {
+const runtimeCli = path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+const engines = ["@earendil-works/pi-durable", "@earendil-works/chord"];
+const hostPeers = ["@earendil-works/pi-coding-agent", "@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-tui", "typebox"];
+function installation(piBinary = runtimeCli, withEngines = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-durable-install-"));
   roots.push(root);
   fs.cpSync(path.resolve("dist"), path.join(root, "dist"), { recursive: true });
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
   const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  for (const name of Object.keys(manifest.dependencies)) {
+  for (const name of [...Object.keys(manifest.dependencies), ...(withEngines ? engines : [])]) {
     const target = path.join(root, "node_modules", name);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.symlinkSync(fs.realpathSync(path.join("node_modules", name)), target, process.platform === "win32" ? "junction" : "dir");
   }
   const require = createRequire(path.join(root, "package.json"));
-  for (const name of Object.keys(manifest.peerDependencies)) {
+  for (const name of hostPeers) {
     expect(fs.existsSync(path.join(root, "node_modules", name))).toBe(false);
     expect(() => require.resolve(name)).toThrow();
   }
@@ -53,7 +56,7 @@ function installation() {
     ...DEFAULT_FABRIC_CONFIG.agents, runner: "pi-durable", transport: "process", extensions: true,
     timeoutMs: 20000, maxConcurrent: 1, sessionExport: false,
   }, { workerPath: path.join(root, "dist/worker.js"), runRoot: path.join(root, "runs"), fullCodeMode: false,
-    piBinary: path.join(root, "forbidden-legacy-fallback"),
+    piBinary,
   });
   managers.push(manager);
   return { root, manager };
@@ -71,7 +74,7 @@ describe("installed durable worker without host peers", () => {
       id: "bun-probe", name: "bun-probe", runner: "pi-durable", cwd: root,
       "task-file": taskFile, "status-file": statusFile,
       "lifecycle-file": path.join(root, "bun-lifecycle.jsonl"), "log-file": path.join(root, "bun-events.jsonl"),
-      "pi-binary": "forbidden-legacy-fallback", "claude-binary": "unused", "veda-binary": "unused",
+      "pi-binary": runtimeCli, "claude-binary": "unused", "veda-binary": "unused",
       "veda-backend": "agy", "veda-persona": "unused", "timeout-ms": "20000", depth: "1",
       "full-code-mode": "false", extensions: "true", tools: '["read"]', "granted-risks": "[]", transport: "process",
     };
@@ -97,8 +100,7 @@ describe("installed durable worker without host peers", () => {
 
   it("ignores conflicting ambient Pi peers instead of mixing SDK instances", async () => {
     const { root, manager } = installation();
-    const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
-    for (const name of Object.keys(manifest.peerDependencies)) {
+    for (const name of hostPeers) {
       const directory = path.join(root, "node_modules", name);
       fs.mkdirSync(directory, { recursive: true });
       fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({
@@ -111,15 +113,21 @@ describe("installed durable worker without host peers", () => {
     expect(result.text).toContain("installed durable worker works");
   }, 30000);
 
-  it("reports a missing private SDK without falling back to ambient Pi or the CLI", async () => {
-    const { root, manager } = installation();
-    const sdk = path.join(root, "node_modules/pi-fabric-worker-sdk");
-    fs.symlinkSync(fs.realpathSync(sdk), path.join(root, "node_modules/@earendil-works/pi-coding-agent"), process.platform === "win32" ? "junction" : "dir");
-    fs.rmSync(sdk);
+  it("reports a missing runtime SDK without falling back to ambient Pi or the CLI", async () => {
+    const { root, manager } = installation("forbidden-legacy-fallback");
+    const target = path.join(root, "node_modules/@earendil-works/pi-coding-agent");
+    fs.symlinkSync(fs.realpathSync("node_modules/@earendil-works/pi-coding-agent"), target, process.platform === "win32" ? "junction" : "dir");
     const result = await manager.run({ task: "read fixture", tools: ["read"] });
     expect(result.status).toBe("failed");
     expect(result.error).toContain("Durable Pi worker failed");
-    expect(result.error).toContain("pi-fabric-worker-sdk");
+    expect(result.error).toContain("PI_FABRIC_PI_BINARY");
     expect(result.error).not.toContain("transport exited without a result");
+  }, 30000);
+
+  it("fails explicitly when the optional engine is absent", async () => {
+    const { manager } = installation(runtimeCli, false);
+    const result = await manager.run({ task: "read fixture", tools: ["read"] });
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/@earendil-works\/(chord|pi-durable)/);
   }, 30000);
 });

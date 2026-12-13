@@ -458,8 +458,8 @@ describe("registered extension tool capture", () => {
     }
   });
 
-  it("captures the pinned durable worker SDK through the same validated host registration", async () => {
-    const { ExtensionRunner: WorkerRunner } = await import("pi-fabric-worker-sdk");
+  it("captures the runtime SDK through the same validated durable worker registration", async () => {
+    const { ExtensionRunner: WorkerRunner } = await import("@earendil-works/pi-coding-agent");
     const registry = globalThis as Record<PropertyKey, unknown>;
     Object.defineProperty(registry, HOST_EXTENSION_RUNNER_SYMBOL, { value: WorkerRunner, configurable: true });
     try {

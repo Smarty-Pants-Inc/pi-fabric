@@ -2,25 +2,39 @@
 
 In this fork `agents.runner` defaults to `pi`; set it to **`pi-durable`** for an isolated Pi SDK process with a real
 `AgentSession`, native RPC, and a `DurableAgent` backed by the published durable
-Harness. Pinned worker dependencies ship with Fabric; registration and idle hooks
-do not load the worker or engines.
-No manual setup is required. Main's outer Pi session is unchanged.
+Harness. Registration and idle hooks do not load the worker or engines.
 
-The subprocess owns a pinned SDK installed as `pi-fabric-worker-sdk` (an npm
-alias), because Pi-managed installs deliberately omit host-provided peers.
-Only the durable worker maps Pi imports to that SDK and its dependencies; the
-extension continues to use Main's host modules. If a partial/older installation
-reports a missing worker SDK, reinstall or update Fabric to restore its runtime
-dependencies. Installing Pi peers manually is not required. When Bun launches
-the parent worker, the durable SDK host runs through `node` on PATH and requires
-Node.js 24+, matching Fabric's declared engine. This keeps module resolution
-isolated without passing `NODE_PATH` to tools or borrowing Main's SDK.
+Fabric does not install a private Pi SDK. A subprocess cannot inherit Main's
+virtual modules, so it loads the SDK belonging to the selected native Pi
+`cli.js`. The worker resolves Pi imports, including the engine's AI imports,
+from that SDK before loading extensions. It never launches a fallback CLI.
+When Bun launches the parent worker, the SDK runs through `node` on PATH
+and requires Node.js 24+, matching Fabric's declared engine.
+
+For `pi-durable`, provision `@earendil-works/pi-durable@1.1.0` and
+`@earendil-works/chord@1.1.0` as optional peers visible to Fabric in the
+runtime installation. Use a shared dependency tree with the runtime's Pi AI.
+The default `pi` runner needs neither engine. The durable worker fails closed
+if its engine or selected runtime SDK is missing.
 
 Set `agents.runner: "pi"` (or `runner: "pi"` per request) for the previous Pi CLI
 worker. Existing explicit configurations and stored actor runners are not
-rewritten. Pi JSONL remains the history interchange format. Custom Pi CLI wrappers
-and `PI_FABRIC_PI_BINARY` apply only to the explicit legacy `pi` runner; the
-durable worker uses the SDK and inherited process environment directly.
+rewritten. Pi JSONL remains the history interchange format. Opaque custom launchers work only with `pi`. For `pi-durable`, select the
+runtime's native `cli.js` using `PI_FABRIC_PI_BINARY`.
+
+## Updating the development SDK
+
+Once a compatible host is published, set `PI_VERSION` to its exact version and
+update all four development pins and the lockfile together in Bash:
+
+```sh
+bun add --dev --exact --ignore-scripts @earendil-works/{pi-agent-core,pi-ai,pi-coding-agent,pi-tui}@"$PI_VERSION"
+```
+
+The SDK tests read the coding-agent development pin. For a local compatibility
+build, set `FABRIC_TEST_PI_VERSION` to the expected version of the installed
+candidate. This checks the selected host; it does not switch packages. Keep
+Durable and Chord on their separately qualified engine versions.
 
 ## Full Pi/Fabric host
 

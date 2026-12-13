@@ -45,11 +45,6 @@ const TIMEOUT = /\btimed out\b|\btimeout\b|\bETIMEDOUT\b|deadline exceeded/i;
 
 type Rule = readonly [code: string, why: string, pattern: RegExp];
 
-// Warnings mix provider errors with advice about what a guard might do. Require
-// a reported refusal for generic wording; keep independent policy signals intact.
-const policyEvidence = (line: string): boolean => !/\b(?:refused|blocked) by\b/i.test(line) ||
-  /^\w*Error:|(?:^|;\s*|\b(?:was|were|request) )(?:refused|blocked) by\b|\b(?:content_filter|policy_violation)\b/i.test(line);
-
 const PERMANENT: readonly Rule[] = [
   ["model-policy", "model not allowed by policy", /\bMODEL POLICY:/i],
   ["context-overflow", "context window exceeded", /Context exceeds window/i],
@@ -103,9 +98,9 @@ const withoutModelText = (text: string): string =>
 const lines = (text: string): string[] =>
   text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !STACK_FRAME.test(line));
 
-const permanentIn = (text: string, where = "", policyText = text): ActivationFailureClass | undefined => {
+const permanentIn = (text: string, where = ""): ActivationFailureClass | undefined => {
   for (const [code, why, pattern] of PERMANENT) {
-    const match = pattern.exec(code === "security-policy" ? policyText : text);
+    const match = pattern.exec(text);
     if (match) return { code, transient: false, classification: `permanent: ${why} (matched ${quote(match[0])}${where})` };
   }
   return undefined;
@@ -120,7 +115,7 @@ const permanentAnywhere = (input: { lastError: string; error?: string | undefine
     ?? permanentIn(scan(input.error ?? "").join("\n"), " in another failure line");
   if (failure) return failure;
   const warnings = (input.evidence ?? []).flatMap(scan);
-  return permanentIn(warnings.join("\n"), " in a worker warning", warnings.filter(policyEvidence).join("\n"));
+  return permanentIn(warnings.join("\n"), " in a worker warning");
 };
 
 const providerTransientIn = (text: string): { why: string; match: string } | undefined => {
@@ -154,8 +149,9 @@ export const classifyActivationFailure = (input: {
   /** The cause is a typed lane-unresolved model-exception denial (smarty-dev#16357), never a text match. */
   laneUnresolved?: boolean | undefined;
 }): ActivationFailureClass => {
-  // The fallback advisory includes a caller-controlled path, not provider evidence.
-  const evidence = input.evidence?.filter(text => !text.startsWith("tmpdir: short private TMPDIR unavailable ("));
+  // Only strip AgentManager's TMPDIR advisory and its caller-controlled path.
+  // Other lines in the same warning can report a refusal without an Error: prefix.
+  const evidence = input.evidence?.map(text => text.replace(/^tmpdir: short private TMPDIR unavailable \(.*/gm, ""));
   const permanent = permanentAnywhere({ ...input, evidence });
   if (!permanent && input.laneUnresolved) {
     // Fail closed for this activation (no worker started), but the root record returns: retry after backoff.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { childProcessEnvironment, meshJournalAlarmLine, writeJsonAtomic } from "../core/atomic-write.js";
+import { meshJournalAlarmLine, writeJsonAtomic } from "../core/atomic-write.js";
+import { residencyLaunchEnvironment } from "./launch-environment.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -549,7 +550,8 @@ async function superviseResident(configPath: string, options: ResidentSuperviseO
     const generation = current ? randomUUID() : initialGeneration;
     const child = crossSpawn(script ? runtime : launchConfig.piBinary, script ? [launchConfig.piBinary, ...args] : args, {
       cwd: launchConfig.cwd, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe", "ipc"],
-      env: childProcessEnvironment({ ...process.env, NODE_OPTIONS: nodeOptions, PI_FABRIC_RESIDENT_CONFIG: snapshot,
+      // Defense in depth for launchers started by older clients: the host is this root, never the spawning session.
+      env: residencyLaunchEnvironment({ ...process.env, NODE_OPTIONS: nodeOptions, PI_FABRIC_RESIDENT_CONFIG: snapshot,
         PI_FABRIC_RESIDENT_LAUNCHER: spec ? JSON.stringify(launcher) : "",
         PI_FABRIC_RESIDENT_SPEC_DIGEST: spec?.digest ?? "",
         PI_FABRIC_RESIDENT_ATTEMPT: attemptInfo ? JSON.stringify(attemptInfo) : "",

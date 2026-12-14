@@ -441,7 +441,7 @@ describe("CI runner admission", () => {
     }
     expect(Object.keys(inventory["test.yml"]!.jobs).sort()).toEqual([
       "check-linux", "check-windows", "idle-wakes", "linux-gates", "linux-lanes-a", "linux-lanes-b", "linux-tests",
-      "nats-state-conformance", "windows-acceptance", "windows-gates", "windows-tests",
+      "nats-state-conformance", "test-ratchet", "windows-acceptance", "windows-gates", "windows-tests",
     ]);
     const test = inventory["test.yml"]!;
     expect(Object.values(test.jobs).filter((job) => ["check (ubuntu-latest)", "check (windows-latest)"].includes(job.name ?? "")

@@ -442,7 +442,11 @@ describe("AgentManager close storage", () => {
     }
     const accounting = fs.readFileSync(budget.file, "utf8");
     expect(readBudgetLedger(budget.file).cost).toBeGreaterThanOrEqual(0.25);
+    const { dev, ino } = fs.lstatSync(budget.file, { bigint: true });
     await manager.close();
+    const remaining = fs.lstatSync(budget.file, { bigint: true, throwIfNoEntry: false });
+    expect(remaining === undefined).toBe(state === "exited");
+    if (remaining) expect(remaining).toMatchObject({ dev, ino });
     if (state === "exited") {
       expect(fs.existsSync(path.dirname(budget.file)), "checked descendant exit releases owned budget").toBe(false);
     } else {

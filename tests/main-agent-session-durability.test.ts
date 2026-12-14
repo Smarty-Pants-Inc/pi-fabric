@@ -1393,11 +1393,17 @@ describe("#180 S4 persisted session namespace durability", () => {
     const readlink = fs.readlinkSync.bind(fs);
     const sync = fs.fsyncSync.bind(fs);
     let fail = true;
+    // The test fs guard retains the replaced link and reads it through this spy.
+    // Inject only into the receipt walk, not into that nested read.
+    let replacing = false;
     const resolved = vi.spyOn(fs, "readlinkSync").mockImplementation((target, options) => {
-      if (fail && String(target) === file) {
+      if (fail && !replacing && String(target) === file) {
         if (failure === "resolution") throw new Error("receipt resolution unavailable");
         if (failure === "opened-inode") return other;
-        if (failure === "walk-replaced") { fs.unlinkSync(file); fs.symlinkSync(physical, file); }
+        if (failure === "walk-replaced") {
+          replacing = true;
+          try { fs.unlinkSync(file); fs.symlinkSync(physical, file); } finally { replacing = false; }
+        }
       }
       return readlink(target, options);
     });

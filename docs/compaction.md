@@ -52,8 +52,12 @@ to integers bounded to `1,000`–`100,000,000`. When a hand-written config sets
 both for one model, the token threshold wins. A configured threshold lower
 than Pi's built-in threshold makes Fabric trigger compaction at a safe settled
 boundary. When Pi's built-in threshold is lower, Fabric defers that automatic
-compaction until the model reaches its model-specific threshold. Fabric never
-defers overflow and manual compactions.
+compaction until the model reaches its model-specific threshold. Only these
+token or ratio deferrals return `{ cancel: true, decline: "threshold" }`.
+Pi hosts that recognize the marker can proceed once with a pending input
+that still fits. The marker does not override the input limit. A rejected
+summary or an unsafe tool group stays unmarked, even during a threshold
+compaction. Fabric never defers overflow or manual compactions.
 
 ## Headroom trigger
 
@@ -147,15 +151,24 @@ This enforces both directions:
 - a kept tool call never has a summarized result.
 
 This pairing check handles parallel calls, delayed results, reverse or
-malformed ordering, and malformed prior boundaries. When no non-crossing
-boundary fits, Fabric uses compact-all (`firstKeptEntryId: ""`), and no kept
-side remains to orphan either half. If the rendered deterministic summary
-itself would push the calibrated projection over the target, Fabric cancels
+malformed ordering, and malformed prior boundaries. During session compaction,
+only a pending tool exchange sets a minimum tail size. After context edits,
+the live conversation must end with an assistant tool call and its results,
+with no later assistant reply or new turn. A completed exchange is ordinary
+history, even when it contains the last tool call in the session. A new call
+protects its own group, not earlier chat.
+
+Only the pending group can exceed `keepRecentTokens` or use space left by a
+shorter summary. The rendered result still has to meet the safety ceilings.
+Without a protected group, Fabric can use compact-all (`firstKeptEntryId: ""`)
+when no non-crossing boundary fits.
+If the rendered deterministic summary would push the calibrated projection
+over the target, Fabric cancels
 the compaction to avoid persisting an expanding or over-budget result. If
 model metadata is unavailable, Fabric keeps the legacy closure-safe whole-turn
 cut only when that tail fits `keepRecentTokens` (20,000 by default). Oversized
 turns use the same bounded suffix selector, including assistant boundaries;
-if no legal suffix fits, Fabric compacts everything. Preparation settings
+compact-all is still unavailable with a protected group. Preparation settings
 still apply without a model window. This fallback emits no fabricated model
 window or calibrated budget metadata. Its bound is on structural raw-tail
 estimates plus the bounded summary, not unknown fixed provider overhead.
@@ -390,6 +403,51 @@ also protects dialogue available in that supplied path, but the existing typed
 branch envelope does not carry arbitrary assistant responses. This patch does
 not extend decision retention across abandoned branches lacking raw dialogue.
 
+## Native server compaction with the Pi engine
+
+With `compaction.engine: "pi"`, Fabric offers each `session_before_compact`
+operation to a native server compactor before running its kept-tail guard or
+threshold veto. An extension such as pi-better-compaction can listen on
+`pi.events.on("pi:private-native-compaction:v1", ...)`. The payload is
+`{ event, ctx, claim }`: Pi's original event and context, and a synchronous
+`claim(): void` callback. Check eligibility for the current session and model
+and call `claim()` during dispatch, before any `await`. Claims apply only to
+that operation (`event.signal`), not to subsequent turns, models or sessions.
+
+A claim also skips Fabric's threshold veto. On a claim, Fabric returns
+nothing, sends no summary request and leaves the projected tool exchanges
+and retained output references untouched. The owner must return a native
+checkpoint from its own `session_before_compact` handler
+or explain the failure and return `{ cancel: true }`. If the next request
+would still exceed the input limit, also call `ctx.abort()` to stop the turn:
+a compaction veto alone need not stop dispatch. Returning nothing on a claimed
+failure would let Pi use a different summary. Load Fabric before the claiming
+extension so it receives the offer before its handler runs. Do not claim an
+operation your handler has already passed on: Pi will not call it again, and
+skipping Fabric's guard can leave an oversized preview in the retry.
+
+Without a claim, Fabric keeps the pending assistant tool-call message and
+its parallel results in order after the summary so the next assistant can
+use them. Guarded results keep their call IDs and visible spill paths. Once
+the assistant replies or a new turn starts, later compactions can summarize
+that exchange. If keeping the pending group prevents a safe cut, Fabric
+warns and stops the turn with the session input intact. An unrelated summary
+decline does not abort the turn just because history contains a tool call.
+
+There is one recovery case for an oversized result without a spill file.
+If the group itself exceeds the available input budget and none of its
+results has a saved spill path, Fabric can move the whole exchange into
+Pi’s summary. It replaces oversized bodies with notices and appends the
+exact call IDs and raw session entry IDs for **all** results in that group.
+The retry can use these references without resending the oversized body.
+The raw session stays unchanged. This fallback is not a server checkpoint.
+
+For earlier replies over 50 KiB of serialized projected content, the kept-tail
+guard substitutes a notice in the summary input. A preview can cross this
+limit after JSON escaping. When `details.toolContextGuard.spillPath` identifies
+a saved result, the notice preserves the tool call ID and that path alongside
+the raw entry ID. Fabric does not read or rewrite the file.
+
 ## pi-vcc precedence
 
 Precedence remains:
@@ -401,7 +459,7 @@ Precedence remains:
 Fabric marks claimed events with `_fabricCompaction`. If an earlier pi-vcc
 handler marked `_piVccOverriding` and Fabric has nothing to compact, Fabric
 returns no cancellation that would erase the pi-vcc result. With engine
-`"pi"`, Fabric lets the event proceed without a claim or cancellation.
+`"pi"`, Fabric does not compete with a claimed native compaction as described above.
 
 Pi's public extension contract runs `session_before_*` handlers in extension
 load order and keeps the latest non-cancelling result. An unrelated handler

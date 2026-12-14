@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { windowsSecurityPowerShell } from "../src/storage/windows-powershell-command.ts";
 import { rememberFleetHost } from "./hosted-only.mjs";
+import { keepTraceTree } from "./test-traces.ts";
 
 // Pin immediately after creation or stale-marker validation: path ownership is not ownership of a replacement.
 const ownedRootCleanup = (directory: string, stillOwned: () => boolean = () => true): (() => void) => {
@@ -19,6 +20,10 @@ const ownedRootCleanup = (directory: string, stillOwned: () => boolean = () => t
       if (!current.isDirectory() || current.isSymbolicLink()
         || current.dev !== pin.dev || current.ino !== pin.ino
         || currentParent.dev !== parentPin.dev || currentParent.ino !== parentPin.ino) return;
+      // The config and launcher may never load the worker's fs guard. They
+      // must also keep traces left by a killed worker or an earlier crash.
+      try { if (keepTraceTree(directory)) return; }
+      catch (error) { console.error(String(error)); return; }
       // Config imports precede the deletion guard: look up the CURRENT wrapped remover.
       fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
@@ -33,7 +38,7 @@ const ownedRootCleanup = (directory: string, stillOwned: () => boolean = () => t
 // Git Bash in the next run starts with "bash.exe: warning: could not find /tmp, please create!"
 // on stderr. On a Windows CI runner, reuse one path per job and leave it for the runner
 // to clean: no test process owns this shared parent or the lifetime of a pinned /tmp.
-// RUNNER_TEMP also keeps Windows paths on the runner's checkout volume, so drive-relative
+// By default RUNNER_TEMP keeps Windows paths on the runner's checkout volume, so drive-relative
 // paths resolve on that drive and temp I/O uses runner storage rather than caller TMPDIR.
 // Not PI_FABRIC_-prefixed: isolateTestFleetEnvironment keeps it, so workers and children inherit it.
 const jobTempMarker = "PI_TEST_TEMP_JOB_DIR";
@@ -114,18 +119,22 @@ const ownRunDirectory = (candidate: string, prefix: string): boolean => {
 const stableRoot = (prefix: string): string | undefined => {
   const runnerTemp = process.env.RUNNER_TEMP;
   if (process.platform !== "win32" || !runnerTemp) return;
+  // Keep the stable MSYS layout and ACL checks even on an operator's evidence volume.
+  // Neither an old marker nor RUNNER_TEMP can redirect a run away from that parent.
+  const override = prefix === testTempRunPrefix && process.env.FABRIC_TEST_TRACE_DIR;
+  const jobRoot = join(resolve(override || runnerTemp), `${prefix}job`);
   // Never adopt a directory this run did not create (smarty-dev#11145 r5). The first call makes a fresh private
-  // mkdtemp child of `<RUNNER_TEMP>/<prefix>job` and exports it as the marker; vitest.config makes it TMPDIR, so
+  // mkdtemp child of the job root and exports it as the marker; vitest.config makes it TMPDIR, so
   // a later call in that process or an inheriting child (a config probe, a worker) stands in it and reuses it
   // without nesting. A marker that is not such a child, or not the current TMPDIR, is ignored: a new child is made.
   // The shared `<prefix>job` root itself is never a run directory, so it never becomes the deletion guard's root.
   const currentTemp = resolve(tmpdir());
   const inherited = process.env[jobTempMarker];
-  if (inherited !== undefined && resolve(inherited) === currentTemp && ownRunDirectory(currentTemp, prefix)) return currentTemp;
-  const jobRoot = join(resolve(runnerTemp), `${prefix}job`);
+  if (inherited !== undefined && resolve(inherited) === currentTemp && dirname(currentTemp) === jobRoot
+    && ownRunDirectory(currentTemp, prefix)) return currentTemp;
   mkdirSync(jobRoot, { recursive: true });
   if (!lstatSync(jobRoot).isDirectory()) {
-    throw new Error(`Windows job temp must be a real directory inside RUNNER_TEMP on the runner's checkout volume: ${jobRoot}`);
+    throw new Error(`Windows job temp must be a real directory under the selected parent: ${jobRoot}`);
   }
   protectWindowsTestDirectory(jobRoot);
   const directory = mkdtempSync(join(jobRoot, `${prefix}run-`));
@@ -249,14 +258,15 @@ export function sweepStaleTestTemp(base: string, identity: ProcessIdentity = tes
 /** Ordinary launcher entry: sweep before allocating and mark only this process's new root. */
 export function launcherTestTemp(): Record<"TMPDIR" | "TMP" | "TEMP", string> {
   const base = resolve(tmpdir());
-  sweepStaleTestTemp(base);
+  // A kept trace destination is never a scratch parent to sweep.
+  if (!process.env.FABRIC_TEST_TRACE_DIR) sweepStaleTestTemp(base);
   // A launcher is always a new owner, even if invoked from another run's environment.
   const inherited = process.env[testTempRunEnvironment];
   delete process.env[testTempRunEnvironment];
   let temp: Record<"TMPDIR" | "TMP" | "TEMP", string>;
   try { temp = isolatedTestTemp(testTempRunPrefix); }
   finally { if (inherited !== undefined) process.env[testTempRunEnvironment] = inherited; }
-  // Windows RUNNER_TEMP children stay runner-owned, exactly as before.
+  // Stable Windows job children stay with the selected parent, not the launcher.
   if (!(process.platform === "win32" && process.env.RUNNER_TEMP)) {
     const startIdentity = testTempProcessIdentity(process.pid);
     if (typeof startIdentity === "string") {
@@ -279,7 +289,18 @@ const inheritedLauncherRoot = (prefix: string): string | undefined => {
   return undefined;
 };
 
-/** Tests must never prune a real session's caches or leave their own behind. */
+/** Put the private run beneath the chosen evidence parent from the start.
+ * Nested config probes must stay inside the worker's existing private root. */
+export function testTraceBase(): string {
+  const override = process.env.FABRIC_TEST_TRACE_DIR;
+  if (!override || process.env.VITEST_WORKER_ID
+    || process.env.NODE_OPTIONS?.includes("test-deletion-guard.mjs")) return resolve(tmpdir());
+  const base = resolve(override);
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  return fs.realpathSync(base);
+}
+
+/** Tests must never prune a real session's caches. */
 export function isolatedTestTemp(prefix: string): Record<"TMPDIR" | "TMP" | "TEMP", string> {
   if (!prefix || prefix === "." || prefix === ".." || /[/\\]/.test(prefix)) {
     throw new Error("Test temp prefix must be a single name inside the test temp base");
@@ -291,7 +312,9 @@ export function isolatedTestTemp(prefix: string): Record<"TMPDIR" | "TMP" | "TEM
   }
   // Outside Windows runner jobs, long paths stay private. Socket fixtures that need shorter
   // paths must use a shorter caller TMPDIR or refuse explicitly; never use a shared /tmp fallback.
-  const directory = mkdtempSync(join(resolve(tmpdir()), prefix));
+  const base = prefix === testTempRunPrefix ? testTraceBase() : resolve(tmpdir());
+  const directory = mkdtempSync(join(base, prefix));
+  if (prefix === testTempRunPrefix) console.warn(`Test trace root: ${directory}`);
   ownedTempCleanups().add(ownedRootCleanup(directory));
   return { TMPDIR: directory, TMP: directory, TEMP: directory };
 }

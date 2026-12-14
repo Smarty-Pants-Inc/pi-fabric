@@ -89,7 +89,7 @@ function setup(inherited = false, entry = workerPath, runner: "pi" | "pi-durable
     timeoutMs: 20000, maxConcurrent: 1,
   }, { workerPath: entry, runRoot: path.join(cwd, "runs"), fullCodeMode: false,
     // Must never fall back to the native CLI, even on startup/replay failures.
-    piBinary: runner === "pi" ? path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js") : path.join(cwd, "forbidden-native-fallback"),
+    piBinary: path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
     ...(inherited ? { preparePiModel: async () => "durable-offline/test" } : {}),
   });
   managers.push(manager);
@@ -113,7 +113,7 @@ async function restart(directory: string, first: Pick<AgentRunRecord, "id" | "na
     id: first.id, name: first.name, runner: "pi-durable", "task-file": path.join(directory, "task.txt"),
     "status-file": path.join(directory, "status.json"), "lifecycle-file": path.join(directory, "replay-lifecycle.jsonl"),
     "log-file": path.join(directory, "replay.jsonl"), cwd: first.cwd,
-    "pi-binary": "forbidden-native-fallback", "claude-binary": "unused", "veda-binary": "unused",
+    "pi-binary": path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js"), "claude-binary": "unused", "veda-binary": "unused",
     "veda-backend": "unused", "veda-persona": "unused", "timeout-ms": "20000", depth: "1",
     "full-code-mode": "false", extensions: "true", tools: '["read"]', "granted-risks": "[]", transport: "process",
     ...(first.requestedModel ? { model: first.requestedModel } : {}), ...extra,

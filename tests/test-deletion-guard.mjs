@@ -5,6 +5,8 @@
 // ponytail: a JS seam, not native race protection; helpers deleting through their own syscalls are out of reach.
 import fs from "node:fs";
 import { hostedOnly } from "../scripts/hosted-only.mjs";
+import { isTestTrace, keepTraceTree, pinTraceTree, pinTraceVersion } from "../scripts/test-traces.ts";
+import threads from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
@@ -17,7 +19,8 @@ const stateKey = Symbol.for("pi-fabric.test-deletion-guard");
 const windows = process.platform === "win32";
 
 const selfUrl = new URL(import.meta.url);
-const inheritedRoot = selfUrl.searchParams.get("root");
+const threadRoot = "pi-fabric.test-deletion-guard.root";
+const inheritedRoot = selfUrl.searchParams.get("root") ?? threads.getEnvironmentData(threadRoot) ?? null;
 selfUrl.search = "";
 selfUrl.hash = "";
 const guardHref = selfUrl.href;
@@ -124,20 +127,36 @@ function callerFrame() {
 
 function install() {
   const report = hostedOnly("outside-temp deletion reporting");
-  const state = { report, root: pinRoot(), count: 0 };
+  // Plain Node children have one lifetime. Vitest supplies a separate scope
+  // for each attempt so one refusal cannot change another test's behavior.
+  const child = { refused: undefined, cleanup: false };
+  const state = { report, root: pinRoot(), count: 0, traceScope: () => child };
+  process.prependOnceListener("exit", () => {
+    child.cleanup = true;
+    state.traceScope = () => child;
+  });
+  const refuse = error => {
+    state.traceScope().refused ??= error;
+    return error;
+  };
 
-  /** An Error to refuse with, or undefined to delegate. */
-  const check = (operation, input, followFinal = false) => {
+  /** An Error to refuse with, or undefined to delegate. Only expose verified private targets. */
+  const check = (operation, input, followFinal = false, onPrivate) => {
     let raw;
+    let target;
     let outside;
     try {
       raw = rawPath(input);
       if (raw === undefined) return undefined; // Node rejects it before any syscall.
-      outside = state.root === undefined || !within(state.root, resolveTarget(raw, followFinal));
+      if (state.root !== undefined) target = resolveTarget(raw, followFinal);
+      outside = state.root === undefined || !within(state.root, target);
     } catch {
       outside = true; // Unresolvable: fail closed.
     }
-    if (!outside) return undefined;
+    if (!outside) {
+      onPrivate?.(target);
+      return undefined;
+    }
     state.count++;
     if (state.report) {
       const line = JSON.stringify({ path: raw ?? String(input), operation, caller: callerFrame() });
@@ -148,16 +167,43 @@ function install() {
     error.code = "ERR_TEST_DELETION_GUARD";
     error.path = raw ?? String(input);
     error.syscall = operation;
-    return error;
+    return refuse(error);
   };
 
+  const kept = Symbol("kept trace tree");
   const checkArgs = (operation, args, indexes, followFinal = false) => {
-    let first;
+    let first, target;
+    // For a rename only the destination can lose a revision. Check both
+    // operands before retaining anything, using the same physical resolution.
     for (const index of indexes) {
-      const error = check(operation, args[index], followFinal);
+      const error = check(operation, args[index], followFinal,
+        index === indexes.at(-1) ? path => { target = path; } : undefined);
       if (first === undefined && error) first = error;
     }
-    return first;
+    if (first || !target) return first;
+    // The callback, sync and promise forms share the same deletion policy.
+    const method = operation.replace(/^promises\./, "").replace(/Sync$/, "");
+    const treeRemoval = method === "rm" || method === "rmdir";
+    if (!treeRemoval && method !== "unlink" && method !== "rename") return;
+    try {
+      // A finally block can run immediately after a refusal, before Vitest
+      // marks the test failed. Cleanup must leave even a lone trace in place.
+      const { refused, cleanup } = state.traceScope();
+      const keepName = (refused || cleanup) && method !== "rename" && isTestTrace(target);
+      const recursive = treeRemoval && args[1]?.recursive;
+      // A live removal is observable program behavior. Pin first and let
+      // Node perform the operation or surface its error, never fake success.
+      if (recursive && !refused && !cleanup) {
+        pinTraceTree(state.root, target);
+      } else if (keepName || recursive) {
+        if (keepTraceTree(target)) {
+          if (!cleanup) throw new Error(`Refusing ${operation} after a prior guard refusal`, { cause: refused });
+          return kept;
+        }
+      } else {
+        pinTraceVersion(state.root, target);
+      }
+    } catch (error) { return refuse(error); }
   };
 
   // Node's filter covers root and recursive pairs, including its sync JS copy path.
@@ -191,6 +237,7 @@ function install() {
 
   const sync = (operation, original, indexes = [0], followFinal = false) => function guardedSync(...args) {
     const error = checkArgs(operation, args, indexes, followFinal);
+    if (error === kept) return;
     if (error) throw error;
     return Reflect.apply(original, this, args);
   };
@@ -198,14 +245,15 @@ function install() {
     const error = checkArgs(operation, args, indexes, followFinal);
     if (error) {
       const done = args.at(-1);
-      if (typeof done !== "function") throw error;
-      process.nextTick(done, error);
+      if (typeof done !== "function") throw error === kept ? new TypeError("Expected a callback") : error;
+      process.nextTick(done, error === kept ? null : error);
       return;
     }
     return Reflect.apply(original, this, args);
   };
   const promise = (operation, original, indexes = [0], followFinal = false) => function guardedPromise(...args) {
     const error = checkArgs(operation, args, indexes, followFinal);
+    if (error === kept) return Promise.resolve();
     if (error) return Promise.reject(error);
     return Reflect.apply(original, this, args);
   };
@@ -243,6 +291,19 @@ function install() {
   fs.cp = cpCallback("cp", fs.cp);
   fs.cpSync = cpSync("cpSync", fs.cpSync);
   fs.promises.cp = cpPromise("promises.cp", fs.promises.cp);
+  // Workers do not inherit a late NODE_OPTIONS change. Node also skips
+  // --import for CommonJS eval workers, so preload synchronously with --require.
+  // Environment data carries the same ceiling even with a custom Worker env.
+  threads.setEnvironmentData(threadRoot, state.root ?? sep);
+  const preload = `--require=${guardPath}`;
+  threads.Worker = class Worker extends threads.Worker {
+    constructor(file, options) {
+      // Node tolerates an inherited --expose-gc (the history project) but
+      // rejects it in explicit Worker options. Leave caller options intact.
+      const args = options?.execArgv ?? process.execArgv.filter(arg => arg !== "--expose-gc");
+      super(file, { ...options, execArgv: args.includes(preload) ? args : [preload, ...args] });
+    }
+  };
   syncBuiltinESMExports();
 
   process.once("exit", () => {

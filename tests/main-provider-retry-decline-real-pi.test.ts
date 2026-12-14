@@ -48,7 +48,6 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
         noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
         extensionFactories: [{ name: "decline-retry", factory: (pi: ExtensionAPI) => {
           pi.on("agent_start", () => { starts++; });
-          pi.on("agent_settled", () => { if (starts > 3) settled.resolve(); });
           pi.on("session_compact_failed", event => { failures.push(event); });
           pi.on("session_start", (_event, ctx) => {
             const send = pi.sendMessage.bind(pi);
@@ -73,6 +72,9 @@ describe.each([0, 120_000])("Main retry after a real Pi extension decline (flush
         sessionManager: manager, noTools: "all",
         settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } }),
       }));
+      // Pi dispatches the native event after extension settlement hooks. An idle
+      // sample within those hooks is not yet permission to dispose the session.
+      session.subscribe(event => { if (event.type === "agent_settled" && starts > 3) settled.resolve(); });
       await session.bindExtensions({});
       faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
         fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" })]);
@@ -159,7 +161,6 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
       if (ending.earlierDecline) pi.on("session_before_compact", () => ({ cancel: true }));
       pi.on("input", event => { inputs.push(event.source); });
       pi.on("agent_start", () => { starts++; });
-      pi.on("agent_settled", () => { if (starts > 3) settled.resolve(); });
       pi.on("session_tree", () => { trees++; });
       pi.on("session_compact_failed", event => { failures.push(event); });
       pi.on("session_start", (_event, ctx) => {
@@ -191,6 +192,7 @@ const unseenCompaction = async (flushMs: number, ending: UnseenEnding) => {
     settingsManager: SettingsManager.inMemory({ retry: { enabled: false },
       compaction: { enabled: false, keepRecentTokens: ending.earlierDecline ? 1 : 10_000_000 } }),
   });
+  session.subscribe(event => { if (event.type === "agent_settled" && starts > 3) settled.resolve(); });
   await session.bindExtensions({});
   const from = { id: "session:peer", name: "peer", kind: "main" as const };
   const deliver = (label: string) => main!.deliverAgent({ from, message: `${label}: ${"x".repeat(40_000)}`,

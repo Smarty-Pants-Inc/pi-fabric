@@ -143,8 +143,8 @@ interface Scratch { root: string; home: string; agentDir: string; cwd: string; m
 /** A private HOME, agent dir, mesh root and tmp: nothing is inherited from the caller's Pi or fleet session. */
 const scratch = (): Scratch => {
   expect(fs.existsSync(entry), "run `bun run build` first: this proves the compiled bundle").toBe(true);
+  // Leave this tree to the test runner's trace-aware teardown. Only the lock is ours to remove.
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fabric-exit-cleanup-")));
-  onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home");
   const s: Scratch = { root, home, agentDir: path.join(home, ".pi", "agent"), cwd: path.join(root, "project"),
     meshRoot: path.join(root, "mesh"), tmp: path.join(root, "tmp") };
@@ -163,7 +163,11 @@ interface Launched { pi: RpcProcess; pid: number }
 const launch = async (s: Scratch, run: string): Promise<Launched> => {
   const report = path.join(s.root, `report-${run}`);
   fs.mkdirSync(report, { recursive: true });
-  const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
+  // Even --no-session replaces Main's delivery index on each prompt. Preload only the
+  // test guard, scoped to this fixture, so the isolated child pins those revisions too.
+  const guard = new URL("./test-deletion-guard.mjs", import.meta.url);
+  guard.searchParams.set("root", s.root);
+  const child = spawn(process.execPath, ["--import", guard.href, cli, "--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
     "--no-themes", "--no-context-files", "--approve", "--no-builtin-tools", "--offline", "--thinking", "off",
     "--provider", "exit-8467", "--model", "faux-1", "--session-dir", path.join(s.root, "sessions"), "-e", entry, "-e", fixture], {
     cwd: s.cwd, stdio: ["pipe", "pipe", "pipe"],

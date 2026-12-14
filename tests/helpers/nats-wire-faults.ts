@@ -183,8 +183,8 @@ export class NatsWireFaults {
       const secureUpstream = this.track(tlsConnect({ socket: upstream, servername: "localhost", ca: fs.readFileSync(this.tls.caFile), rejectUnauthorized: true }));
       secureClient.once("close", () => secureUpstream.destroy());
       secureUpstream.once("close", () => secureClient.destroy());
-      this.pipe(secureClient, secureUpstream, true);
-      this.pipe(secureUpstream, secureClient, false);
+      NatsWireFaults.pipe(secureClient, secureUpstream, true, frame => this.forward(frame, true));
+      NatsWireFaults.pipe(secureUpstream, secureClient, false, frame => this.forward(frame, false));
     };
     upstream.on("data", readInfo);
   }
@@ -222,7 +222,9 @@ export class NatsWireFaults {
     return true;
   }
 
-  private pipe(source: Socket, destination: Socket, outbound: boolean): void {
+  /** Relay whole protocol frames. A test may hold a payload frame and release it later, byte-for-byte. */
+  static pipe(source: Socket, destination: Socket, outbound: boolean,
+    forward: (frame: WireFrame, release: () => void) => boolean): void {
     let pending = Buffer.alloc(0);
     source.on("data", (chunk: Buffer) => {
       pending = Buffer.concat([pending, chunk]);
@@ -244,7 +246,7 @@ export class NatsWireFaults {
         const frame: WireFrame = { line, command, subject: payload ? tokens[1] ?? "" : "",
           ...(payload && hasReply ? { reply: tokens[replyIndex] } : {}),
           body: payload ? bytes.subarray(end + 2 + headers, end + 2 + length) : Buffer.alloc(0) };
-        if (!payload || this.forward(frame, outbound)) destination.write(bytes);
+        if (!payload || forward(frame, () => destination.write(bytes))) destination.write(bytes);
       }
     });
   }

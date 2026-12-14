@@ -1278,6 +1278,7 @@ export class FabricRuntimeState {
       identity,
       new StateStore(this.#mesh),
     );
+    await this.#schema.recovery;
     await builtins.install(createProviderComponent({
       provider: "schema",
       description: "Schema verification and workspace transactions",

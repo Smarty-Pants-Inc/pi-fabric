@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Conversation, Cursor, Harness, Storage, Submission, SubmissionRecord } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 export interface PiDurableMessageOptions {
   /** Stable caller-issued identity. Retrying the same message is a no-op, including after reattachment. */
@@ -14,7 +14,7 @@ const digest = (text: string): string => createHash("sha256").update(text).diges
 /** One completion boundary over the initial submission and every host-admitted steer/follow-up. */
 export async function openDurableControls(options: {
   durable: typeof import("@earendil-works/pi-durable");
-  context: Context;
+  context: typeof BACKGROUND_CONTEXT;
   harness: Harness;
   storage: Storage;
   conversation: Conversation;
@@ -27,6 +27,7 @@ export async function openDurableControls(options: {
   const prefix = `${runId}:control:`;
   const Boundary = durable.defineDoc<{ closed: boolean }>({
     kind: "fabric.durable.completion", version: 1, scope: "conversation", history: "latest", fork: "initial",
+    checkpointWhen: () => true,
     initial: () => ({ closed: false }),
   });
   await conversation.commit(async tx => { await tx.doc(Boundary, conversation.id); }, context);

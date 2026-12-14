@@ -123,6 +123,9 @@ const run = async (mode: Mode) => {
     for (const seed of ["seed one", "seed two"]) await prompt(seed);
     // The retryable path never alarms provider-dead; it ends in #4012's one BLOCKED report.
     const dead = mode === "retryable" ? /^BLOCKED: provider error/ : /^provider-dead/;
+    // Pi now records a definitive retry veto for some errors. Legacy hosts
+    // without that decision must still exercise Fabric's alarm policy.
+    let nativeVeto = false;
     if (mode === "pi-no-retry") {
       await prompt(`${POISON}: transient provider error with Pi's no-retry decision`);
     } else if (mode === "refusal") {
@@ -134,11 +137,19 @@ const run = async (mode: Mode) => {
     } else {
       for (let attempt = 0; attempt < 4 && !notices().some(n => dead.test(n)); attempt++) {
         await prompt(`${POISON}: continue the task (attempt ${attempt + 1})`);
+        if (attempt === 0 && mode !== "retryable") {
+          const last = (await client.getMessages()).at(-1);
+          if (last?.role === "assistant" && (last as { recovery?: { retryable?: boolean } }).recovery?.retryable === false) {
+            expect(last.errorMessage).toBe(mode === "non-retryable" ? "Anthropic API error (409)" : "Anthropic API error");
+            nativeVeto = true;
+            break;
+          }
+        }
         // Let Fabric's idle-boundary recovery (compaction, one attempt, #4012's one retry) finish.
         await wait(() => notices().some(n => dead.test(n)) || events.at(-1)?.type === "agent_settled", "recovery to settle", 30_000)
           .then(() => new Promise(resolve => setTimeout(resolve, 1_500)));
       }
-      await wait(() => notices().some(n => dead.test(n)), "the provider-dead or BLOCKED notice");
+      if (!nativeVeto) await wait(() => notices().some(n => dead.test(n)), "the provider-dead or BLOCKED notice");
     }
     const mainRequests = requests.filter(r => r.who === "main").length;
     await new Promise(resolve => setTimeout(resolve, 2_000));        // no silent retry loop follows the alarm
@@ -146,12 +157,12 @@ const run = async (mode: Mode) => {
     const mesh = new MeshStore(meshRoot, 256 * 1024, 1000);
     const read = (topic: string) => mesh.read({ topic, after: 0, limit: 200 });
     // Mesh delivery is best-effort background work; give it a moment.
-    if (mode !== "retryable" && mode !== "refusal" && mode !== "pi-no-retry") await wait(() => read("ops.owner").some(e => e.kind === "fabric.main.provider-dead"), "the ops.owner alarm", 15_000);
+    if (!nativeVeto && mode !== "retryable" && mode !== "refusal" && mode !== "pi-no-retry") await wait(() => read("ops.owner").some(e => e.kind === "fabric.main.provider-dead"), "the ops.owner alarm", 15_000);
     const meshFiles = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true })
       .flatMap(d => d.isDirectory() ? meshFiles(path.join(dir, d.name)) : [path.join(dir, d.name)]);
     const sessionFile = (state as { sessionFile?: string }).sessionFile;
     return {
-      requests, notices: notices(), mainRequests, mainRequestsAfter: requests.filter(r => r.who === "main").length,
+      requests, nativeVeto, notices: notices(), mainRequests, mainRequestsAfter: requests.filter(r => r.who === "main").length,
       opsOwner: read("ops.owner"), mainWake: read("fabric.main.wake"),
       meshLeaks: meshFiles(meshRoot).filter(file => fs.readFileSync(file).includes(SECRET)),
       sessionHasSecret: sessionFile !== undefined && fs.existsSync(sessionFile) && fs.readFileSync(sessionFile, "utf8").includes(SECRET),
@@ -170,8 +181,21 @@ const run = async (mode: Mode) => {
 
 // The flag is not PI_FABRIC_-prefixed: vitest.config.ts strips that fleet namespace from workers.
 describe.runIf(process.env.FABRIC_8742_REAL_PI === "1")("real Pi + stub provider: provider-dead Main (smarty-dev#8742, PR #841)", () => {
-  it("non-retryable 409: one compaction, one retry, then one alarm with no provider text on the mesh", async () => {
+  const assertVeto = (result: Awaited<ReturnType<typeof run>>) => {
+    expect(result.requests.filter(r => r.who === "main" && r.poisoned)).toHaveLength(1);
+    expect(result.mainRequestsAfter).toBe(result.mainRequests);
+    expect(result.requests.filter(r => r.who === "summarizer")).toHaveLength(0);
+    expect(result.notices.some(n => /^(provider-dead|BLOCKED:|Provider rejected)/.test(n))).toBe(false);
+    expect(result.opsOwner.some(e => e.kind === "fabric.main.provider-dead")).toBe(false);
+    expect(result.mainWake.some(e => e.kind === "fabric.main.provider-dead")).toBe(false);
+    expect(result.sessionHasSecret).toBe(false);
+    expect(JSON.stringify([result.notices, result.opsOwner, result.mainWake])).not.toContain(SECRET);
+    expect(result.meshLeaks).toEqual([]);
+  };
+
+  it("respects Pi's 409 veto or runs one legacy compaction recovery without leaking provider text", async () => {
     const result = await run("non-retryable");
+    if (result.nativeVeto) return assertVeto(result);
     expect(result.notices).toContain("Provider rejected Main's request as non-retryable (409 invalid_request_error: compaction_affinity_missing); compacting once to recover");
     expect(result.notices.filter(n => n.startsWith("provider-dead"))).toEqual([
       expect.stringMatching(/^provider-dead \(non-retryable: 409 invalid_request_error: compaction_affinity_missing\): (the one retry after compaction failed again|the recovery compaction failed)\. The provider's error text is in the session log\./),
@@ -202,15 +226,30 @@ describe.runIf(process.env.FABRIC_8742_REAL_PI === "1")("real Pi + stub provider
     expect(result.sessionText).toContain('"stopReason":"error"');
     expect(result.sessionText).toContain('"rawStopReason":"refusal"');
     expect(result.sessionText).toContain('"type":"fabric_model_refusal"');
-    expect(result.sessionText).toContain('"stopDetailsState":"unavailable"');
-    expect(result.sessionText).not.toContain('"rawStopDetails"');
+    // Pi preserves provider refusal details locally when they are available.
+    const refusals = result.sessionText.trim().split("\n").map(line => JSON.parse(line).message)
+      .filter(message => message?.rawStopReason === "refusal");
+    expect(refusals).toHaveLength(3);
+    for (const message of refusals) {
+      const diagnostic = message.diagnostics.find((item: { type: string }) => item.type === "fabric_model_refusal").details;
+      if (message.stopDetailsState === "retained") {
+        expect(diagnostic.stopDetailsState).toBe("retained");
+        expect(diagnostic.rawStopDetails).toBe(message.rawStopDetails);
+        expect(diagnostic.rawStopDetails).toContain(SECRET);
+      } else {
+        expect(diagnostic.stopDetailsState).toBe("unavailable");
+        expect(diagnostic).not.toHaveProperty("rawStopDetails");
+        expect(message).not.toHaveProperty("rawStopDetails");
+      }
+    }
     expect(result.refusalIds.every(id => result.sessionText.includes(id))).toBe(true);
     expect(JSON.stringify([result.notices, result.opsOwner, result.mainWake])).not.toContain(SECRET);
     expect(result.meshLeaks).toEqual([]);
   }, 150_000);
 
-  it("unclassified (unstructured SSE error): alarms provider-dead after three failures", async () => {
+  it("respects a native SSE veto or alarms after three legacy unclassified failures", async () => {
     const result = await run("unclassified");
+    if (result.nativeVeto) return assertVeto(result);
     expect(result.notices.filter(n => n.startsWith("provider-dead"))).toEqual([
       expect.stringMatching(/^provider-dead \(unclassified\): 3 provider failures in a row without an HTTP status or error body\./),
     ]);
@@ -234,13 +273,16 @@ describe.runIf(process.env.FABRIC_8742_REAL_PI === "1")("real Pi + stub provider
 
   it("retryable 503 echoing a secret: one retry, then a BLOCKED report with only the status and error type", async () => {
     const result = await run("retryable");
-    expect(result.notices.filter(n => n.startsWith("BLOCKED: provider error"))).toEqual(["BLOCKED: provider error: 503 api_error"]);
+    const redacted = result.sessionText.includes('"errorMessage":"Anthropic API error (503)"');
+    expect(result.notices.filter(n => n.startsWith("BLOCKED: provider error"))).toEqual([
+      redacted ? "BLOCKED: provider error: 503" : "BLOCKED: provider error: 503 api_error",
+    ]);
     expect(result.notices.some(n => n.startsWith("provider-dead") || n.startsWith("Provider rejected"))).toBe(false);
     expect(result.requests.filter(r => r.who === "main" && r.poisoned).length).toBeGreaterThanOrEqual(2);   // the failure and #4012's retry
     expect(result.mainRequestsAfter).toBe(result.mainRequests);
     expect(result.opsOwner.some(e => e.kind === "fabric.main.provider-dead")).toBe(false);
-    // Untrusted provider text: in the local session log only, never in a notice or any mesh file.
-    expect(result.sessionHasSecret).toBe(true);
+    // The new transport strips the provider body before it reaches the session.
+    expect(result.sessionHasSecret).toBe(!redacted);
     expect(JSON.stringify(result.notices)).not.toContain(SECRET);
     expect(result.meshLeaks).toEqual([]);
   }, 150_000);

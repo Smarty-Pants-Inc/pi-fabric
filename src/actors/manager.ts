@@ -15,6 +15,7 @@ import { ActorSessionResetCancelledError } from "./session-reset-error.js";
 import { emitMeshJournalAlarm, MESH_OUTAGE_ALARM_AFTER_MS, MeshBackgroundQueue, MeshBackgroundRetry, ownProcessIncarnation } from "../core/atomic-write.js";
 import { prepareParticipantFileLock, withParticipantFileTryLock } from "../topology/participant-files.js";
 import { isMeshLockTimeout, isMeshWriteDeferred } from "../core/atomic-write.js";
+import { saveMeshCheckpoint } from "../mesh/state-outcome.js";
 import { reapDeadSessionPresence } from "./presence-reaper.js";
 import { sessionActorRootGone } from "./session-orphans.js";
 import { fabricDataRoot } from "../storage/temp-root.js";
@@ -9872,7 +9873,7 @@ export class ActorManager {
           const publish = async () => {
             this.#assertSlotCurrent(actor);
             this.#slots.withCurrent(actor.id, actor.topics, this.#actorRoot, () => undefined);
-            await this.mesh.put({ key: this.#presenceKey(id), value, identity: this.identity });
+            await saveMeshCheckpoint(this.mesh, this.#presenceKey(id), value, this.identity);
           };
           if (this.#slotEnforced(actor.topics)) await this.#registry.withLock(publish, undefined, "slot-presence");
           else await publish();

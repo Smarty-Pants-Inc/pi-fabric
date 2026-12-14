@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { isHostedOnlyAllowed } from "../scripts/hosted-only.mjs";
 import { isMeshLockTimeout } from "../src/core/atomic-write.js";
 import { importMeshState } from "../src/mesh/backend-migration.js";
 import { MeshStateBusyError } from "../src/mesh/state-backend.js";
@@ -58,7 +59,10 @@ interface ChildResult { code: number | null; stdout: string; stderr: string }
 
 // node:sqlite prints "ExperimentalWarning: SQLite is an experimental feature" on Node 22 (CI's
 // runner Node); production does not suppress it, so only these test children silence that one
-// warning class. Every other stderr byte still fails the assertion below.
+// warning class. Local children must emit the guard notice and nothing else.
+const guardStderr = isHostedOnlyAllowed(process.env) ? "" :
+  "hosted-only (outside-temp deletion reporting): push and let CI run it\n";
+
 const runChild = (root: string, count: number, kind: "sqlite" | "nats" = "sqlite"): Promise<ChildResult> => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", CHILD, root, String(count), kind],
     { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, PI_FABRIC_MESH_STATE_BACKEND: "",
@@ -94,7 +98,7 @@ describe.each(["sqlite", "nats"] as const)("%s state backend across processes", 
       await new Promise(resolve => setTimeout(resolve, 50));
     } finally { watcher.close(); }
     for (const result of results) {
-      expect(result.stderr).toBe("");
+      expect(result.stderr).toBe(guardStderr);
       expect(result.code).toBe(0);
       expect(JSON.parse(result.stdout.trim())).toMatchObject({ lockAttempts: 0 });
     }
@@ -122,7 +126,9 @@ const db = new DatabaseSync(process.argv[1]);
 if (process.argv[2] === "wal") db.exec("PRAGMA journal_mode = WAL");
 db.exec("BEGIN IMMEDIATE");
 process.stdout.write("held\\n");
-setInterval(() => undefined, 1_000);
+// Keep the connection reachable until the parent kills us. A live timer alone
+// lets GC close the database and release the transaction after reporting held.
+setInterval(() => db.isOpen, 1_000);
 `;
 
 const holdState = (root: string, mode: "wal" | "delete"): Promise<() => Promise<void>> => new Promise((resolve, reject) => {

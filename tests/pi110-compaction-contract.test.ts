@@ -9,14 +9,13 @@ import { compileFabricSummary, rawContextTokens, registerCompactionHook } from "
 import { observedCompactionOwner } from "../src/compaction/owner.js";
 import { buildSessionContext } from "../src/core/session-context.js";
 import { fabricToolLoadout } from "../src/core/tool-ownership.js";
+import { expectedPiVersion } from "./helpers/pi-version.js";
 
-// Keep the pinned contract by default; compatibility runs name the exact host under test.
-const expectedVersion = process.env.FABRIC_TEST_PI_VERSION ?? "1.1.0";
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const assistant = (text: string): AssistantMessage => ({ role: "assistant", content: [{ type: "text", text }], api: "offline-compact", provider: "offline-compact", model: "fixture", stopReason: "stop", timestamp: 1, usage });
 
 it("matches native edited projections/checkpoints and never resurrects omissions across repeated compaction", () => {
-  expect(VERSION).toBe(expectedVersion);
+  expect(VERSION).toBe(expectedPiVersion);
   const manager = SessionManager.inMemory();
   manager.appendMessage({ role: "system", content: "", sections: { preamble: "initial" }, toolsAdded: [{ name: "read", description: "original", parameters: {} }], timestamp: 1 });
   manager.appendMessage({ role: "user", content: "Keep this task", timestamp: 1 });
@@ -50,7 +49,7 @@ it("matches native edited projections/checkpoints and never resurrects omissions
 });
 
 it.each(["fabric", "external"] as const)("uses native overflow recovery, replay and ownership (%s)", async owner => {
-  expect(VERSION).toBe(expectedVersion);
+  expect(VERSION).toBe(expectedPiVersion);
   const cwd = await mkdtemp(path.join(os.tmpdir(), "fabric-pi110-compact-"));
   const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
   const settingsManager = SettingsManager.inMemory({ defaultProjectTrust: "never", compaction: { enabled: true, keepRecentTokens: 1000, reserveTokens: 1000 }, retry: { enabled: false } });

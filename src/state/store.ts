@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { headReadable } from "../verified/policy.js";
+import { isMeshStateOutcomeUnknown } from "../mesh/state-outcome.js";
 import path from "node:path";
 import {
   MeshStore,
@@ -754,6 +755,9 @@ export class StateStore {
       const committedHead = await this.markHeadCommitted(advanced.entry, identity);
       return { event, head: this.toHead(committedHead) };
     } catch (error) {
+      // An unresolved head or ledger write can still land. Leave the proposal for reconciliation;
+      // neither compensation nor a terminal rejection is justified by a missing reply.
+      if (isMeshStateOutcomeUnknown(error)) throw error;
       if (commitMarkerPublished) {
         throw new Error(
           `State transition committed, but its durable head proof remains pending: ${boundedError(error)}`,
@@ -936,6 +940,7 @@ export class StateStore {
           }
         }
       } catch (error) {
+        if (isMeshStateOutcomeUnknown(error)) throw error;
         errors.push(`${write.key}: ${boundedError(error)}`);
       }
     }

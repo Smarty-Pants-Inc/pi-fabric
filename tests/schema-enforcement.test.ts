@@ -483,6 +483,41 @@ describe("Schema transactions", () => {
     expect(fs.existsSync(path.join(setup.cwd, "new.txt"))).toBe(false);
   });
 
+  for (const existed of [false, true]) {
+    it(`quarantines without restoring when a skipped declared path changes during a successful postcondition (existed: ${existed})`, async () => {
+      const setup = fixture();
+      fs.mkdirSync(path.join(setup.cwd, "build"));
+      const target = path.join(setup.cwd, "build", "out.txt");
+      if (existed) fs.writeFileSync(target, "before\n");
+      // Another writer replaces the declared file while the trusted postcondition runs and succeeds.
+      setup.config.trustedCommands.concurrent_writer = {
+        command: process.execPath,
+        args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(target)}, 'newer\\n')`],
+        shell: false,
+        timeoutMs: 5_000,
+      };
+      const artifacts = await hypothesisAndCertificate(setup, [{ kind: "file_absent", path: "missing.txt" }]);
+      const result = await setup.controller.commit(
+        {
+          hypothesisId: artifacts.hypothesisId,
+          certificate: artifacts.certificate,
+          operations: [{
+            kind: "write",
+            path: "build/out.txt",
+            content: "applied\n",
+            expected: existed ? { sha256: sha("before\n") } : { absent: true },
+          }],
+          postconditions: [{ kind: "trusted_command", name: "concurrent_writer" }],
+        },
+        artifacts.context,
+      );
+      // The newer bytes must survive: no unlink of a formerly absent file, no overwrite of an existing one.
+      expect(fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null).toBe("newer\n");
+      expect(result).toMatchObject({ outcome: "quarantined", rollbackError: expect.stringContaining("build/out.txt changed") });
+      expect(setup.controller.status()).toMatchObject({ lastOutcome: "quarantined" });
+    });
+  }
+
   it("uses CAS so concurrent reuse has at most one committed result", async () => {
     const setup = fixture();
     fs.writeFileSync(path.join(setup.cwd, "a.txt"), "alpha\n");

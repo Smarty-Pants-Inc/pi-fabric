@@ -4,26 +4,44 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
 const workflow = parse(fs.readFileSync(fileURLToPath(new URL("../.github/workflows/test.yml", import.meta.url)), "utf8"));
-const steps = workflow.jobs.check.steps as Array<{ name?: string; run?: string }>;
+const setup = parse(fs.readFileSync(new URL("../.github/actions/check-setup/action.yml", import.meta.url), "utf8"));
+type Step = { name?: string; run?: string; uses?: string; with?: Record<string, string> };
+const linux = workflow.jobs["linux-tests"].steps as Step[];
+const windows = workflow.jobs["windows-gates"].steps as Step[];
+const testSteps = (steps: Step[]) => steps.flatMap((step, index) =>
+  /\b(?:bunx vitest|bun run test:)/.test(step.run ?? "") ? [index] : []);
 
 describe("CI build prerequisites", () => {
   it("builds the published workers before every test step", () => {
-    const build = steps.findIndex((step) => step.run === "bun run build");
-    const tests = steps.flatMap((step, index) => /^(bunx vitest|bun run test:)/.test(step.run ?? "") ? [index] : []);
+    const build = linux.findIndex(step => step.run === "bun run build");
     expect(build).toBeGreaterThanOrEqual(0);
-    expect(tests.length).toBeGreaterThan(0);
-    for (const index of tests) expect(build, `build must precede ${steps[index]!.name}`).toBeLessThan(index);
+    expect(testSteps(linux).length).toBeGreaterThan(0);
+    for (const index of testSteps(linux)) expect(build, `build must precede ${linux[index]!.name}`).toBeLessThan(index);
+
+    const nativeBuild = windows.findIndex(step => step.run === "bun run build");
+    expect(nativeBuild).toBeGreaterThanOrEqual(0);
+    expect(windows.findIndex(step => step.with?.name === "dist-windows-latest")).toBeGreaterThan(nativeBuild);
+    for (const name of ["windows-tests", "windows-acceptance"]) {
+      const job = workflow.jobs[name];
+      expect(job.needs).toBe("windows-gates");
+      const restore = (job.steps as Step[]).findIndex(step => step.uses === "./.github/actions/check-setup"
+        && step.with?.["dist-artifact"] === "dist-windows-latest");
+      expect(restore).toBeGreaterThanOrEqual(0);
+      expect(testSteps(job.steps).length).toBeGreaterThan(0);
+      for (const index of testSteps(job.steps)) expect(restore).toBeLessThan(index);
+    }
   });
 
   it("installs the artifact's pinned Bend release with a checksum", () => {
     const { bend } = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../src/verified/generated/manifest.json", import.meta.url)), "utf8")) as { bend: string };
-    const install = steps.find((step) => step.name === "Install pinned Bend proof compiler")?.run ?? "";
-    expect(install).toContain(`https://github.com/bendlang/bend/releases/download/v${bend}/bend-${bend}-linux-x64.tar.gz`);
+    const install = linux.find(step => step.name === "Install pinned Bend proof compiler")?.run ?? "";
+    expect(install).toContain(`gh release download -R bendlang/bend v${bend} -p bend-${bend}-linux-x64.tar.gz`);
     expect(install).toMatch(/echo "[a-f0-9]{64}  \$RUNNER_TEMP\/bend\.tar\.gz" \| sha256sum -c -/);
   });
 
   it("refreshes apt metadata before installing Linux runtime prerequisites", () => {
-    const prerequisites = steps.find((step) => step.name === "Install runtime prerequisites")?.run ?? "";
+    expect(linux.some(step => step.uses === "./.github/actions/check-setup")).toBe(true);
+    const prerequisites = (setup.runs.steps as Step[]).find(step => step.name === "Install runtime prerequisites")?.run ?? "";
     const update = prerequisites.indexOf("sudo apt-get update");
     const install = prerequisites.indexOf("sudo apt-get install");
     expect(update).toBeGreaterThanOrEqual(0);
@@ -31,7 +49,9 @@ describe("CI build prerequisites", () => {
   });
 
   it("lets both platforms finish when one fails", () => {
-    expect(workflow.jobs.check.strategy["fail-fast"]).toBe(false);
-    expect(workflow.jobs.check.strategy.matrix.os).toEqual(["ubuntu-latest", "windows-latest"]);
+    expect(workflow.jobs["linux-tests"]["runs-on"]).toContain("ubuntu-latest");
+    expect(workflow.jobs["windows-gates"]["runs-on"]).toBe("windows-latest");
+    for (const name of ["linux-tests", "windows-gates"]) expect(workflow.jobs[name].needs).toBeUndefined();
+    expect(workflow.jobs["windows-tests"].strategy["fail-fast"]).toBe(false);
   });
 });

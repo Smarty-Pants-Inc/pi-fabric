@@ -71,11 +71,13 @@ describe.skipIf(!fs.existsSync(entry))("Main provider error recovery (#4012)", (
       await wait(() => fs.existsSync(path.join(root, "lane", "ready.json")));
       // A prior turn makes native compaction meaningful; the failing turn's
       // large input crosses Fabric's threshold, with Pi auto-compaction off.
+      // Pi 1.10's faux usage counts each prompt token once (about 5.3k tokens
+      // for 2,000 words), so the input must stay well above the 6k threshold.
       if (delayedCompaction) {
         await lane.promptAndWait("WARM", undefined, 30_000);
         expect(events.lane!.some(event => event.type === "compaction_start")).toBe(false);
       }
-      await lane.prompt(delayedCompaction ? `${scenario}\n${"history ".repeat(2_000)}` : scenario === "RESET" ? "FAIL_ONCE" : scenario);
+      await lane.prompt(delayedCompaction ? `${scenario}\n${"history ".repeat(3_000)}` : scenario === "RESET" ? "FAIL_ONCE" : scenario);
       if (scenario === "ABORT") {
         await wait(() => events.lane!.some(event => event.type === "message_update" && event.assistantMessageEvent.type === "text_delta"));
         await lane.abort();

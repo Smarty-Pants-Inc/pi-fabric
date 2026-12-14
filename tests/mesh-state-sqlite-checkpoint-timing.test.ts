@@ -102,7 +102,10 @@ describe("SQLite mesh checkpoint timing (smarty-dev#6100 round 1)", () => {
     const store = await openStore(root, { checkpointLog: "off" });
     await store.put({ key: "k", value: 1, identity });
     store.checkpoint(0);
-    expect(write).not.toHaveBeenCalled();
+    // Hosted Windows runners print one ACL advisory for the job's temp root; it is not checkpoint output.
+    const written = write.mock.calls.map(([chunk]) => String(chunk)).join("")
+      .replace(/^\[pi-fabric\] FABRIC_MESH_STATE_ACL_ADVISORY: [^\r\n]*(?:\r?\n|$)/gm, "");
+    expect(written).toBe("");
     expect(store.stats().checkpointTiming.passive.count).toBeGreaterThan(0);
   });
 

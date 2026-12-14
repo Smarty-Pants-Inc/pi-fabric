@@ -1,6 +1,25 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { FabricConfig } from "../config.js";
 import { notifyDiagnostic } from "../core/diagnostics.js";
+
+export const KEPT_TAIL_TOOL_RESULT_MAX_BYTES = 50 * 1024;
+
+// Pi asks synchronously before replacing overflow candidates with context edits.
+// Only claim work our kept-tail summarizer can see; leave smaller results and
+// ordinary threshold/manual compactions to Pi. Never read a branch at startup.
+export function registerKeptTailClaim(pi: ExtensionAPI): void {
+  if (!pi.events?.on) return;
+  let manager: ExtensionContext["sessionManager"] | undefined;
+  pi.on("session_start", (_event, ctx) => { manager = ctx.sessionManager; });
+  pi.on("session_shutdown", () => { manager = undefined; });
+  pi.events.on("pi:native-overflow-eligible:v1", value => {
+    const query = value as { reason?: string; signal?: AbortSignal; claim?: () => void } | undefined;
+    if (query?.reason !== "overflow" || query.signal?.aborted || typeof query.claim !== "function") return;
+    const projection = manager?.buildSessionProjection?.();
+    if (projection?.entries.some(({ messages }) => messages.some(message => message.role === "toolResult" &&
+      Buffer.byteLength(JSON.stringify(message.content)) > KEPT_TAIL_TOOL_RESULT_MAX_BYTES))) query.claim();
+  });
+}
 
 export const modelCompactionKey = (
   model: Pick<NonNullable<ExtensionContext["model"]>, "provider" | "id"> | undefined,

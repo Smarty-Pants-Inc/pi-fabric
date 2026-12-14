@@ -33,9 +33,18 @@ describe("Astra 1: persisted completion carrier barrier", () => {
     expect(h.sendMessage).toHaveBeenCalledOnce();
   });
   it("does not receipt an entry left in memory after an append failed", () => {
-    const h = fixture(); h.assistant(); const file = h.manager.getSessionFile()!;
-    fs.rmSync(file); fs.mkdirSync(file);
-    expect(h.append).toThrow(); expect(h.manager.getEntries().some(e => e.type === "custom_message")).toBe(true);
+    const h = fixture(); h.assistant(); const file = h.manager.getSessionFile()!; const backup = `${file}.backup`;
+    const before = h.manager.getEntries(); const leaf = h.manager.getLeafId();
+    fs.renameSync(file, backup); fs.mkdirSync(file);
+    // Pi 1.10 rolls the in-memory index back when the real append fails.
+    expect(h.append).toThrow(); expect(h.manager.getEntries()).toEqual(before); expect(h.manager.getLeafId()).toBe(leaf);
+    h.confirm(); h.confirm(); expect(h.delivered).not.toHaveBeenCalled();
+    fs.rmdirSync(file); fs.renameSync(backup, file);
+    // Also exercise the older failure state: a carrier visible in memory but
+    // absent from the persisted session. Keep the divergent trace intact.
+    fs.copyFileSync(file, backup); h.append();
+    fs.renameSync(file, `${file}.unconfirmed`); fs.renameSync(backup, file);
+    expect(h.manager.getEntries().some(e => e.type === "custom_message")).toBe(true);
     h.confirm(); h.confirm(); expect(h.delivered).not.toHaveBeenCalled();
   });
   it("retains the outcome when a required durability barrier fails; retries without another carrier", () => {

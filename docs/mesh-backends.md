@@ -70,7 +70,7 @@ if a later writer changed the key. A vacant slot alone is not a refusal: recover
 with an empty CAS batch, then reads back the winner. It never republishes the interrupted operation. Missing
 history after compaction, an unavailable stream or a mismatched incarnation leaves the obligation pending.
 Schema startup marks the retained `confirming` journal `committed` or `rolled_back`; a changed workspace is
-quarantined rather than overwritten. Older journals without slot evidence still require a matching committed
+quarantined and never overwritten. Older journals without slot evidence still require a matching committed
 workspace. The resident outbox holds the same delivery ID until resolution. Only a confirmed non-application
 allows fallback to the original root. Replay and handoff use the same mailbox key, including consumed tombstones.
 - **Bounded replay:** every `snapshotEvery` messages (default 10 000; `compact()` on demand) a writer publishes a

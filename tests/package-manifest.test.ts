@@ -5,6 +5,7 @@ import ts from "typescript";
 
 interface PackageManifest {
   dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
 }
 
@@ -75,10 +76,16 @@ describe("package manifest", () => {
     // Pi warns at every launch when these are dependencies: an installed copy
     // bypasses its extension aliases. scripts/build.mjs bundles the ones the
     // standalone worker entries use, because Pi installs without peers.
-    for (const name of ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
+    for (const name of ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox",
+      "@earendil-works/pi-durable", "@earendil-works/chord"]) {
       expect(manifest.dependencies?.[name], `${name} must not be a dependency`).toBeUndefined();
     }
+    // The runtime supplies Durable and Chord too, pinned to its own Pi release.
+    const pin = manifest.devDependencies?.["@earendil-works/pi-coding-agent"];
+    expect(pin).toMatch(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
     expect(manifest.peerDependencies).toEqual({
+      "@earendil-works/chord": pin,
+      "@earendil-works/pi-durable": pin,
       "@earendil-works/pi-agent-core": "*",
       "@earendil-works/pi-ai": "*",
       "@earendil-works/pi-coding-agent": "*",

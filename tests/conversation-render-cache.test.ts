@@ -376,7 +376,7 @@ describe("conversation renderer retained-row cache", () => {
   });
 
   it("borrows stable immutable frames without freezing dynamic output or exposing mutable copies", () => {
-    const output = ["dynamic first"];
+    let output = ["dynamic first"];
     const dynamicRender = vi.fn(() => output);
     const { renderer } = setup({ getMessageRenderer: () => () => ({ render: dynamicRender, invalidate() {} }) });
     const transcript = nativeTranscript([{ role: "custom", customType: "mutable", timestamp: 1, content: "", display: true }]);
@@ -387,11 +387,17 @@ describe("conversation renderer retained-row cache", () => {
     mutable.fill("corrupted copy");
     expect(renderer.render(transcript, 80, options, "borrow")).toBe(first);
     expect(first.join("\n")).not.toContain("corrupted copy");
-    output[0] = "dynamic second";
+    // Pi 1.10 containers reuse a child's lines while it returns the same array,
+    // so a changed component returns a new one. Mutating the old array later
+    // must still not reach a borrowed frame.
+    const previous = output;
+    output = ["dynamic second"];
+    previous[0] = "stale mutation";
     const second = renderer.render(transcript, 80, options, "borrow");
     expect(second).not.toBe(first);
     expect(second.join("\n")).toContain("dynamic second");
     expect(first.join("\n")).toContain("dynamic first");
+    expect(first.join("\n")).not.toContain("stale mutation");
     renderer.invalidate();
     expect(renderer.render(transcript, 80, options, "borrow")).not.toBe(second);
   });

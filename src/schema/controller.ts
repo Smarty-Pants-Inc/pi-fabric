@@ -336,6 +336,7 @@ export class SchemaController {
     let journal: TransactionJournal | undefined;
     let consumed = false;
     let committed = false;
+    let appliedProof: PostImage[] | undefined;
     try {
       const tokenHash = hashToken(input.certificate);
       const certificateEntry = this.mesh.get(`${CERTIFICATE_PREFIX}${tokenHash}`);
@@ -407,6 +408,7 @@ export class SchemaController {
       for (const operation of input.operations) this.#applyOperation(operation);
       const applied = snapshotWorkspace(this.cwd, [this.mesh.root]);
       const appliedImages = before.map(image => ({ path: image.path, marker: workspaceEntryMarker(image.absolute) }));
+      appliedProof = appliedImages;
       this.#assertNoOutsideDrift(baseline, applied, new Set(declared.keys()));
       const postconditionResults = await this.#verifyEvidence(input.postconditions, context);
       const afterPostconditions = snapshotWorkspace(this.cwd, [this.mesh.root]);
@@ -514,7 +516,11 @@ export class SchemaController {
       }
       if (!consumed) throw error;
       if (committed) throw error;
-      const rollbackError = journal ? this.#restoreBeforeImages(journal.before) : undefined;
+      // After the operations applied, a newer edit to a declared path must survive: restore nothing.
+      const drift = journal && appliedProof ? this.#appliedStateDrift(journal.before, appliedProof) : undefined;
+      const rollbackError = drift
+        ? `declared path changed after apply; nothing restored: ${drift}`
+        : journal ? this.#restoreBeforeImages(journal.before) : undefined;
       const outcome = rollbackError ? "quarantined" : "rolled_back";
       if (journal) {
         journal.status = outcome;
@@ -792,9 +798,9 @@ export class SchemaController {
   }
 
   /** A delayed rollback may touch only paths that provably still hold exactly what this transaction wrote. */
-  #appliedStateDrift(journal: TransactionJournal): string | undefined {
-    const after = new Map((Array.isArray(journal.after) ? journal.after : []).map(image => [image.path, image]));
-    for (const image of journal.before) {
+  #appliedStateDrift(before: BeforeImage[], applied: PostImage[] | undefined): string | undefined {
+    const after = new Map((Array.isArray(applied) ? applied : []).map(image => [image.path, image]));
+    for (const image of before) {
       const proof = after.get(image.path);
       if (!proof || typeof proof.marker !== "string") return `${image.path} has no post-operation proof`;
       const drift = this.#postImageDrift(proof);
@@ -929,7 +935,7 @@ export class SchemaController {
             // The fingerprint omits ignored and skipped paths, so every declared path is also checked.
             const drift = journal.before.some(image => path.resolve(this.cwd, image.path) !== image.absolute)
               ? "declared path moved"
-              : this.#appliedStateDrift(journal) ??
+              : this.#appliedStateDrift(journal.before, journal.after) ??
                 (snapshotWorkspace(this.cwd, [this.mesh.root]).fingerprint !== journal.appliedFingerprint
                   ? "workspace fingerprint changed"
                   : undefined);

@@ -6,7 +6,7 @@ Always finish a change with a fresh `bun run build` before handing it back.
 
 Pi loads and publishes the compiled bundle in `dist/`, not `src/`. Tests run
 against `src/`, so green tests alone are not enough: without a build the
-change is invisible in the TUI and unpublished.
+change is invisible and unpublished.
 
 ## Startup: budget the transitive graph, not just the entrypoint
 
@@ -38,9 +38,9 @@ bun run benchmark:startup . ../pi-fovea ../pi-contour
 
 This reports import and registration separately, not full-session boot; repeated
 same-process imports measure the module cache. Compare before/after on the same
-machine and inspect sample spread: the probe interleaves extension order and
-reports CPU time as well as wall time. Keep CI assertions structural, not
-millisecond thresholds.
+machine and inspect sample spread (the probe interleaves extension order and
+reports CPU and wall time). Keep CI assertions structural, not millisecond
+thresholds.
 
 ## Checks are incremental, never a full sweep
 
@@ -61,8 +61,8 @@ bun run typecheck                            # whole-program types, seconds
 non-test `tests/` files to `vitest related`, runs changed `tests/**/*.test.ts`
 directly, and drops deleted paths, which avoids the vitest `--changed` pitfall
 where a dirty `package.json` selects the whole suite. An unreadable git state
-fails loudly. Nothing falls back to the full suite; there is no `bun run check`
-or `bun run test` script, on purpose.
+fails loudly. Nothing falls back to the full suite; `bun run check` and
+`bun run test` do not exist, on purpose.
 
 CI selects by range: the workflow passes the pull-request base or the replaced
 push tip as `PI_TEST_BASE` and compares it to `HEAD` as a three-dot diff. A
@@ -72,13 +72,13 @@ selection did not cover.
 
 No new unit tests; prefer black-box e2e, then integration. `Test ratchet`
 (`scripts/check-test-ratchet.mjs`) fails a new test file without a
-`// test-reason: <why e2e or integration cannot cover it>` header, and any new
-mock of the unit under test or fixed sleep of 50 ms or more; existing ones are
-counted. `// ratchet-allow: mock|sleep <reason>` waives one line.
+`// test-reason: <why e2e or integration cannot cover it>` header (a copy is
+new, a rename is not), a new mock of the unit under test, or a new fixed sleep
+of 50 ms or more. `// ratchet-allow: mock|sleep <reason>` waives its own line or
+the one below a comment-only line.
 
 `bun run lint:dead` (knip dead-code audit) and `bun run assert:lazy-graph`
-(host-free lazy UI graph) are on-demand audits for changes to dead exports or
-the lazy startup graph, never a routine gate.
+(host-free lazy UI graph) are on-demand audits, never a routine gate.
 
 Publishing runs `prepack` (`proof:check && typecheck && build`, then
 `scripts/bundle-pi-packages.mjs`), never the suite. That script turns each

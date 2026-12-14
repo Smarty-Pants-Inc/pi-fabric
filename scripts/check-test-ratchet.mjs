@@ -10,7 +10,8 @@
 //   1. A test file ADDED by the range (*.test.* or *.spec.* with a js/ts extension) needs a
 //      header line `// test-reason: <why a black-box e2e or integration test cannot cover this>`
 //      in its leading comment block: at least three words, at least 15 characters.
-//      A rename or copy of a test file is not new.
+//      A rename of a test file is not new. A copy is new, even an exact one: copy detection is
+//      not enabled, so the copy is an addition and needs a reason of its own.
 //   2. Per touched test file, the number of mocks of the unit under test and of fixed sleeps
 //      must not exceed the count at the merge base (a new file starts from zero).
 //        mock:  vi.mock/vi.doMock of a RELATIVE module whose file name the test file's name maps
@@ -20,8 +21,10 @@
 //        sleep: new Promise(... setTimeout(r, N)), setTimeout(resolve, N), sleep/delay/pause/
 //               nap/wait(N), await setTimeout(N) with a literal N >= 50 ms. Polling loops with
 //               short steps and helpers whose delay is a variable are not counted.
-//   Waiver: `// ratchet-allow: mock|sleep <reason>` on the same or the previous line (reason of
-//   at least 10 characters) takes that line out of the count; waivers are printed.
+//        A mock names its module as a string or as import('...'), for vi.mock and vi.doMock.
+//   Waiver: `// ratchet-allow: mock|sleep <reason>` (reason of at least 10 characters) takes ONE
+//   line out of the count; waivers are printed. A trailing waiver covers only its own line. A
+//   waiver on a comment-only line covers only the line right below it.
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
@@ -119,13 +122,19 @@ function scan(source, file) {
   const out = { mock: [], sleep: [], waived: [] };
   const record = (kind, offset, label) => {
     const line = lineAt(offset);
-    const near = `${raw[line - 2] ?? ""}\n${raw[line - 1] ?? ""}`;
-    const waiver = new RegExp(String.raw`ratchet-allow:\s*${kind}\b[\s:\u2014-]*(\S.{9,})`).exec(near);
-    (waiver ? out.waived : out[kind]).push({ line, text: label ?? raw[line - 1].trim() });
+    const above = raw[line - 2] ?? "";
+    // Own line (trailing comment), or a standalone comment line directly above; never the
+    // trailing waiver of the line above, which belongs to that line.
+    const candidates = [raw[line - 1] ?? "", ...(/^\s*(?:\/\/|\/\*|\*)/.test(above) ? [above] : [])];
+    const waiver = new RegExp(String.raw`ratchet-allow:\s*${kind}\b[\s:\u2014-]*(\S.{9,})`);
+    (candidates.some((candidate) => waiver.test(candidate)) ? out.waived : out[kind])
+      .push({ line, text: label ?? raw[line - 1].trim() });
   };
 
   const stem = stemOf(file);
-  for (const match of code.matchAll(/\bvi\.(?:mock|doMock)\(\s*(["'`])([^"'`\n]+)\1/g)) {
+  // vi.mock("./x.js") and the module-promise form vi.mock(import("./x.js")).
+  for (const match of code.matchAll(
+    /\bvi\.(?:mock|doMock)\(\s*(?:(?:await\s+)?import\(\s*)?(["'`])([^"'`\n]+)\1/g)) {
     if (mapsToTest(match[2], stem)) record("mock", match.index);
   }
   const bindings = importBindings(code);
@@ -173,14 +182,14 @@ function main() {
   // own commits even after its target moved on.
   const base = git(["merge-base", baseRef, head]).trim();
 
-  const fields = git(["diff", "--name-status", "-z", "--find-renames", "--diff-filter=ACMR", base, head, "--"])
+  const fields = git(["diff", "--name-status", "-z", "--find-renames", "--diff-filter=AMR", base, head, "--"])
     .split("\0");
   const rows = [];
   for (let i = 0; i < fields.length - 1;) {
     const status = fields[i][0];
     const oldFile = fields[i + 1];
-    const newFile = "RC".includes(status) ? fields[i + 2] : oldFile;
-    i += "RC".includes(status) ? 3 : 2;
+    const newFile = status === "R" ? fields[i + 2] : oldFile;
+    i += status === "R" ? 3 : 2;
     if (isTestFile(newFile)) rows.push({ status, oldFile, newFile });
   }
 

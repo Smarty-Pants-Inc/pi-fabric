@@ -523,7 +523,8 @@ jobs:
       - name: Ratchet tests against the pull request base
         env:
           PI_TEST_BASE: ${{ github.event.pull_request.base.sha }}
-        run: node scripts/check-test-ratchet.mjs --base "$PI_TEST_BASE"
+          PI_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-test-ratchet.mjs --base "$PI_TEST_BASE" --head "$PI_TEST_HEAD"
   nats-state-conformance:
     # StateBackend and authenticated real-broker suites share one clean large sandbox.
     runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}

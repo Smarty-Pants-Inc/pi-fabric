@@ -81,25 +81,25 @@ start_lane() {
       return 0
     }
     case "$lane" in
-      affected-1-2)
+      affected-1-10)
         run_logged shard-1 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-1" bun run test:affected --shard=1/10
-        run_logged shard-2 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-2" bun run test:affected --shard=2/10
-        ;;
-      affected-3-4)
-        run_logged shard-3 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-3" bun run test:affected --shard=3/10
-        run_logged shard-4 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-4" bun run test:affected --shard=4/10
-        ;;
-      affected-5-6)
-        run_logged shard-5 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-5" bun run test:affected --shard=5/10
-        run_logged shard-6 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-6" bun run test:affected --shard=6/10
-        ;;
-      affected-7-8)
-        run_logged shard-7 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-7" bun run test:affected --shard=7/10
-        run_logged shard-8 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-8" bun run test:affected --shard=8/10
-        ;;
-      affected-9-10)
-        run_logged shard-9 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-9" bun run test:affected --shard=9/10
         run_logged shard-10 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-10" bun run test:affected --shard=10/10
+        ;;
+      affected-2-3)
+        run_logged shard-2 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-2" bun run test:affected --shard=2/10
+        run_logged shard-3 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-3" bun run test:affected --shard=3/10
+        ;;
+      affected-4-5)
+        run_logged shard-4 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-4" bun run test:affected --shard=4/10
+        run_logged shard-5 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-5" bun run test:affected --shard=5/10
+        ;;
+      affected-6-7)
+        run_logged shard-6 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-6" bun run test:affected --shard=6/10
+        run_logged shard-7 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-7" bun run test:affected --shard=7/10
+        ;;
+      affected-8-9)
+        run_logged shard-8 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-8" bun run test:affected --shard=8/10
+        run_logged shard-9 env PI_TEST_REPORT_DIR="$report_root/affected-ubuntu-latest-9" bun run test:affected --shard=9/10
         ;;
       acceptance-core)
         run_logged session-channel env PI_FABRIC_REQUIRE_NATS=1 NATS_EXPECTED_SERVER_VERSION=2.14.7 bunx vitest run --retry=0 tests/nats-session-channel.test.ts

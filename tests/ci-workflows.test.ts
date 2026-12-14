@@ -142,8 +142,8 @@ function assertHostedRunnerSetup(inventory: Record<string, Workflow>, setupActio
 // These are contract assertions for PR CI, not a reason to execute the suite on an editing host.
 describe("CI Node runtime prerequisites", () => {
   it.each(["linux", "windows"])("runs Python diagnostics with an explicit modern interpreter on %s", (os) => {
-    // On Linux the diagnostics run in the acceptance-core lane, started by the lane script of linux-lanes-b.
-    const job = os === "linux" ? workflow().jobs["linux-lanes-b"]! : acceptance(os);
+    // On Linux the diagnostics run in the acceptance-core lane, started by the lane script of linux-lanes-a.
+    const job = os === "linux" ? workflow().jobs["linux-lanes-a"]! : acceptance(os);
     const steps = expandedSteps(job);
     const setup = steps.findIndex((step) => step.uses?.startsWith("actions/setup-python@"));
     if (os === "linux") expect(lanesScript()).toContain("bunx vitest run tests/kernel-errors.test.ts");
@@ -175,11 +175,11 @@ describe("CI Node runtime prerequisites", () => {
   });
 
   it("requires the pinned NATS broker for session-channel acceptance on Linux", () => {
-    // session-channel runs in the acceptance-core lane of linux-lanes-b; every lane job installs the broker.
+    // session-channel runs in the acceptance-core lane of linux-lanes-a; every lane job installs the broker.
     for (const name of linuxLaneJobs) {
       expect(expandedSteps(workflow().jobs[name]!).some((step) => step.run === "bash scripts/install-pinned-nats-server.sh"), name).toBe(true);
     }
-    const steps = expandedSteps(workflow().jobs["linux-lanes-b"]!);
+    const steps = expandedSteps(workflow().jobs["linux-lanes-a"]!);
     const install = steps.find((step) => step.name === "Install pinned nats-server for session-channel acceptance");
     const lanes = lanesScript();
     expect(install?.run).toBe("bash scripts/install-pinned-nats-server.sh");
@@ -500,8 +500,8 @@ describe("Public Linux packing and required checks", () => {
       // Every lane runs in exactly one job, with the same four-lane cap on each runner.
       const laneCall = (job: Job) => (job.steps?.find((step) => step.name === "Run Linux lanes (logged, at most four at once)")?.run ?? "")
         .replace(/^bash scripts\/ci-linux-lanes\.sh /, "").split(" ");
-      expect(laneCall(jobs["linux-lanes-a"]!)).toEqual(["affected-1-2", "affected-3-4", "affected-5-6", "affected-7-8"]);
-      expect(laneCall(jobs["linux-lanes-b"]!)).toEqual(["affected-9-10", "acceptance-core", "acceptance-runtime", "runtime-bench"]);
+      expect(laneCall(jobs["linux-lanes-a"]!)).toEqual(["affected-1-10", "affected-2-3", "affected-4-5", "acceptance-core"]);
+      expect(laneCall(jobs["linux-lanes-b"]!)).toEqual(["affected-6-7", "affected-8-9", "acceptance-runtime", "runtime-bench"]);
       const defined = [...lanes.matchAll(/^ +([a-z][a-z0-9-]*)\)$/gm)].map((match) => match[1]!);
       expect([...laneCall(jobs["linux-lanes-a"]!), ...laneCall(jobs["linux-lanes-b"]!)].sort()).toEqual(defined.sort());
       expect(lanes).toContain("max_lanes=4");
@@ -570,8 +570,8 @@ describe("Public Linux packing and required checks", () => {
 
     // Receipts keep their names, one artifact per shard, uploaded by the job that ran the shard even when a lane failed.
     const receipts = (name: string) => (config.jobs[name]!.steps ?? []).filter((step) => step.name?.startsWith("Upload affected-test receipt "));
-    expect(receipts("linux-lanes-a").map((step) => step.with?.name)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => `affected-ubuntu-latest-${n}`));
-    expect(receipts("linux-lanes-b").map((step) => step.with?.name)).toEqual(["affected-ubuntu-latest-9", "affected-ubuntu-latest-10"]);
+    expect(receipts("linux-lanes-a").map((step) => step.with?.name)).toEqual([1, 2, 3, 4, 5, 10].map((n) => `affected-ubuntu-latest-${n}`));
+    expect(receipts("linux-lanes-b").map((step) => step.with?.name)).toEqual([6, 7, 8, 9].map((n) => `affected-ubuntu-latest-${n}`));
     for (const step of [...receipts("linux-lanes-a"), ...receipts("linux-lanes-b")]) {
       expect(step.if).toBe("always()");
       expect(step.with?.path).toBe(`\${{ runner.temp }}/affected/${step.with?.name}/`);

@@ -89,7 +89,7 @@ jobs:
       - uses: ./.github/actions/check-systemd
       - name: Run Linux lanes (logged, at most four at once)
         shell: bash
-        run: bash scripts/ci-linux-lanes.sh affected-1-2 affected-3-4 affected-5-6 affected-7-8
+        run: bash scripts/ci-linux-lanes.sh affected-1-10 affected-2-3 affected-4-5 acceptance-core
       - name: Upload affected-test receipt 1/10
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -130,6 +130,43 @@ jobs:
           path: ${{ runner.temp }}/affected/affected-ubuntu-latest-5/
           if-no-files-found: error
           retention-days: 7
+      - name: Upload affected-test receipt 10/10
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: affected-ubuntu-latest-10
+          path: ${{ runner.temp }}/affected/affected-ubuntu-latest-10/
+          if-no-files-found: error
+          retention-days: 7
+  linux-lanes-b:
+    needs: linux-gates
+    runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}
+    # One of two lane jobs on separate runners; each keeps the four-lane cap of a 4 vCPU / 16 GB runner.
+    timeout-minutes: 60
+    env:
+      FABRIC_TEST_SKIP_NATS: '1'
+      PI_TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/check-setup
+        with:
+          dist-artifact: dist-ubuntu-latest
+          runner-environment: ${{ (vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest') == 'ubuntu-latest' && 'github-hosted' || 'self-hosted' }}
+      - uses: ./.github/actions/check-systemd
+      - name: Run Linux lanes (logged, at most four at once)
+        shell: bash
+        run: bash scripts/ci-linux-lanes.sh affected-6-7 affected-8-9 acceptance-runtime runtime-bench
+      - name: Upload mesh lock benchmark result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mesh-lock-bench-${{ github.sha }}
+          path: mesh-lock.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload affected-test receipt 6/10
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -154,49 +191,12 @@ jobs:
           path: ${{ runner.temp }}/affected/affected-ubuntu-latest-8/
           if-no-files-found: error
           retention-days: 7
-  linux-lanes-b:
-    needs: linux-gates
-    runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}
-    # One of two lane jobs on separate runners; each keeps the four-lane cap of a 4 vCPU / 16 GB runner.
-    timeout-minutes: 60
-    env:
-      FABRIC_TEST_SKIP_NATS: '1'
-      PI_TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/check-setup
-        with:
-          dist-artifact: dist-ubuntu-latest
-          runner-environment: ${{ (vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest') == 'ubuntu-latest' && 'github-hosted' || 'self-hosted' }}
-      - uses: ./.github/actions/check-systemd
-      - name: Run Linux lanes (logged, at most four at once)
-        shell: bash
-        run: bash scripts/ci-linux-lanes.sh affected-9-10 acceptance-core acceptance-runtime runtime-bench
-      - name: Upload mesh lock benchmark result
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: mesh-lock-bench-${{ github.sha }}
-          path: mesh-lock.json
-          if-no-files-found: warn
-          retention-days: 14
       - name: Upload affected-test receipt 9/10
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: affected-ubuntu-latest-9
           path: ${{ runner.temp }}/affected/affected-ubuntu-latest-9/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload affected-test receipt 10/10
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: affected-ubuntu-latest-10
-          path: ${{ runner.temp }}/affected/affected-ubuntu-latest-10/
           if-no-files-found: error
           retention-days: 7
   linux-tests:

@@ -11,8 +11,11 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
   report(message: string, context: ExtensionContext): Promise<unknown>;
   /** Main's drain owns a non-retryable error: compaction once, then alarm (smarty-dev#8742). */
   ownsNonRetryable?(): boolean;
-  /** Do not race the inbox's own retry or advance an active Retry-After deadline. */
-  providerRetryHold?(): { until: number; hasWake: boolean } | undefined;
+  /**
+   * Do not race the inbox's own retry or advance an active Retry-After deadline. `owned`: Main's
+   * alarmed provider-dead hold owns recovery (its probe or owner input), so no continuation is sent.
+   */
+  providerRetryHold?(): { until: number; hasWake: boolean; owned?: boolean } | undefined;
 }): void => {
   let retried = false;
   let reported = false;
@@ -103,7 +106,8 @@ export const registerMainProviderRecovery = (pi: ExtensionAPI, options: {
       timer = undefined;
       if (!live() || context.signal?.aborted || options.halted()) return;
       const hold = options.providerRetryHold?.();
-      if (hold?.hasWake) return; // The inbox's one attempt carries the actionable work.
+      // The inbox's one attempt carries the actionable work, or the alarmed hold's probe owns it.
+      if (hold?.hasWake || hold?.owned) return;
       const remaining = (hold?.until ?? 0) - Date.now();
       if (remaining > 0) {
         timer = setTimeout(wakeWhenIdle, remaining);

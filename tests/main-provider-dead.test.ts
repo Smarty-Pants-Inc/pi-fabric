@@ -275,7 +275,7 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("alarms once when the recovery compaction fails, and holds work without a backoff loop", () => {
+  it("alarms once when the recovery compaction fails, and holds work with one probe per interval, not a backoff loop", () => {
     const h = setup(flushMs);
     h.emit("turn_end", errorTurn(affinity));
     h.main.deliverAgent({ from: from("lead"), message: "busy work", delivery: "followUp" });
@@ -294,19 +294,35 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     expect(h.notify).toHaveBeenCalledWith(expect.stringMatching(/^provider-dead \(non-retryable: 409 invalid_request_error: compaction_affinity_missing\): the recovery compaction failed/), "warning");
     const receipt = h.main.deliverAgent({ from: from("peer"), message: "ping", delivery: "followUp" });
     expect(receipt.triggered).toBe(false);
-    expect(receipt.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until owner input");
+    expect(receipt.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until provider probe at 2026-10-11T08:04:00.000Z or owner input");
     expect(receipt.reason).not.toContain("backoff");
-    // No timed retries: hours pass, nothing is sent, compacted, or alarmed again.
-    expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(14 * 60 * 60_000);
-    h.emit("agent_settled", { outcome: "error" });
-    h.emit("turn_end", errorTurn(affinity));
-    vi.advanceTimersByTime(60 * 60_000);
+    // No backoff loop (smarty-dev#25671): one probe timer, and nothing before it is due.
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    // The probe hands the oldest held batch to Pi as one attempt.
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]!.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+    expect(h.sent[0]!.message.content).toContain("busy work");
+    // Still rejected: held and alarmed, no second alarm, no compaction. Nothing more is held, so the
+    // next probe, one interval later, continues the probe's turn once.
+    h.state.idle = false;
+    h.emit("agent_start", {});
+    h.emit("turn_end", errorTurn(affinity));
+    h.settleError();
+    expect(h.main.providerDeadState).toMatchObject({ phase: "alarmed", alarmed: true });
+    vi.advanceTimersByTime(4 * 60_000 - 1);
+    expect(h.sent).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]).toMatchObject({ message: { customType: "pi-fabric-provider-retry" }, options: { deliverAs: "followUp", triggerTurn: true } });
+    // One continuation while its outcome is unknown: no loop.
+    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(h.sent).toHaveLength(2);
     expect(h.compactions).toHaveLength(1);
     expect(h.alarms).toHaveLength(1);
-    expect(h.released).toHaveLength(0);
-    expect(h.main.queueDepth().pendingFollowUps).toBe(2);
+    expect(h.main.queueDepth().pendingFollowUps).toBe(0);
     // Owner input ends the incident; held work flows at the next boundary.
     h.emit("input", { source: "interactive" });
     expect(h.main.providerDeadState).toBeUndefined();
@@ -341,25 +357,40 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     // Pi then rejects ctx.compact: still exactly one alarm.
     h.compactions[0]!.onError?.(new Error("Compaction cancelled"));
     expect(h.alarms).toHaveLength(1);
-    // Held, not halted: peer work stays journalled under the provider-dead receipt, with no timer and no send.
+    // Held, not halted: peer work stays journalled under the provider-dead receipt until the one probe
+    // timer is due (smarty-dev#25671).
     const receipt = h.main.deliverAgent({ from: from("peer"), message: "ping", delivery: "followUp" });
     expect(receipt.triggered).toBe(false);
-    expect(receipt.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until owner input");
-    expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(14 * 60 * 60_000);
-    h.emit("agent_settled", { outcome: "error" });
-    vi.advanceTimersByTime(60 * 60_000);
+    expect(receipt.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until provider probe at 2026-10-11T08:04:00.000Z or owner input");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(0);
+    expect(h.main.queueDepth().pendingFollowUps).toBe(2);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]!.options.triggerTurn).toBe(true);
+    h.state.idle = false;
+    h.emit("agent_start", {});
+    h.emit("turn_end", errorTurn(affinity));
+    h.settleError();
+    // The probe took the last held batch: one interval later the hold continues its turn, once.
+    vi.advanceTimersByTime(4 * 60_000 - 1);
+    expect(h.sent).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]!.message.customType).toBe("pi-fabric-provider-retry");
+    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(h.sent).toHaveLength(2);
     expect(h.compactions).toHaveLength(1);
     expect(h.alarms).toHaveLength(1);
-    expect(h.main.queueDepth().pendingFollowUps).toBe(2);
+    expect(h.main.providerDeadState).toMatchObject({ phase: "alarmed", alarmed: true });
     // Owner input ends the incident.
     h.emit("input", { source: "interactive" });
     expect(h.main.providerDeadState).toBeUndefined();
     h.main.closeFollowUpDrain();
   });
 
-  it("keeps an alarmed hold terminal when a late compaction failure arrives through a reattached binding", () => {
+  it("keeps one alarm and one probe timer when a late compaction failure arrives through a reattached binding", () => {
     const h = setup(flushMs);
     h.emit("turn_end", errorTurn(affinity));
     h.settleError();
@@ -376,17 +407,22 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     h.emit("session_compact_failed", { reason: "manual", aborted: false, willRetry: false,
       errorMessage: "Compaction failed: late old binding" });
 
-    const peer = h.main.deliverAgent({ from: from("peer"), message: "do not wake", delivery: "followUp" });
+    const peer = h.main.deliverAgent({ from: from("peer"), message: "held for the probe", delivery: "followUp" });
     expect(peer.triggered).toBe(false);
-    expect(peer.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until owner input");
+    expect(peer.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until provider probe at 2026-10-11T08:04:00.000Z or owner input");
     expect(h.main.providerDeadState).toMatchObject({ phase: "alarmed", alarmed: true });
     expect(h.alarms).toHaveLength(1);
-    expect(vi.getTimerCount()).toBe(0);
-    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    // One probe; its outcome is unknown, so nothing else is sent however long it takes.
+    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]!.message.content).toContain("held for the probe");
     expect(h.compactions).toHaveLength(1);
     expect(h.alarms).toHaveLength(1);
-    expect(h.main.queueDepth().pendingFollowUps).toBe(1);
+    expect(h.main.queueDepth().pendingFollowUps).toBe(0);
     h.main.closeFollowUpDrain();
   });
 
@@ -645,7 +681,7 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
     const after = h.main.deliverAgent({ from: from("peer"), message: "ping", delivery: "followUp" });
     expect(h.alarms).toHaveLength(1);
     expect(h.alarms[0]).toMatchObject({ kind: "non-retryable", cause: "failed-after-compaction", error: "409 invalid_request_error: compaction_affinity_missing" });
-    expect(after.reason).toBe("provider-dead (non-retryable: 409 invalid_request_error: compaction_affinity_missing); ops alarmed, held until owner input");
+    expect(after.reason).toMatch(/^provider-dead \(non-retryable: 409 invalid_request_error: compaction_affinity_missing\); ops alarmed, held until provider probe at \S+Z or owner input$/);
     for (const value of [first, after, h.alarms, h.notify.mock.calls, h.main.providerDeadState]) expect(leaked(value)).toBe(false);
     h.main.closeFollowUpDrain();
   });
@@ -676,18 +712,32 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
     expect(h.notify).toHaveBeenCalledWith(expect.stringMatching(/^provider-dead \(unclassified\): 3 provider failures in a row without an HTTP status or error body\. The provider's error text is in the session log\./), "warning");
     const receipt = h.main.deliverAgent({ from: from("other"), message: "x", delivery: "followUp" });
     expect(receipt.triggered).toBe(false);
-    expect(receipt.reason).toBe("provider-dead (unclassified); 3 failures in a row, ops alarmed, held until owner input");
-    // No silent backoff loop: hours pass with no send, no compaction and no second alarm.
+    expect(receipt.reason).toBe("provider-dead (unclassified); 3 failures in a row, ops alarmed, held until provider probe at 2026-10-11T08:05:00.000Z or owner input");
+    // No silent backoff loop: one probe per re-probe interval while work is held (smarty-dev#25671).
     const sends = h.sent.length;
-    vi.advanceTimersByTime(14 * 60 * 60_000);
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(sends);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(sends + 1);
+    // Still dead, and the probe took the last held message: each later interval continues that turn once.
+    for (let probe = 2; probe <= 3; probe++) {
+      failRun(h);                                                                    // still dead: no second alarm
+      expect(h.main.providerDeadState).toMatchObject({ kind: "unclassified", phase: "alarmed" });
+      vi.advanceTimersByTime(4 * 60_000 - 1);
+      expect(h.sent).toHaveLength(sends + probe - 1);
+      vi.advanceTimersByTime(1);
+      expect(h.sent).toHaveLength(sends + probe);
+      expect(h.sent.at(-1)).toMatchObject({ message: { customType: "pi-fabric-provider-retry" }, options: { deliverAs: "followUp", triggerTurn: true } });
+    }
+    failRun(h);
+    const probed = h.sent.length;
     expect(h.compactions).toHaveLength(0);
     expect(h.alarms).toHaveLength(1);
     for (const value of [h.alarms, h.notify.mock.calls, receipt]) expect(leaked(value)).toBe(false);
     // A human /compact earns one attempt; failing the same way holds again without a second alarm.
     h.emit("session_compact", { reason: "manual" });
     vi.advanceTimersByTime(25);
-    expect(h.sent.length).toBe(sends + 1);
+    expect(h.sent.length).toBe(probed + 1);
     failRun(h);
     expect(h.alarms).toHaveLength(1);
     expect(h.main.providerDeadState).toMatchObject({ kind: "unclassified", phase: "alarmed" });
@@ -1248,8 +1298,11 @@ describe("Main provider recovery deadline and final settle fallback (smarty-dev#
     expect(h.alarms[0]).toMatchObject({ kind: "non-retryable", cause: "recovery-timeout", status: 409,
       held: [expect.objectContaining({ from: "agent-lead" })] });
     expect(h.sent).toHaveLength(0);                      // timed-out held work is not handed to Pi
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);                  // the re-probe timer (smarty-dev#25671)
     vi.advanceTimersByTime(60 * 60_000);
+    // The probe came due while Main stayed busy: it waits for the next idle edge, without polling.
+    expect(h.sent).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
     expect(h.alarms).toHaveLength(1);
     expect(h.compactions).toHaveLength(0);
     h.emit("input", { source: "interactive" });

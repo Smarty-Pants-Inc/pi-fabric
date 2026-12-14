@@ -31,12 +31,16 @@ const live = (pid: number): boolean => {
     return !["Z", "X"].includes(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!);
   } catch { return false; }
 };
-type QueueItem = { id: string; payload?: { id?: string }; attempts?: number; executionStarted?: boolean };
+type QueueItem = { id: string; createdAt?: number; payload?: { id?: string }; attempts?: number; executionStarted?: boolean };
 type QueueSnapshot = { items: QueueItem[] };
 type Published = { id: string; sequence: number };
 
 // Filesystem commits and native child messages/exits drive normal observation.
 // Each timer is a finite failure bound, not a repeating liveness poll.
+const OBSERVATION_BOUND_MS = 60_000;
+// idle-queued input waits in each actor's retained batch window. The project
+// window outlasts the test and is cleared remotely; the session window stays.
+const IDLE_BATCH_WINDOW_MS = { project: 300_000, session: 60_000 } as const;
 function observeFixture(root: string) {
   const listeners = new Set<() => void>();
   let watchError: Error | undefined;
@@ -44,7 +48,7 @@ function observeFixture(root: string) {
   const watcher = fs.watch(root, { recursive: true, persistent: false }, wake);
   watcher.on("error", error => { watchError = error; wake(); });
   return { wake, close: () => watcher.close(),
-    until: (test: () => boolean, what: string, ms = 60_000): Promise<void> => new Promise((resolve, reject) => {
+    until: (test: () => boolean, what: string, ms = OBSERVATION_BOUND_MS): Promise<void> => new Promise((resolve, reject) => {
       const finish = (error?: unknown) => { clearTimeout(timer); listeners.delete(check); if (error) reject(error); else resolve(); };
       const check = () => { try { if (watchError) throw watchError; if (test()) finish(); } catch (error) { finish(error); } };
       const timer = setTimeout(() => finish(new Error(`Native operator exit deadline: ${what}`)), ms);
@@ -237,8 +241,14 @@ describe.skipIf(process.platform !== "linux")("native manual resident drain --ex
     const queueItems = (actor: typeof actors[number]): QueueItem[] => {
       const actorRoot = actor.scope === "project" ? config.actorRoot : config.sessionActorRoot!;
       const directory = path.join(actorRoot, actor.id);
-      return fs.readdirSync(directory).filter(name => /^queue-.*\.json$/.test(name)).sort()
-        .flatMap(name => readJson<QueueSnapshot>(path.join(directory, name)).items);
+      return fs.readdirSync(directory).filter(name => /^queue-.*\.json$/.test(name)).sort().flatMap(name => {
+        // The live host removes a drained queue file; one listed before its
+        // removal holds no items. Any other read failure is still an error.
+        try { return readJson<QueueSnapshot>(path.join(directory, name)).items; } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+          throw error;
+        }
+      });
     };
     const history = (actor: typeof actors[number]): FabricActorMessage[] => {
       const registry = registries[actor.scope]; const row = registry.records().find(record => record.id === actor.id);
@@ -282,7 +292,7 @@ describe.skipIf(process.platform !== "linux")("native manual resident drain --ex
         const topic = `native.operator-exit.${scope}`;
         const actor = await rpc.call<FabricActorInfo>("create", { name: `operator-exit-${scope}`, scope, instructions: "Reply briefly to each input.",
           residency: "durable", model: "offline-fixture/reply", transport: "process", tools: [], extensions: false, delivery: "mailbox",
-          responseMode: "text", coalesce: false, topics: [topic], batchWindowMs: mode === "idle-queued" ? (scope === "session" ? 60_000 : 300_000) : 0 });
+          responseMode: "text", coalesce: false, topics: [topic], batchWindowMs: mode === "idle-queued" ? IDLE_BATCH_WINDOW_MS[scope] : 0 });
         actors.push({ ...actor, scope });
         // Main messages intentionally bypass batching. A real non-Main topic
         // producer exercises the idle accepted-queue path instead.
@@ -371,7 +381,15 @@ describe.skipIf(process.platform !== "linux")("native manual resident drain --ex
         // The existing remote setter addresses project actors only. Exercise
         // it there; session input resumes under its real retained batch policy.
         for (const actor of actors.filter(actor => actor.scope === "project")) await rpc.call("unbatch", { id: actor.id });
-        await until(() => actors.every(actor => history(actor).filter(message => message.direction === "out").length === 1 && queueItems(actor).length === 0), "B executes both recovered original queues once");
+        // The retained session window is anchored at the original acceptance
+        // (queue head createdAt), not at recovery. Wait out what is left of it,
+        // then allow the ordinary bound for B to execute.
+        const windowDue = Math.max(...queuesBefore.filter(row => row.scope === "session").flatMap(row => row.items.map(item => {
+          expect(item.createdAt, "retained session item records its acceptance time").toEqual(expect.any(Number));
+          return item.createdAt! + IDLE_BATCH_WINDOW_MS.session;
+        })));
+        await until(() => actors.every(actor => history(actor).filter(message => message.direction === "out").length === 1 && queueItems(actor).length === 0), "B executes both recovered original queues once",
+          Math.max(0, windowDue - Date.now()) + OBSERVATION_BOUND_MS);
         expect(requests).toHaveLength(2);
         for (const [index, actor] of actors.entries()) {
           expect(history(actor).filter(message => message.direction === "in" &&

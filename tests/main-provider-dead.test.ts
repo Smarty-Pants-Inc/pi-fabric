@@ -305,14 +305,21 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]!.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
     expect(h.sent[0]!.message.content).toContain("busy work");
-    // Still rejected: held and alarmed, no second alarm, no compaction, and nothing more to probe with.
+    // Still rejected: held and alarmed, no second alarm, no compaction. Nothing more is held, so the
+    // next probe, one interval later, continues the probe's turn once.
     h.state.idle = false;
     h.emit("agent_start", {});
     h.emit("turn_end", errorTurn(affinity));
     h.settleError();
     expect(h.main.providerDeadState).toMatchObject({ phase: "alarmed", alarmed: true });
-    vi.advanceTimersByTime(14 * 60 * 60_000);
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]).toMatchObject({ message: { customType: "pi-fabric-provider-retry" }, options: { deliverAs: "followUp", triggerTurn: true } });
+    // One continuation while its outcome is unknown: no loop.
+    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(h.sent).toHaveLength(2);
     expect(h.compactions).toHaveLength(1);
     expect(h.alarms).toHaveLength(1);
     expect(h.main.queueDepth().pendingFollowUps).toBe(0);
@@ -366,8 +373,14 @@ describe.each([120_000, 0])("Main non-retryable provider recovery (flushMs=%s, s
     h.emit("agent_start", {});
     h.emit("turn_end", errorTurn(affinity));
     h.settleError();
-    vi.advanceTimersByTime(14 * 60 * 60_000);
+    // The probe took the last held batch: one interval later the hold continues its turn, once.
+    vi.advanceTimersByTime(4 * 60_000 - 1);
     expect(h.sent).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]!.message.customType).toBe("pi-fabric-provider-retry");
+    vi.advanceTimersByTime(14 * 60 * 60_000);
+    expect(h.sent).toHaveLength(2);
     expect(h.compactions).toHaveLength(1);
     expect(h.alarms).toHaveLength(1);
     expect(h.main.providerDeadState).toMatchObject({ phase: "alarmed", alarmed: true });
@@ -706,17 +719,25 @@ describe.each([120_000, 0])("Main provider-dead hardening (flushMs=%s, PR #841 r
     expect(h.sent).toHaveLength(sends);
     vi.advanceTimersByTime(1);
     expect(h.sent).toHaveLength(sends + 1);
-    failRun(h);                                                                      // still dead: no second alarm
-    expect(h.main.providerDeadState).toMatchObject({ kind: "unclassified", phase: "alarmed" });
-    vi.advanceTimersByTime(14 * 60 * 60_000);
-    expect(h.sent).toHaveLength(sends + 1);                                          // nothing more held, no probe
+    // Still dead, and the probe took the last held message: each later interval continues that turn once.
+    for (let probe = 2; probe <= 3; probe++) {
+      failRun(h);                                                                    // still dead: no second alarm
+      expect(h.main.providerDeadState).toMatchObject({ kind: "unclassified", phase: "alarmed" });
+      vi.advanceTimersByTime(4 * 60_000 - 1);
+      expect(h.sent).toHaveLength(sends + probe - 1);
+      vi.advanceTimersByTime(1);
+      expect(h.sent).toHaveLength(sends + probe);
+      expect(h.sent.at(-1)).toMatchObject({ message: { customType: "pi-fabric-provider-retry" }, options: { deliverAs: "followUp", triggerTurn: true } });
+    }
+    failRun(h);
+    const probed = h.sent.length;
     expect(h.compactions).toHaveLength(0);
     expect(h.alarms).toHaveLength(1);
     for (const value of [h.alarms, h.notify.mock.calls, receipt]) expect(leaked(value)).toBe(false);
     // A human /compact earns one attempt; failing the same way holds again without a second alarm.
     h.emit("session_compact", { reason: "manual" });
     vi.advanceTimersByTime(25);
-    expect(h.sent.length).toBe(sends + 2);
+    expect(h.sent.length).toBe(probed + 1);
     failRun(h);
     expect(h.alarms).toHaveLength(1);
     expect(h.main.providerDeadState).toMatchObject({ kind: "unclassified", phase: "alarmed" });

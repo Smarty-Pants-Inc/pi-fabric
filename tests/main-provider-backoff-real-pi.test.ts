@@ -466,13 +466,13 @@ const alarmedSetup = async (flushMs: number) => {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     },
     /** Advance the deadline clock to the next probe and let its real Pi run settle. */
-    async probe(deadline: number) {
-      const before = handoffs.length;
+    async probe(deadline: number, sends: () => number = () => handoffs.length) {
+      const before = sends();
       vi.advanceTimersByTime(deadline - Date.now() - 1);
-      expect(handoffs).toHaveLength(before);
+      expect(sends()).toBe(before);
       settled = gate();
       vi.advanceTimersByTime(1);
-      expect(handoffs).toHaveLength(before + 1);
+      expect(sends()).toBe(before + 1);
       await bounded(settled.promise, "probe settlement");
       await bounded(session.waitForIdle(), "probe idle");
     },
@@ -489,7 +489,7 @@ const alarmedSetup = async (flushMs: number) => {
 };
 
 describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both recovery hooks (flushMs=%s)", flushMs => {
-  it("a failed probe starts no other provider turn before the next probe, even when it took the last held batch", async () => {
+  it("a failed probe that took the last held batch is continued once at the next probe, and a healthy provider ends the alarm", async () => {
     const f = await alarmedSetup(flushMs);
     try {
       await f.alarm();
@@ -502,18 +502,52 @@ describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both re
       const calls = f.faux.state.callCount;
       // The probe meets a retryable 503: the hold, not a one-shot continuation, owns what happens next.
       f.faux.appendResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
-        fauxAssistantMessage("must not run before the next probe")]);
+        fauxAssistantMessage("provider healthy again")]);
       await f.probe(deadline);
       expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
       expect(f.faux.state.callCount).toBe(calls + 1);
       expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
       expect(f.main.queueDepth().pendingFollowUps).toBe(0);
-      // The continuation hook would fire 1 s after this settle; the next probe is a full interval away.
-      await vi.advanceTimersByTimeAsync(REPROBE_MS - 1);
-      await bounded(f.session.waitForIdle(), "Main idle after the failed probe");
-      expect(f.continuations).toEqual([]);
+      // Nothing is held, but the probe's work is unanswered in Pi's session. The one-shot hook (1 s
+      // after this settle) stays out; the hold itself continues the turn one full interval later.
+      const next = Date.now() + REPROBE_MS;
+      await f.probe(next, () => f.continuations.length);
+      expect(f.continuations).toEqual([next]);
+      expect(f.handoffs).toHaveLength(1);
+      expect(f.faux.state.callCount).toBe(calls + 2);
+      expect(f.turns).toEqual(["stop", "stop", "error", "error", "stop"]);
+      expect(f.main.providerDeadState).toBeUndefined();
+      // The answered turn ends the incident: no further probe or continuation.
+      vi.advanceTimersByTime(3 * REPROBE_MS);
+      await bounded(f.session.waitForIdle(), "Main idle after recovery");
+      expect(f.continuations).toEqual([next]);
+      expect(f.faux.state.callCount).toBe(calls + 2);
+      expect(f.alarms).toEqual(["compaction-failed"]);
+    } finally { await f.close(); }
+  });
+
+  // Only a turn the provider answered ends the incident (docs/agents.md).
+  it.each(["retry veto", "refusal"] as const)("keeps the alarm after a probe ended by a %s and continues it at the next probe", async ending => {
+    const f = await alarmedSetup(flushMs);
+    try {
+      await f.alarm();
+      const work = f.deliver("vetoed-work");
+      const deadline = f.probeAt(work.reason);
+      const calls = f.faux.state.callCount;
+      // Pi's own shapes for a refusal and an explicit retry veto, as main-provider-attempt-real-pi uses.
+      const ended = ending === "refusal" ? { ...fauxAssistantMessage("", { stopReason: "error" }), rawStopReason: "refusal" }
+        : { ...fauxAssistantMessage("", { stopReason: "error" }), recovery: { retryable: false } };
+      f.faux.appendResponses([ended, fauxAssistantMessage("provider healthy again")]);
+      await f.probe(deadline);
+      expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
       expect(f.faux.state.callCount).toBe(calls + 1);
-      expect(f.turns).toEqual(["stop", "stop", "error", "error"]);
+      expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      // Held again until the next probe, one full interval after the probe ended.
+      const next = Date.now() + REPROBE_MS;
+      await f.probe(next, () => f.continuations.length);
+      expect(f.continuations).toEqual([next]);
+      expect(f.faux.state.callCount).toBe(calls + 2);
+      expect(f.main.providerDeadState).toBeUndefined();
       expect(f.alarms).toEqual(["compaction-failed"]);
     } finally { await f.close(); }
   });

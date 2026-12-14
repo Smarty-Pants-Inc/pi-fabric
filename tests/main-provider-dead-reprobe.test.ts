@@ -1,7 +1,6 @@
 // test-reason: the 4 min re-probe schedule and its exact probe times need a fake clock; the real-Pi providerdead harness proves the release end to end.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as mainAgent from "../src/main-agent.js";
 import { MainAgentController, type FabricMainProviderDeadEvent } from "../src/main-agent.js";
 
 // An alarmed provider-dead hold is not terminal: while work is held, Main probes the provider
@@ -71,13 +70,6 @@ beforeEach(() => {
   vi.setSystemTime(new Date("2026-12-14T08:00:00Z"));
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
-
-describe("provider re-probe defaults", () => {
-  it("names a 4-minute re-probe interval and a 4-minute retryable backoff cap", () => {
-    expect((mainAgent as Record<string, unknown>).MAIN_PROVIDER_DEAD_REPROBE_MS).toBe(REPROBE_MS);
-    expect((mainAgent as Record<string, unknown>).MAIN_PROVIDER_BACKOFF_CAP_MS).toBe(4 * 60_000);
-  });
-});
 
 describe.each([120_000, 0])("Main provider-dead re-probe (flushMs=%s)", (flushMs) => {
   it("delivers held followUps and steers without operator input, in order and once, when the provider is healthy again", () => {

@@ -2,7 +2,7 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-base/**']
   pull_request:
     branches: [main, 'refactor/sd-6477-**', 'feat/sd-6477-**']
 
@@ -307,7 +307,7 @@ jobs:
           stage="$RUNNER_TEMP/fabric-runtime"
           output="$RUNNER_TEMP/fabric-artifact"
           mkdir -p "$stage" "$output"
-          git archive HEAD | tar -x -C "$stage"
+          git archive HEAD -- . ':(exclude)tests/fixtures/activation-recorded-2aefdb94.json' ':(exclude)tests/fixtures/activation-filter-envelopes.json' | tar -x -C "$stage"
           cp -a dist node_modules "$stage/"
           git rev-parse HEAD > "$output/COMMIT"
           git rev-parse HEAD^{tree} > "$output/TREE"

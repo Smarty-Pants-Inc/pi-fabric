@@ -67,6 +67,10 @@ function expandedStepsWithOrigins({ steps = [] }: Job, localActions: string[] = 
 }
 const expandedSteps = (job: Job): Step[] => expandedStepsWithOrigins(job).map(({ step }) => step);
 const acceptance = (os: string) => workflow().jobs[`${os}-acceptance`] as Job;
+const lanesScript = () => fs.readFileSync(new URL("scripts/ci-linux-lanes.sh", root), "utf8");
+const linuxRunner = "${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}";
+const linuxRunnerEnvironment = "${{ (vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest') == 'ubuntu-latest' && 'github-hosted' || 'self-hosted' }}";
+const linuxLaneJobs = ["linux-lanes-a", "linux-lanes-b"];
 
 function curlsGitHubReleaseDownload(source: string): boolean {
   return /\bcurl\b/i.test(source) && /github\.com\/[^\s"'`]*\/releases\/download(?:\/|\b)/i.test(source);
@@ -74,7 +78,10 @@ function curlsGitHubReleaseDownload(source: string): boolean {
 
 const hostedRunnerLabels = ["ubuntu-latest", "windows-latest"];
 const linuxRunnerExpressions = {
-  "test.yml:linux-tests": "${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}",
+  "test.yml:linux-gates": linuxRunner,
+  "test.yml:linux-lanes-a": linuxRunner,
+  "test.yml:linux-lanes-b": linuxRunner,
+  "test.yml:linux-tests": linuxRunner,
   "test.yml:check-linux": "${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}",
   "test.yml:nats-state-conformance": "${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}",
   "test.yml:idle-wakes": "${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}",
@@ -100,8 +107,8 @@ function assertHostedRunnerSetup(inventory: Record<string, Workflow>, setupActio
       .map((step) => ({ file, id, step }))));
   for (const { file, id, step } of actionSteps) {
     const key = `${file}:${id}`;
-    const expected = key === "test.yml:linux-tests"
-      ? "${{ (vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest') == 'ubuntu-latest' && 'github-hosted' || 'self-hosted' }}"
+    const expected = ["test.yml:linux-gates", "test.yml:linux-lanes-a", "test.yml:linux-lanes-b", "test.yml:linux-tests"].includes(key)
+      ? linuxRunnerEnvironment
       : key === "test.yml:check-linux"
         ? "${{ (vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest') == 'ubuntu-latest' && 'github-hosted' || 'self-hosted' }}"
         : undefined;
@@ -135,10 +142,14 @@ function assertHostedRunnerSetup(inventory: Record<string, Workflow>, setupActio
 // These are contract assertions for PR CI, not a reason to execute the suite on an editing host.
 describe("CI Node runtime prerequisites", () => {
   it.each(["linux", "windows"])("runs Python diagnostics with an explicit modern interpreter on %s", (os) => {
-    const job = os === "linux" ? workflow().jobs["linux-tests"]! : acceptance(os);
+    // On Linux the diagnostics run in the acceptance-core lane, started by the lane script of linux-lanes-b.
+    const job = os === "linux" ? workflow().jobs["linux-lanes-b"]! : acceptance(os);
     const steps = expandedSteps(job);
     const setup = steps.findIndex((step) => step.uses?.startsWith("actions/setup-python@"));
-    const diagnostics = steps.findIndex((step) => step.run?.includes("bunx vitest run tests/kernel-errors.test.ts"));
+    if (os === "linux") expect(lanesScript()).toContain("bunx vitest run tests/kernel-errors.test.ts");
+    const diagnostics = steps.findIndex((step) => os === "linux"
+      ? step.run?.includes("ci-linux-lanes.sh") && step.run.includes("acceptance-core")
+      : step.run?.includes("bunx vitest run tests/kernel-errors.test.ts"));
     expect(setup).toBeGreaterThanOrEqual(0);
     expect(steps[setup]!.with!["python-version"]).toBe("3.14");
     expect(steps[setup]!.if).toBeUndefined();
@@ -153,19 +164,24 @@ describe("CI Node runtime prerequisites", () => {
     ["sender-headers", "FABRIC_6207_REAL_PI"],
     ["main-provider-dead", "FABRIC_8742_REAL_PI"],
   ])("runs the real-Pi %s acceptance from the same gated Linux build", (suite, flag) => {
-    const job = workflow().jobs["linux-tests"]!;
-    const steps = job.steps ?? [];
-    const build = steps.findIndex((step) => step.run === "bun run build");
-    const lanes = steps.find((step) => step.name === "Run Linux tests in eight logged parallel lanes")?.run ?? "";
+    const build = (workflow().jobs["linux-gates"]!.steps ?? []).findIndex((step) => step.run === "bun run build");
+    const lanes = lanesScript();
     expect(build).toBeGreaterThanOrEqual(0);
+    for (const name of linuxLaneJobs) {
+      expect(workflow().jobs[name]!.steps?.some((step) => step.run === "bun run build"), `${name} restores the gated build`).toBe(false);
+      expect(workflow().jobs[name]!.steps?.some((step) => step.with?.["dist-artifact"] === "dist-ubuntu-latest")).toBe(true);
+    }
     expect(lanes).toContain(`env ${flag}=1 bunx vitest run tests/${suite}-real-pi.test.ts`);
   });
 
   it("requires the pinned NATS broker for session-channel acceptance on Linux", () => {
-    const job = workflow().jobs["linux-tests"]!;
-    const steps = expandedSteps(job);
+    // session-channel runs in the acceptance-core lane of linux-lanes-b; every lane job installs the broker.
+    for (const name of linuxLaneJobs) {
+      expect(expandedSteps(workflow().jobs[name]!).some((step) => step.run === "bash scripts/install-pinned-nats-server.sh"), name).toBe(true);
+    }
+    const steps = expandedSteps(workflow().jobs["linux-lanes-b"]!);
     const install = steps.find((step) => step.name === "Install pinned nats-server for session-channel acceptance");
-    const lanes = job.steps?.find((step) => step.name === "Run Linux tests in eight logged parallel lanes")?.run ?? "";
+    const lanes = lanesScript();
     expect(install?.run).toBe("bash scripts/install-pinned-nats-server.sh");
     expect(install?.env?.GH_TOKEN).toBe("${{ github.token }}");
     const installer = fs.readFileSync(new URL("scripts/install-pinned-nats-server.sh", root), "utf8");
@@ -424,21 +440,22 @@ describe("CI runner admission", () => {
       }
     }
     expect(Object.keys(inventory["test.yml"]!.jobs).sort()).toEqual([
-      "check-linux", "check-windows", "idle-wakes", "linux-tests", "nats-state-conformance",
-      "windows-acceptance", "windows-gates", "windows-tests",
+      "check-linux", "check-windows", "idle-wakes", "linux-gates", "linux-lanes-a", "linux-lanes-b", "linux-tests",
+      "nats-state-conformance", "windows-acceptance", "windows-gates", "windows-tests",
     ]);
     const test = inventory["test.yml"]!;
     expect(Object.values(test.jobs).filter((job) => ["check (ubuntu-latest)", "check (windows-latest)"].includes(job.name ?? "")
       ).map((job) => job.name).sort()).toEqual(["check (ubuntu-latest)", "check (windows-latest)"]);
     expect(Object.values(test.jobs).filter((job) => (job["runs-on"] ?? "").toString().includes("vars.PI_FABRIC_LINUX_RUNNER")))
-      .toHaveLength(4);
+      .toHaveLength(7);
   });
 });
 
 describe("Public Linux packing and required checks", () => {
   it.each([["linux", "ubuntu-latest"], ["windows", "windows-latest"]])("preserves every %s selected test and required aggregate context", (platform, os) => {
     const { jobs } = workflow();
-    const tests = jobs[`${platform}-tests`] as Job;
+    // Linux tests run in two lane jobs; both check out full history and set up the same way.
+    const tests = (platform === "linux" ? jobs["linux-lanes-a"] : jobs["windows-tests"]) as Job;
     const aggregate = jobs[`check-${platform}`] as Job;
     expect(aggregate.name).toBe(`check (${os})`);
     expect(Object.values(jobs).filter((job) => job.name === aggregate.name)).toHaveLength(1);
@@ -462,11 +479,31 @@ describe("Public Linux packing and required checks", () => {
       expect(jobs["windows-gates"]?.["runs-on"]).toBe("windows-latest");
       expect(aggregate["runs-on"]).toBe("windows-latest");
     } else {
-      expect(tests["runs-on"]).toBe("${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}");
-      expect(tests.needs).toBeUndefined();
-      expect(tests.strategy).toBeUndefined();
-      const lanes = tests.steps?.find((step) => step.name === "Run Linux tests in eight logged parallel lanes")?.run ?? "";
-      expect(tests["timeout-minutes"]).toBe(75);
+      const gates = jobs["linux-gates"]!;
+      const lanes = lanesScript();
+      const finish = jobs["linux-tests"]!;
+      for (const job of [gates, jobs["linux-lanes-a"]!, jobs["linux-lanes-b"]!, finish]) {
+        expect(job["runs-on"]).toBe(linuxRunner);
+        expect(job.strategy).toBeUndefined();
+      }
+      expect(gates.needs).toBeUndefined();
+      expect(jobs["linux-lanes-a"]!.needs).toBe("linux-gates");
+      expect(jobs["linux-lanes-b"]!.needs).toBe("linux-gates");
+      // The finish job is green only when both lane jobs are, so its name keeps meaning "all Linux lanes passed".
+      expect(finish.needs).toEqual(["linux-lanes-a", "linux-lanes-b"]);
+      expect(finish.if).toBeUndefined();
+      expect(gates["timeout-minutes"]).toBe(30);
+      expect(jobs["linux-lanes-a"]!["timeout-minutes"]).toBe(60);
+      expect(jobs["linux-lanes-b"]!["timeout-minutes"]).toBe(60);
+      expect(finish["timeout-minutes"]).toBe(30);
+
+      // Every lane runs in exactly one job, with the same four-lane cap on each runner.
+      const laneCall = (job: Job) => (job.steps?.find((step) => step.name === "Run Linux lanes (logged, at most four at once)")?.run ?? "")
+        .replace(/^bash scripts\/ci-linux-lanes\.sh /, "").split(" ");
+      expect(laneCall(jobs["linux-lanes-a"]!)).toEqual(["affected-1-2", "affected-3-4", "affected-5-6", "affected-7-8"]);
+      expect(laneCall(jobs["linux-lanes-b"]!)).toEqual(["affected-9-10", "acceptance-core", "acceptance-runtime", "runtime-bench"]);
+      const defined = [...lanes.matchAll(/^ +([a-z][a-z0-9-]*)\)$/gm)].map((match) => match[1]!);
+      expect([...laneCall(jobs["linux-lanes-a"]!), ...laneCall(jobs["linux-lanes-b"]!)].sort()).toEqual(defined.sort());
       expect(lanes).toContain("max_lanes=4");
       expect(lanes).toContain('wait -n -p finished_pid "${lane_pids[@]}"');
       expect(lanes).toContain('while [ "${#lane_pids[@]}" -ge "$max_lanes" ]; do');
@@ -477,10 +514,10 @@ describe("Public Linux packing and required checks", () => {
       expect(lanes).toContain("bun run test:smoke");
       expect(lanes).toContain("bunx vitest run --project scope-e2e");
       expect(lanes).toContain("bun run bench:mesh-lock:check --out mesh-lock.json");
-      expect(tests.steps?.some((step) => step.run === "bun run proof:check")).toBe(true);
-      expect(tests.steps?.some((step) => step.run === "bun run typecheck")).toBe(true);
-      expect(tests.steps?.some((step) => step.run === "node scripts/native-toolchain.mjs fetch")).toBe(true);
-      expect(tests.steps?.some((step) => step.run === "bun run build")).toBe(true);
+      expect(gates.steps?.some((step) => step.run === "bun run proof:check")).toBe(true);
+      expect(gates.steps?.some((step) => step.run === "bun run typecheck")).toBe(true);
+      expect(gates.steps?.some((step) => step.run === "node scripts/native-toolchain.mjs fetch")).toBe(true);
+      expect(gates.steps?.some((step) => step.run === "bun run build")).toBe(true);
       expect(aggregate["runs-on"]).toBe("${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}");
       expect(jobs["nats-state-conformance"]?.["runs-on"]).toBe("${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}");
       expect(jobs["nats-state-conformance"]?.strategy).toBeUndefined();
@@ -507,10 +544,11 @@ describe("Public Linux packing and required checks", () => {
     const setup = setupAction.runs!.steps as Step[];
     assertHostedRunnerSetup(workflowInventory(), setupAction);
     expect(setup.find((step) => step.name === "Install pinned nats-server for session-channel acceptance")?.run).toBe("bash scripts/install-pinned-nats-server.sh");
-    expect(config.jobs["linux-tests"]!.steps?.some((step: Step) => step.uses === "./.github/actions/check-systemd")).toBe(true);
+    for (const name of [...linuxLaneJobs, "linux-tests"]) {
+      expect(config.jobs[name]!.steps?.some((step: Step) => step.uses === "./.github/actions/check-systemd"), name).toBe(true);
+    }
     expect(acceptance("windows").steps?.filter((step) => step.run === "bun run test:smoke")).toHaveLength(1);
-    const linux = config.jobs["linux-tests"] as Job;
-    const laneRun = linux.steps?.find((step) => step.name === "Run Linux tests in eight logged parallel lanes")?.run ?? "";
+    const laneRun = lanesScript();
     expect(laneRun).toContain("run_logged verified-kernels bunx vitest run tests/verified-kernels.test.ts tests/verified-resources.test.ts tests/verified-providers.test.ts tests/verified-authority.test.ts tests/verified-lifecycle.test.ts tests/verified-storage.test.ts tests/verified-artifact.test.ts");
     expect(laneRun).toContain("run_logged launcher-regressions bunx vitest run tests/worker-e2e.test.ts tests/pi-binary.test.ts tests/script-runtime.test.ts tests/herdr-transport.test.ts tests/prewalk-handoff.test.ts tests/shell-middleware.test.ts");
     expect(laneRun).toContain("run_logged scope-e2e env FABRIC_SCOPE_E2E_REQUIRED=1");
@@ -529,13 +567,30 @@ describe("Public Linux packing and required checks", () => {
       "bunx vitest run tests/sender-headers-real-pi.test.ts",
     ]) expect(laneRun).toContain(command);
     expect(laneRun).toContain("exit \"$failed\"");
-    expect(linux.steps?.filter((step) => step.name?.startsWith("Upload affected-test receipt "))).toHaveLength(10);
+
+    // Receipts keep their names, one artifact per shard, uploaded by the job that ran the shard even when a lane failed.
+    const receipts = (name: string) => (config.jobs[name]!.steps ?? []).filter((step) => step.name?.startsWith("Upload affected-test receipt "));
+    expect(receipts("linux-lanes-a").map((step) => step.with?.name)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => `affected-ubuntu-latest-${n}`));
+    expect(receipts("linux-lanes-b").map((step) => step.with?.name)).toEqual(["affected-ubuntu-latest-9", "affected-ubuntu-latest-10"]);
+    for (const step of [...receipts("linux-lanes-a"), ...receipts("linux-lanes-b")]) {
+      expect(step.if).toBe("always()");
+      expect(step.with?.path).toBe(`\${{ runner.temp }}/affected/${step.with?.name}/`);
+    }
+    expect(config.jobs["linux-lanes-b"]!.steps?.find((step) => step.name === "Upload mesh lock benchmark result")?.with?.path).toBe("mesh-lock.json");
+
+    // The tested runtime is packaged, exercised and published only by the finish job, after every lane job passed.
+    const linux = config.jobs["linux-tests"] as Job;
     const pack = linux.steps!.findIndex((step) => step.name === "Package tested Linux runtime");
     const cleanup = linux.steps!.findIndex((step) => step.name === "Real Pi exit cleanup e2e (smarty-dev#8467)");
     const upload = linux.steps!.findIndex((step) => step.name === "Upload tested Linux runtime");
-    expect(pack).toBeGreaterThanOrEqual(0);
+    const restore = linux.steps!.findIndex((step) => step.uses === "./.github/actions/check-setup" && step.with?.["dist-artifact"] === "dist-ubuntu-latest");
+    expect(restore).toBeGreaterThanOrEqual(0);
+    expect(pack).toBeGreaterThan(restore);
     expect(cleanup).toBeGreaterThan(pack);
     expect(upload).toBeGreaterThan(cleanup);
+    for (const name of ["linux-gates", ...linuxLaneJobs]) {
+      expect(config.jobs[name]!.steps?.some((step) => step.name === "Package tested Linux runtime"), name).toBe(false);
+    }
     expect(linux.steps![pack]!.if).toBe("github.event_name == 'push'");
     const stage = linux.steps![pack]!.run!;
     expect(stage).not.toContain("cp -a dist node_modules");

@@ -389,6 +389,165 @@ it.each([
   } finally { await f.close(); }
 });
 
+// smarty-dev#25671: an alarmed provider-dead hold probes the provider with one held batch. Both of
+// Fabric's recovery hooks run here as extension.ts registers them: Main's drain and the one-shot
+// continuation, wired to the same controller. Only the deadline clock is faked.
+const AFFINITY_409 = `409 ${JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "compaction_affinity_missing" } })}`;
+const REPROBE_MS = 4 * 60_000;
+const alarmedSetup = async (flushMs: number) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-dead-probe-real-pi-"));
+  const traces = createKeptTraceDirectory("main-dead-probe-real-pi");
+  const manager = SessionManager.create(root, traces);
+  const faux = fauxProvider();
+  const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const alarmed = gate();
+  const alarms: string[] = [];
+  const handoffs: Array<{ at: number; ids: string[] }> = [];
+  const continuations: number[] = [];
+  const turns: string[] = [];
+  let failedAt = 0;
+  let settled = gate();
+  let main!: MainAgentController;
+  const loader = new DefaultResourceLoader({
+    cwd: root, agentDir: path.join(root, "agent"), noExtensions: true,
+    noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [{ name: "dead-probe", factory: (pi: ExtensionAPI) => {
+      registerMainProviderRecovery(pi, { halted: () => false, report: async () => undefined,
+        ownsNonRetryable: () => main.ownsProviderRecovery(), providerRetryHold: () => main.providerRetryHold() });
+      pi.on("turn_end", event => {
+        if (event.message.role !== "assistant") return;
+        turns.push(event.message.stopReason);
+        if (event.message.stopReason === "error") failedAt = Date.now();
+      });
+      // The recovery compaction fails (an extension veto): Main raises the provider-dead alarm.
+      pi.on("session_before_compact", () => ({ cancel: true }));
+      pi.on("session_start", (_event, context) => {
+        const send = pi.sendMessage.bind(pi);
+        vi.spyOn(pi, "sendMessage").mockImplementation((message, options) => {
+          if (message.customType === "pi-fabric-agent-message" && options?.triggerTurn) {
+            handoffs.push({ at: Date.now(), ids: ids(message.details as Details) });
+          }
+          if (message.customType === "pi-fabric-provider-retry") continuations.push(Date.now());
+          return send(message, options);
+        });
+        main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, "root", true,
+          undefined, {}, event => { alarms.push(event.cause); alarmed.resolve(); });
+        main.attachFollowUpDrain(context, flushMs, path.join(root, "followups.json"));
+      });
+    } }],
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd: root, agentDir: path.join(root, "agent"), modelRuntime, model: faux.getModel(), resourceLoader: loader,
+    sessionManager: manager, noTools: "all",
+    settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } }),
+  });
+  session.subscribe(event => { if (event.type === "agent_settled") settled.resolve(); });
+  await session.bindExtensions({});
+  const deliver = (label: string, delivery: "followUp" | "steer" = "followUp") =>
+    main.deliverAgent({ from, message: `${label}: held work`, delivery, deliveryId: label, source: "fabric-host" });
+  const probeAt = (reason: string | undefined) =>
+    Date.parse(/held until provider probe at (\S+) or owner input$/.exec(reason ?? "")?.[1] ?? "");
+  return {
+    main, session, faux, alarms, handoffs, continuations, turns, deliver, probeAt,
+    failedAt: () => failedAt,
+    /** A non-retryable 409, then a failed recovery compaction: the alarmed hold, with no held work yet. */
+    async alarm() {
+      faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
+        fauxAssistantMessage("", { stopReason: "error", errorMessage: AFFINITY_409 })]);
+      await session.prompt("first question");
+      await session.prompt("second question");
+      await session.prompt("provider failure");
+      await bounded(alarmed.promise, "the provider-dead alarm");
+      await bounded(session.waitForIdle(), "alarmed Main idle");
+      expect(main.providerDeadState).toMatchObject({ kind: "non-retryable", phase: "alarmed" });
+      expect(alarms).toEqual(["compaction-failed"]);
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    },
+    /** Advance the deadline clock to the next probe and let its real Pi run settle. */
+    async probe(deadline: number) {
+      const before = handoffs.length;
+      vi.advanceTimersByTime(deadline - Date.now() - 1);
+      expect(handoffs).toHaveLength(before);
+      settled = gate();
+      vi.advanceTimersByTime(1);
+      expect(handoffs).toHaveLength(before + 1);
+      await bounded(settled.promise, "probe settlement");
+      await bounded(session.waitForIdle(), "probe idle");
+    },
+    async close() {
+      main.closeFollowUpDrain();
+      try { await bounded(session.abort(), "session teardown"); } finally {
+        vi.useRealTimers();
+        session.dispose();
+        keepJournal(root, traces);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  };
+};
+
+describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both recovery hooks (flushMs=%s)", flushMs => {
+  it("a failed probe starts no other provider turn before the next probe, even when it took the last held batch", async () => {
+    const f = await alarmedSetup(flushMs);
+    try {
+      await f.alarm();
+      const work = f.deliver("only-work");
+      expect(work).toMatchObject({ queued: true, triggered: false });
+      const deadline = f.probeAt(work.reason);
+      // One re-probe interval after the alarm, which was raised just before the clock was faked.
+      expect(deadline - Date.now()).toBeGreaterThan(REPROBE_MS - 2_000);
+      expect(deadline - Date.now()).toBeLessThanOrEqual(REPROBE_MS);
+      const calls = f.faux.state.callCount;
+      // The probe meets a retryable 503: the hold, not a one-shot continuation, owns what happens next.
+      f.faux.appendResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
+        fauxAssistantMessage("must not run before the next probe")]);
+      await f.probe(deadline);
+      expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
+      expect(f.faux.state.callCount).toBe(calls + 1);
+      expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      expect(f.main.queueDepth().pendingFollowUps).toBe(0);
+      // The continuation hook would fire 1 s after this settle; the next probe is a full interval away.
+      await vi.advanceTimersByTimeAsync(REPROBE_MS - 1);
+      await bounded(f.session.waitForIdle(), "Main idle after the failed probe");
+      expect(f.continuations).toEqual([]);
+      expect(f.faux.state.callCount).toBe(calls + 1);
+      expect(f.turns).toEqual(["stop", "stop", "error", "error"]);
+      expect(f.alarms).toEqual(["compaction-failed"]);
+    } finally { await f.close(); }
+  });
+
+  it("keeps a failed probe's 429 Retry-After as the next probe deadline through settle, on receipts", async () => {
+    const f = await alarmedSetup(flushMs);
+    try {
+      await f.alarm();
+      const first = f.deliver("steer-one", "steer"), second = f.deliver("steer-two", "steer");
+      const deadline = f.probeAt(first.reason);
+      expect(deadline - Date.now()).toBeGreaterThan(REPROBE_MS - 2_000);
+      expect(deadline - Date.now()).toBeLessThanOrEqual(REPROBE_MS);
+      f.faux.appendResponses([
+        fauxAssistantMessage("", { stopReason: "error", errorMessage: `Server requested 600s retry delay (max: 60s). 429 ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "slow down" } })}` }),
+        fauxAssistantMessage("provider healthy again"),
+      ]);
+      await f.probe(deadline);
+      expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[first.messageId]]);
+      expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      // The provider asked for 600 s: longer than the 240 s re-probe interval, and kept after settle.
+      const retryAfter = f.failedAt() + 600_000;
+      const receipt = f.deliver("after-429");
+      expect(receipt).toMatchObject({ triggered: false });
+      expect(receipt.reason).toMatch(/^provider-dead \(non-retryable: 409 invalid_request_error: compaction_affinity_missing\); ops alarmed, held until provider probe at /);
+      expect(f.probeAt(receipt.reason)).toBe(retryAfter);
+      await f.probe(retryAfter);
+      expect(f.handoffs[1]).toEqual({ at: retryAfter, ids: [second.messageId] });
+      expect(f.main.providerDeadState).toBeUndefined();
+      expect(f.continuations).toEqual([]);
+      expect(f.alarms).toEqual(["compaction-failed"]);
+    } finally { await f.close(); }
+  });
+});
+
 describe("new deliveries after the provider block notice in real Pi", () => {
   it.each([
     ["followUp", 0, "stop"], ["followUp", 3, "stop"], ["steer", 3, "stop"], ["followUp", 3, "error"],

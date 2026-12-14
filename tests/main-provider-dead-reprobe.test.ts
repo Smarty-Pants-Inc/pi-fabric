@@ -27,11 +27,12 @@ const setup = (flushMs: number) => {
     sendUserMessage: vi.fn(),
     getThinkingLevel: () => "off",
   } as unknown as ExtensionAPI;
-  const state = { idle: false, settling: false };
+  const state = { idle: false, settling: false, promptPending: false };
   const compactions: CompactOptions[] = [];
   const ctx = {
     isIdle: () => state.idle,
     isSettling: () => state.settling,
+    isPromptPending: () => state.promptPending,
     hasPendingMessages: () => false,
     signal: { aborted: false },
     hasUI: true,
@@ -168,6 +169,37 @@ describe.each([120_000, 0])("Main provider-dead re-probe (flushMs=%s)", (flushMs
     expect(h.bodies()).toEqual(["MSG-n1", "MSG-n2"]);
     expect(h.alarms).toHaveLength(1);
     expect(h.compactions).toHaveLength(1);
+    h.main.closeFollowUpDrain();
+  });
+
+  it("releases exactly one batch when a probe that came due during prompt preflight sees preflight end without a run", () => {
+    const h = setup(flushMs);
+    h.alarmUnclassified();
+    h.deliver("a", "MSG-p1");
+    h.deliver("b", "MSG-p2", "steer");
+    // Prompt preflight is in progress when the probe comes due: nothing goes to Pi yet.
+    vi.advanceTimersByTime(REPROBE_MS - 1_000);
+    h.state.promptPending = true;
+    vi.advanceTimersByTime(30_000);
+    expect(h.sent).toHaveLength(0);
+    // A new held delivery during preflight is an edge too; it does not jump the queue.
+    expect(h.deliver("c", "MSG-p3").triggered).toBe(false);
+    vi.advanceTimersByTime(30_000);
+    expect(h.sent).toHaveLength(0);
+    // Handled input or failed validation ends preflight with no run, settle or new input.
+    h.state.promptPending = false;
+    vi.advanceTimersByTime(25);
+    expect(h.bodies()).toEqual(["MSG-p1"]);
+    expect(h.sent[0]!.options.triggerTurn).toBe(true);
+    // One attempt while its outcome is unknown: the rest stays held, nothing is resent.
+    vi.advanceTimersByTime(3 * REPROBE_MS);
+    expect(h.bodies()).toEqual(["MSG-p1"]);
+    expect(h.main.queueDepth().pendingFollowUps).toBe(2);
+    h.run(okTurn);
+    vi.advanceTimersByTime(25);
+    expect(h.main.providerDeadState).toBeUndefined();
+    expect(h.bodies()).toEqual(["MSG-p1", "MSG-p2", "MSG-p3"]);
+    expect(h.alarms).toHaveLength(1);
     h.main.closeFollowUpDrain();
   });
 

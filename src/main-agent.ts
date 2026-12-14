@@ -149,6 +149,8 @@ type ProviderDeadState = {
   deadlineAt?: number;
   /** The one automatic post-compaction attempt has already been admitted. */
   attemptStarted?: boolean;
+  /** Alarmed: the provider's own retry deadline (Retry-After); no probe starts before it. */
+  probeNotBefore?: number;
   phase: "recovering" | "compacting" | "probation" | "alarmed";
   alarmed: boolean;
 };
@@ -485,6 +487,7 @@ const persistedProviderDead = (value: unknown): ProviderDeadState | undefined =>
   if (dead.failures !== undefined && (!Number.isSafeInteger(dead.failures) || dead.failures < 1 || dead.failures > MAX_PERSISTED_UNCLASSIFIED_FAILURES)) return undefined;
   if (dead.deadlineAt !== undefined && (!Number.isSafeInteger(dead.deadlineAt) || dead.deadlineAt < 0)) return undefined;
   if (dead.attemptStarted !== undefined && typeof dead.attemptStarted !== "boolean") return undefined;
+  if (dead.probeNotBefore !== undefined && (!Number.isSafeInteger(dead.probeNotBefore) || dead.probeNotBefore < 0)) return undefined;
   const head = [dead.status === undefined ? undefined : String(dead.status), dead.type].filter(Boolean).join(" ");
   const expected = head && dead.code ? `${head}: ${dead.code}` : head || dead.code || "unclassified";
   if (dead.error !== expected) return undefined;
@@ -493,7 +496,8 @@ const persistedProviderDead = (value: unknown): ProviderDeadState | undefined =>
     ...(dead.type === undefined ? {} : { type: dead.type }), ...(dead.code === undefined ? {} : { code: dead.code }),
     ...(dead.failures === undefined ? {} : { failures: dead.failures }), since: dead.since,
     ...(dead.deadlineAt === undefined ? {} : { deadlineAt: dead.deadlineAt }),
-    ...(dead.attemptStarted === undefined ? {} : { attemptStarted: dead.attemptStarted }), phase: dead.phase!, alarmed: dead.alarmed,
+    ...(dead.attemptStarted === undefined ? {} : { attemptStarted: dead.attemptStarted }),
+    ...(dead.probeNotBefore === undefined ? {} : { probeNotBefore: dead.probeNotBefore }), phase: dead.phase!, alarmed: dead.alarmed,
   };
 };
 
@@ -2319,7 +2323,10 @@ export class MainAgentController implements FabricMainAgentTarget {
   }
 
   /** Coordinate the one-shot recovery hook with the inbox's protected retry window. */
-  providerRetryHold(): { until: number; hasWake: boolean } | undefined {
+  providerRetryHold(): { until: number; hasWake: boolean; owned?: true } | undefined {
+    // An alarmed hold owns recovery: its probe (or owner input) is the only next provider request,
+    // even when the probe took the last held batch (smarty-dev#25671).
+    if (this.#providerDead?.phase === "alarmed") return { until: this.#providerRetryAt, hasWake: this.#hasHeldWake(), owned: true };
     if (!this.#providerRateLimited || !this.#providerFailed || this.#providerDead) return undefined;
     return { until: this.#providerRetryAt, hasWake: this.#providerAttemptInFlight || this.#hasHeldWake() };
   }
@@ -2333,6 +2340,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     // re-probe interval. A human compaction can still earn probation.
     if (this.#providerDead?.phase === "alarmed") {
       this.#providerTurnFailed = stage === "turn";
+      this.#noteProbeRetryAfter(failure);
       this.#armProviderProbe();
       return;
     }
@@ -2411,7 +2419,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#stopProviderWake();
     const dead = this.#providerDead;
     // A new binding waits one full re-probe interval; #armProviderDeadTimer below arms it.
-    if (dead?.phase === "alarmed") this.#providerRetryAt = Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS;
+    if (dead?.phase === "alarmed") this.#providerRetryAt = Math.max(Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS, dead.probeNotBefore ?? 0);
     if (dead && !this.#halted && !this.#context?.signal?.aborted) {
       // Attach releases replay synchronously: an expired pending step must hold before that release.
       // An already-admitted attempt owns its outcome, not the pending recovery deadline.
@@ -2441,8 +2449,12 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (!this.#context || this.#reloading || this.#halted || this.#context.signal?.aborted) return;
       // A due probe waits for idle without polling: the edge that ends the busy state re-arms it
       // (#armProviderDeadTimer at agent_end, settle, compaction and the drain's idle waiters).
-      if (this.#providerDead?.phase === "alarmed" && (!this.#context.isIdle() || promptPending(this.#context) ||
-        (this.#context as { isSettling?: () => boolean }).isSettling?.() === true)) return;
+      if (this.#providerDead?.phase === "alarmed") {
+        // Handled input or failed validation can end prompt preflight with no run or settle: the
+        // preflight waiter observes that end and releases the one probe batch (#release).
+        if (promptPending(this.#context)) { this.#wakeAfterPreflight(); return; }
+        if (!this.#context.isIdle() || (this.#context as { isSettling?: () => boolean }).isSettling?.() === true) return;
+      }
       this.#release(true);
     }, Math.max(0, until - Date.now()));
     this.#providerWake.unref?.();
@@ -2473,10 +2485,22 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#providerDead?.phase !== "alarmed") return;
     this.#providerAttempt = undefined;
     this.#providerFailed = true;
-    this.#providerRetryAt = Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS;
+    // The provider's own retry deadline (Retry-After) outlasts a shorter interval, through settle too.
+    this.#providerRetryAt = Math.max(Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS, this.#providerDead.probeNotBefore ?? 0);
     this.#providerReleaseUntil = undefined;
     this.#stopProviderWake();
     this.#scheduleProviderWake();
+  }
+
+  /** Keep a failed probe's explicit provider retry delay as the earliest next probe. */
+  #noteProbeRetryAfter(failure: ProviderErrorClass | undefined): void {
+    const dead = this.#providerDead;
+    if (dead?.phase !== "alarmed" || !failure?.retryAfterMs) return;
+    const until = Date.now() + failure.retryAfterMs;
+    if (until <= (dead.probeNotBefore ?? 0)) return;
+    dead.probeNotBefore = until;
+    this.#providerStateDirty = true;
+    this.#trySave(true);
   }
 
   #providerHoldReason(): string {
@@ -2534,7 +2558,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       return;
     }
     if (dead) {                                          // one incident, one recovery
-      if (dead.phase === "alarmed") this.#armProviderProbe();   // a failed probe waits one more interval
+      if (dead.phase === "alarmed") {                    // a failed probe waits one more interval
+        this.#noteProbeRetryAfter(failure);
+        this.#armProviderProbe();
+      }
       return;
     }
     const error = failure.short;

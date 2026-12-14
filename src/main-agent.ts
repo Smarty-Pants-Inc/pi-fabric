@@ -1839,6 +1839,10 @@ export class MainAgentController implements FabricMainAgentTarget {
         // keeps the alarm, but that context is never sent again automatically (no continuation).
         this.#endProviderAttempt(!declined);
         if (!(flushMs > 0) && !this.#interrupts.size) this.#release(false);
+      } else if (declined && this.#providerAttempt === undefined && this.#providerDead?.phase === "alarmed") {
+        // A failed request's turn_end already ended the attempt, then Pi's own retry (no new handoff,
+        // so no running attempt) was refused, vetoed or aborted: that context is not sent again either.
+        this.#endProviderAttempt(false);
       }
     });
     let interruptedSettle = false;

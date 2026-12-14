@@ -453,12 +453,19 @@ const alarmedSetup = async (flushMs: number) => {
     } }],
   });
   await loader.reload();
-  const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } });
+  // Pi's own retry stays off until a case enables it, so the alarm itself is never retried natively.
+  const settings = SettingsManager.inMemory({ retry: { enabled: false, maxRetries: 1, baseDelayMs: 10 },
+    compaction: { enabled: false, keepRecentTokens: 1 } });
+  let retrying = gate();
+  let retryDelay = 0;
   const { session } = await createAgentSession({
     cwd: root, agentDir: path.join(root, "agent"), modelRuntime, model: faux.getModel(), resourceLoader: loader,
     sessionManager: manager, noTools: "all", settingsManager: settings,
   });
-  session.subscribe(event => { if (event.type === "agent_settled") settled.resolve(); });
+  session.subscribe(event => {
+    if (event.type === "agent_settled") settled.resolve();
+    if (event.type === "auto_retry_start") { retryDelay = event.delayMs; retrying.resolve(); }
+  });
   // Only the SDK host sees a send Pi rejects while preparing its run (send_message).
   await session.bindExtensions({ onError: error => {
     errors.push(`${error.event}: ${error.error}`);
@@ -472,6 +479,16 @@ const alarmedSetup = async (flushMs: number) => {
     main, session, faux, alarms, handoffs, continuations, turns, errors, deliver, probeAt,
     failedAt: () => failedAt,
     starts: () => starts,
+    /** Pi's own retry (one attempt): Main sees a failed probe's turn_end, then Pi runs again with no new handoff. */
+    enableNativeRetry() { settings.setRetryEnabled(true); },
+    /** The next agent_settled (one per run, after Pi's own retries). */
+    settledGate() { settled = gate(); return settled.promise; },
+    /** Pi scheduled its retry delay on the faked clock: let exactly that delay pass. */
+    async passNativeRetryDelay() {
+      await bounded(retrying.promise, "Pi's native retry");
+      retrying = gate();
+      vi.advanceTimersByTime(retryDelay);
+    },
     /**
      * Pi 1.10 rejects the next run during preparation, as main-provider-attempt-real-pi does on
      * unfenced hosts: the first branch read of its compaction check throws, before agent_start.
@@ -650,6 +667,53 @@ describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both re
       expect(f.continuations).toEqual([]);
       expect(f.faux.state.callCount).toBe(calls + 2);
       expect(f.main.providerDeadState).toBeUndefined();
+      expect(f.alarms).toEqual(["compaction-failed"]);
+    } finally { await f.close(); }
+  });
+
+  // The probe meets a 503 and Pi retries it on its own: the retry has no Fabric handoff of its own, so
+  // its ending decides the probe's context. A refusal or veto ends the continuation; success ends the incident.
+  it.each(["retry veto", "refusal", "recovery"] as const)("a probe's 503 followed by Pi's own retry ending in %s never resends that context without new input", async ending => {
+    const f = await alarmedSetup(flushMs);
+    try {
+      await f.alarm();
+      f.enableNativeRetry();
+      const work = f.deliver("retried-work");
+      const deadline = f.probeAt(work.reason);
+      const calls = f.faux.state.callCount;
+      const ended = ending === "refusal" ? { ...fauxAssistantMessage("", { stopReason: "error" }), rawStopReason: "refusal" }
+        : ending === "retry veto" ? { ...fauxAssistantMessage("", { stopReason: "error" }), recovery: { retryable: false } }
+        : fauxAssistantMessage("provider healthy again");
+      f.faux.appendResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }), ended,
+        fauxAssistantMessage("fresh work handled")]);
+      const settled = f.settledGate();
+      vi.advanceTimersByTime(deadline - Date.now());
+      expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
+      await f.passNativeRetryDelay();
+      await bounded(settled, "retried probe settlement");
+      await bounded(f.session.waitForIdle(), "retried probe idle");
+      expect(f.turns.slice(3)).toEqual(["error", ending === "recovery" ? "stop" : "error"]);
+      expect(f.faux.state.callCount).toBe(calls + 2);
+      expect(f.main.queueDepth().pendingFollowUps).toBe(0);
+      if (ending === "recovery") expect(f.main.providerDeadState).toBeUndefined();
+      else expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      // Nothing is held: no continuation and no provider request over several intervals.
+      vi.advanceTimersByTime(3 * REPROBE_MS);
+      await bounded(f.session.waitForIdle(), "Main idle after the retried probe");
+      expect(f.continuations).toEqual([]);
+      expect(f.handoffs).toHaveLength(1);
+      expect(f.faux.state.callCount).toBe(calls + 2);
+      if (ending !== "recovery") {
+        expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+        // New actionable input is the next probe, and its success ends the alarm.
+        const fresh = f.deliver("fresh-work");
+        expect(fresh).toMatchObject({ triggered: true });
+        await bounded(f.session.waitForIdle(), "the fresh probe");
+        expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId], [fresh.messageId]]);
+        expect(f.continuations).toEqual([]);
+        expect(f.faux.state.callCount).toBe(calls + 3);
+        expect(f.main.providerDeadState).toBeUndefined();
+      }
       expect(f.alarms).toEqual(["compaction-failed"]);
     } finally { await f.close(); }
   });

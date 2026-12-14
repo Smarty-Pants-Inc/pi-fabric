@@ -177,12 +177,13 @@ describe("activation window admits the recorded 2aefdb94 composition (smarty-dev
     expect(final.label).toBe("final");
     expect(r.requests.every(q => q.sent && q.exact), JSON.stringify(r.requests.filter(q => !q.exact))).toBe(true);
     expect(r.reports.at(-1)).toMatchObject({ a: 807, usage: { totalTokens: 120_700 } });
-    // Measured native composition (Pi 1.1): the final payload is 1,099,184 chars, 314,053 tokens by characters,
+    // Measured native composition (Pi 1.10): the final payload is 1,101,473 chars, 314,707 tokens by characters,
     // above the window: only the provider-usage anchor (recorded 807 usage 120,700) admits it.
-    expect([final.chars, final.full, final.items]).toEqual([1_099_184, 314_053, 345]);
+    // Pi 1.10 replays each function_call with status "completed" (Pi 1.1: 1,099,184 chars, 314,053 tokens).
+    expect([final.chars, final.full, final.items]).toEqual([1_101_473, 314_707, 345]);
     expect(final.full).toBeGreaterThan(WINDOW);
     // The real run's last three requests were answered although their full estimates exceed the window.
-    expect(r.requests.filter(q => [798, 802, 806].includes(q.hi)).map(q => q.full)).toEqual([273_720, 279_850, 281_472]);
+    expect(r.requests.filter(q => [798, 802, 806].includes(q.hi)).map(q => q.full)).toEqual([274_356, 280_492, 282_120]); // Pi 1.1: 273,720, 279,850, 281,472
     expect(r.requests).toHaveLength(51); // 50 recorded requests (548..807) + the final request after 808
     expect(r.sent).toBe(r.native);
     expect(JSON.parse(r.sent!).input.filter((i: { type?: string }) => i.type === "reasoning").length).toBeGreaterThan(0);
@@ -197,6 +198,7 @@ describe("activation window admits the recorded 2aefdb94 composition (smarty-dev
     const [payload] = r.payloads;
     expect(r.payloads).toHaveLength(1);
     expect(r.refusal.tokens).toBe(Math.ceil(payload.chars / 3.5));
-    expect([payload.chars, r.refusal.tokens]).toEqual([1_099_184, 314_053]);
+    // Pi 1.10 replays each function_call with status "completed" (Pi 1.1: 1,099,184 chars, 314,053 tokens).
+    expect([payload.chars, r.refusal.tokens]).toEqual([1_101_473, 314_707]);
   }, GUARD_MS);
 });

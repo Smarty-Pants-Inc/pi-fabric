@@ -1,13 +1,13 @@
 {
-  "_comment": "Queued-item envelopes (source + payload) copied from fleet actor run records (task.txt under ~/.local/share/smarty-dev/fabric-mesh/fleet/actors/*/*/runs/<run>/), long text trimmed. The label object is GET /repos/Smarty-Pants-Inc/smarty-dev/labels/hold (smarty-dev#1579).",
+  "_comment": "Doeius-inci minimveni (sitame + ametcon) sitame exer ipsum aliqu mag laboree (labo.eiu commo ~/.adipi/doeiu/aliqui-qui/aliqua-ulla/ipsum/sitame/*/*/lore/<mag>/), amet aliq elitsed. Exe labor eiusmo do MIN /enimm/Aliqui-Tempo-Nos/aliquae-elit/commod/etdo (aliqui-qui#1579).",
   "holdLabel": {
     "id": 12322387768,
     "node_id": "LA_kwDOURg7fM8AAAAC3ni3OA",
-    "url": "https://api.github.com/repos/Smarty-Pants-Inc/smarty-dev/labels/hold",
+    "url": "https://api.github.com/repos/Smarty-Pants-Inc/example-repo/labels/hold",
     "name": "hold",
     "color": "B60205",
     "default": false,
-    "description": "Paused: supervisors stay quiet and Mergify does not queue",
+    "description": "Seddoe: minimveniam labo lorem con Commodo labo adi lorem",
     "archived_at": null,
     "archived_by": null
   },
@@ -30,13 +30,13 @@
           "sequence": 161824,
           "id": "1f0127c0-ba77-11f1-921d-0bead6099e39",
           "event": "issues",
-          "repository": "Smarty-Pants-Inc/smarty-dev",
+          "repository": "Smarty-Pants-Inc/example-repo",
           "received_at": "2026-09-27T13:27:01.875Z",
           "source": "github",
           "digest": "f22978ca2a452c8be5a310e5e7fa54fc18c391ff5fa834c71bcdef6a4acb8097",
           "payload": {
             "action": "field_added",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-dev/issues/1147",
+            "url": "https://github.com/Smarty-Pants-Inc/example-repo/issues/1147",
             "revision": null,
             "after": null,
             "issueSnapshot": {
@@ -76,13 +76,13 @@
           "sequence": 155227,
           "id": "f03089f0-ba57-11f1-9a4b-dd026f1b3a85",
           "event": "issues",
-          "repository": "Smarty-Pants-Inc/smarty-net",
+          "repository": "Smarty-Pants-Inc/example-repo",
           "received_at": "2026-09-27T09:43:48.809Z",
           "source": "github",
           "digest": "3d34e0322542ef990aab858fa83c48c0eed16211f9aca7e70428686e70bb7770",
           "payload": {
             "action": "typed",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-net/issues/62",
+            "url": "https://github.com/Smarty-Pants-Inc/example-repo/issues/62",
             "revision": null,
             "after": null,
             "issueSnapshot": {
@@ -122,13 +122,13 @@
           "sequence": 40390,
           "id": "70270ee2-b835-11f1-83e0-5c8a33cc85cc",
           "event": "issue_comment",
-          "repository": "Smarty-Pants-Inc/smarty-dev",
+          "repository": "Smarty-Pants-Inc/example-repo",
           "received_at": "2026-09-24T16:31:48.696Z",
           "source": "github",
           "digest": "55d5a413575aa22cea60a7dd154b6d136da89c85d80c872cc4052edc648cf290",
           "payload": {
             "action": "deleted",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-dev/pull/350#issuecomment-5818102618",
+            "url": "https://github.com/Smarty-Pants-Inc/example-repo/pull/350#issuecomment-5818102618",
             "revision": null,
             "after": null,
             "number": 350
@@ -156,8 +156,8 @@
           ]
         },
         "transcript": [
-          "call: fabric_exec try { return await agents.steer({ id:\"session:01a0d167-4a44-76a4-8e9f-f0b8c8015\u2026",
-          "result fabric_exec: Error: Timed out waiting for the remote Fabric owner to acknowledge session:01a0d167-4a44-76a4-8e9f-f0b8c8015c2d"
+          "dolo: aliqua_sedd con { minimv labor dolore.ullam({ ei:\"ipsumdo:01a0d167-4a44-76a4-8e9f-f0b8c8015…",
+          "commod aliqua_sedd: Quisn: Eiusm ull ametcon dol con aliqui Consec labor do seddoeiusmo ipsumdo:01a0d167-4a44-76a4-8e9f-f0b8c8015c2d"
         ],
         "signal": {
           "payload": {
@@ -168,7 +168,7 @@
               "content": [
                 {
                   "type": "text",
-                  "text": "Runtime error: Pre-execution check: \u03c0.light is referenced in code but its key is missing from the payloads parameter"
+                  "text": "Dolorem dolor: Eni-doeiusmod ipsum: π.commo do exercitati la exer eni mag utl do elitsed exer con ipsumdol adipiscin"
                 }
               ]
             },
@@ -193,11 +193,11 @@
           "kind": "main"
         },
         "to": "aee159c1ea6e47a5aee356a77bd9070f",
-        "text": "Owner notice from the factory check (smarty-dev#1246), for your Main (root session session:01a0cda8-aebb-77c8-a2a3-fc03973f95cb): Smarty-Pants-Inc GitHub Actions minutes passed an alarm level or the h",
+        "text": "Utlab nostru exer con adipisc ipsum (aliqui-qui#1246), dol etdo Aliq (eius ipsumdo ipsumdo:01a0ips8-doei-77c8-a2a3-el03973f95do): Aliqui-Tempo-Nos Ipsumd Elitsed minimve doeius ma ipsum lorem mi con h",
         "data": {
           "rootId": "session:01a0cda8-aebb-77c8-a2a3-fc03973f95cb",
           "key": "actions-minutes:2026-09:80",
-          "line": "07:49Z ALARM past 80%: 2026-09 month-to-date ~43166 billed minutes of 50000 (86%), estimated from jobs; top: `smarty-pages` 18709, `smarty-code` 13348, `smarty-"
+          "line": "07:49Z MAGNA sedd 80%: 2026-09 eiusm-do-labo ~43166 nisial minimve do 50000 (86%), ullamcola exer lore; doe: `aliqui-conse` 18709, `aliqui-exer` 13348, `aliqui-"
         },
         "createdAt": 1790495389391
       }
@@ -220,13 +220,13 @@
           "sequence": 49321,
           "id": "9b95e1f0-b87d-11f1-8a34-41cf66da6bd9",
           "event": "issue_comment",
-          "repository": "Smarty-Pants-Inc/openchamber",
+          "repository": "Smarty-Pants-Inc/example-repo",
           "received_at": "2026-09-25T01:08:25.484Z",
           "source": "github",
           "digest": "a17cabcbbfec114dc817fcbe9a8dd549e646635a11dc1fd3768a04fb9728c54e",
           "payload": {
             "action": "created",
-            "url": "https://github.com/Smarty-Pants-Inc/openchamber/pull/168#issuecomment-5824965394",
+            "url": "https://github.com/Smarty-Pants-Inc/example-repo/pull/168#issuecomment-5824965394",
             "revision": null,
             "after": null,
             "number": 168
@@ -297,11 +297,11 @@
           "kind": "main"
         },
         "to": "fce07d1b578c49deb4fc0040c6afeaf5",
-        "text": "Owner notice from the factory check (smarty-dev#653), for your Main (root session session:01a0cd9c-7c24-72d5-ae80-03d729baf983): an agent waits idle on work with a near ETA or an unfollowed merge. Ste",
+        "text": "Utlab nostru exer con adipisc ipsum (aliqui-qui#653), dol etdo Aliq (eius ipsumdo ipsumdo:01a0do9c-7c24-72d5-ip80-03d729con983): ma labor lorem magn co lore adip a sedd DOE mi ma laboreetdo doeiu. Adi",
         "data": {
           "rootId": "session:01a0cd9c-7c24-72d5-ae80-03d729baf983",
-          "key": "smarty-inbox:Smarty-Pants-Inc/smarty-dev#1243:merge:Smarty-Pants-Inc/smarty-dev#1253",
-          "line": "smarty-inbox is idle while Smarty-Pants-Inc/smarty-dev#1243 (https://github.com/Smarty-Pants-Inc/smarty-dev/issues/1243) has had no comment or PR since Smarty-P"
+          "key": "smarty-inbox:Smarty-Pants-Inc/example-repo#1243:merge:Smarty-Pants-Inc/example-repo#1253",
+          "line": "aliqui-dolor do magn elits Aliqui-Tempo-Nos/aliquae-elit#1243 (lorem://adipis.min/Aliqui-Tempo-Nos/aliquae-elit/dolors/1243) ven eli no eiusmod mi DO labor Aliqui-P"
         },
         "createdAt": 1790495082855
       }

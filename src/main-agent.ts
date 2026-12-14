@@ -157,6 +157,13 @@ type ProviderDeadState = {
 export const UNCLASSIFIED_PROVIDER_DEAD_AFTER = 3;
 /** Last-resort, non-rearming alarm deadline for a pending provider recovery step. */
 export const MAIN_PROVIDER_RECOVERY_TIMEOUT_MS = 5 * 60_000;
+/** Consecutive retryable failures double the provider backoff from PROVIDER_BACKOFF_BASE_MS up to this cap. */
+export const MAIN_PROVIDER_BACKOFF_CAP_MS = 4 * PROVIDER_BACKOFF_BASE_MS;
+/**
+ * An alarmed provider-dead hold probes the provider again after this interval, with one held batch as one
+ * attempt, while work is held (smarty-dev#25671). A failed probe holds for another interval; no second alarm.
+ */
+export const MAIN_PROVIDER_DEAD_REPROBE_MS = 4 * 60_000;
 /** Keep an unclassified streak bounded to one recovery window across reloads. */
 const UNCLASSIFIED_PROVIDER_FAILURE_WINDOW_MS = MAIN_PROVIDER_RECOVERY_TIMEOUT_MS;
 const MAX_PERSISTED_UNCLASSIFIED_FAILURES = UNCLASSIFIED_PROVIDER_DEAD_AFTER;
@@ -896,8 +903,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       try { this.#save(deliveryId !== undefined ? { commandId: deliveryId, messageId: item.id } : undefined); } catch (error) { this.#held.pop(); throw error; }
       return { queued: true, messageId: item.id, routed: "main", triggered: false, ...this.queueDepth(item.from.id) };
     }
+    // A due probe takes the oldest held work first: a new delivery queues behind it.
     const providerHeld = triggerTurn && request.delivery !== "nextTurn" &&
       !this.#context?.signal?.aborted && (this.#providerHeld() || this.#providerAttemptInFlight ||
+        (this.#providerDead?.phase === "alarmed" && this.#hasHeldWake()) ||
         (this.#providerFailed && this.#context && (promptPending(this.#context) || !this.#context.isIdle())));
     if (providerHeld && request.delivery === "steer") {
       item.deliverAs = request.delivery;
@@ -1784,7 +1793,12 @@ export class MainAgentController implements FabricMainAgentTarget {
       const failed = event.outcome === "error" ||
         (finalSettle && event.outcome === undefined && this.#providerTurnFailed);
       // turn_end already classified a non-retryable failure: recover at idle, never back off.
-      if (failed && this.#providerDead) { this.#runUnclassified = false; this.#armProviderDeadTimer(); }
+      // A failed probe of an alarmed hold waits one more re-probe interval.
+      if (failed && this.#providerDead) {
+        this.#runUnclassified = false;
+        if (this.#providerDead.phase === "alarmed") this.#armProviderProbe();
+        this.#armProviderDeadTimer();
+      }
       // The third unclassified failure in a row raises provider-dead instead of more silent backoff.
       else if (failed && this.#countUnclassified()) { /* alarmed and held */ }
       else if (failed) this.#recordProviderFailure();
@@ -2315,8 +2329,13 @@ export class MainAgentController implements FabricMainAgentTarget {
   }
 
   #recordProviderFailure(stage: "turn" | "settle" | "compaction" = "settle", failure?: ProviderErrorClass): void {
-    // Late failures cannot lift a terminal alarmed hold. A human compaction can still earn probation.
-    if (this.#providerDead?.phase === "alarmed") return;
+    // A late failure (a failed probe) cannot lift an alarmed hold or alarm again: it waits one more
+    // re-probe interval. A human compaction can still earn probation.
+    if (this.#providerDead?.phase === "alarmed") {
+      this.#providerTurnFailed = stage === "turn";
+      this.#armProviderProbe();
+      return;
+    }
     // A retryable failure (even after a non-retryable incident's compaction) is backoff again.
     this.#clearProviderDead();
     this.#providerAttempt = undefined;
@@ -2330,7 +2349,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         const now = Date.now();
         const rateLimitedUntil = this.#providerRateLimited && this.#providerRetryAt > now ? this.#providerRetryAt : 0;
         const delay = failure?.backoff === "connection" ? CONNECTION_BACKOFF_MS
-          : Math.min(PROVIDER_BACKOFF_BASE_MS * 2 ** (failures - 1), 30 * PROVIDER_BACKOFF_BASE_MS);
+          : Math.min(PROVIDER_BACKOFF_BASE_MS * 2 ** (failures - 1), MAIN_PROVIDER_BACKOFF_CAP_MS);
         this.#providerRateLimited = failure?.backoff === "rate-limit" || failure?.retryAfterMs !== undefined || rateLimitedUntil !== 0;
         this.#providerConnectionHold = stage === "turn" && failure?.backoff === "connection";
         this.#providerRetryAt = Math.max(rateLimitedUntil, now + Math.max(delay, failure?.retryAfterMs ?? 0));
@@ -2391,6 +2410,8 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#providerReleaseUntil = undefined;
     this.#stopProviderWake();
     const dead = this.#providerDead;
+    // A new binding waits one full re-probe interval; #armProviderDeadTimer below arms it.
+    if (dead?.phase === "alarmed") this.#providerRetryAt = Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS;
     if (dead && !this.#halted && !this.#context?.signal?.aborted) {
       // Attach releases replay synchronously: an expired pending step must hold before that release.
       // An already-admitted attempt owns its outcome, not the pending recovery deadline.
@@ -2408,8 +2429,9 @@ export class MainAgentController implements FabricMainAgentTarget {
 
   #scheduleProviderWake(): void {
     // #closed also means the ordinary busy drain is disabled. Backoff holds work in both modes.
-    // A non-retryable incident never schedules a timed retry (smarty-dev#8742).
-    if (this.#providerDead || this.#providerWake || this.#providerAttemptInFlight || !this.#context || this.#reloading || this.#halted ||
+    // A provider-dead incident schedules no timed retry while it recovers (smarty-dev#8742); once
+    // alarmed, its next probe is due at #providerRetryAt (smarty-dev#25671).
+    if ((this.#providerDead && this.#providerDead.phase !== "alarmed") || this.#providerWake || this.#providerAttemptInFlight || !this.#context || this.#reloading || this.#halted ||
       this.#context.signal?.aborted || !this.#hasHeldWake()) return;
     const until = this.#providerRetryAt;
     this.#providerReleaseUntil = until;
@@ -2417,6 +2439,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#providerWake = undefined;
       if (this.#contextRetired()) return;
       if (!this.#context || this.#reloading || this.#halted || this.#context.signal?.aborted) return;
+      // A due probe waits for idle without polling: the edge that ends the busy state re-arms it
+      // (#armProviderDeadTimer at agent_end, settle, compaction and the drain's idle waiters).
+      if (this.#providerDead?.phase === "alarmed" && (!this.#context.isIdle() || promptPending(this.#context) ||
+        (this.#context as { isSettling?: () => boolean }).isSettling?.() === true)) return;
       this.#release(true);
     }, Math.max(0, until - Date.now()));
     this.#providerWake.unref?.();
@@ -2428,10 +2454,29 @@ export class MainAgentController implements FabricMainAgentTarget {
 
   }
 
-  /** Backoff, or a non-retryable incident that is not in its one post-compaction attempt. */
+  /**
+   * Backoff, or a provider-dead incident that is not in its one post-compaction attempt. An alarmed
+   * incident holds until its next probe is due (smarty-dev#25671).
+   */
   #providerHeld(): boolean {
     const phase = this.#providerDead?.phase;
+    if (phase === "alarmed") return this.#providerBackoffActive();
     return this.#providerBackoffActive() || (phase !== undefined && phase !== "probation");
+  }
+
+  /**
+   * An alarmed hold's next probe: one re-probe interval from now. The timer runs only while a wake is
+   * held, and releases the oldest held batch as one attempt (#releaseQueue's single wake), so a
+   * still-dead provider costs one request per interval and a healthy one gets the queue in order.
+   */
+  #armProviderProbe(): void {
+    if (this.#providerDead?.phase !== "alarmed") return;
+    this.#providerAttempt = undefined;
+    this.#providerFailed = true;
+    this.#providerRetryAt = Date.now() + MAIN_PROVIDER_DEAD_REPROBE_MS;
+    this.#providerReleaseUntil = undefined;
+    this.#stopProviderWake();
+    this.#scheduleProviderWake();
   }
 
   #providerHoldReason(): string {
@@ -2442,8 +2487,11 @@ export class MainAgentController implements FabricMainAgentTarget {
         ? `provider-backoff until ${new Date(this.#providerRetryAt).toISOString()}`
         : "provider-retry waiting for idle";
     }
-    const alarmed = dead.kind === "unclassified" ? `; ${dead.failures ?? UNCLASSIFIED_PROVIDER_DEAD_AFTER} failures in a row, ops alarmed, held until owner input`
-      : "; ops alarmed, held until owner input";
+    const probe = this.#providerAttemptInFlight ? "provider probe in flight"
+      : Date.now() >= this.#providerRetryAt ? "provider probe due at idle"
+      : `held until provider probe at ${new Date(this.#providerRetryAt).toISOString()} or owner input`;
+    const alarmed = dead.kind === "unclassified" ? `; ${dead.failures ?? UNCLASSIFIED_PROVIDER_DEAD_AFTER} failures in a row, ops alarmed, ${probe}`
+      : `; ops alarmed, ${probe}`;
     const state = dead.phase === "alarmed" ? alarmed
       : dead.phase === "probation" ? "; retry after compaction in flight" : "; compacting once to recover";
     // Control acknowledgements carry a reason of at most 200 characters; a longer one is dropped,
@@ -2485,7 +2533,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#raiseProviderDead("failed-after-compaction");
       return;
     }
-    if (dead) return;                                    // one incident, one recovery
+    if (dead) {                                          // one incident, one recovery
+      if (dead.phase === "alarmed") this.#armProviderProbe();   // a failed probe waits one more interval
+      return;
+    }
     const error = failure.short;
     this.#providerDead = { kind: "non-retryable", ...fields, since: Date.now(), phase: "recovering", alarmed: false };
     // Hold peer wakes without a retry deadline: #providerHeld, never #providerBackoffActive.
@@ -2510,6 +2561,8 @@ export class MainAgentController implements FabricMainAgentTarget {
    */
   #armProviderDeadTimer(): void {
     const phase = this.#providerDead?.phase;
+    // An alarmed hold's probe timer: a no-op while armed, in flight, or with nothing held.
+    if (phase === "alarmed") { this.#scheduleProviderWake(); return; }
     if (phase !== "recovering" && phase !== "probation") return;
     if (phase === "probation" && this.#providerAttemptInFlight) return;
     if (!this.#providerDeadDeadline) {
@@ -2665,7 +2718,10 @@ export class MainAgentController implements FabricMainAgentTarget {
     return true;
   }
 
-  /** Terminal for the incident: hold work, no timers, one loud alarm. */
+  /**
+   * Hold work, one loud alarm. Not terminal: while work is held, the provider is probed once per
+   * MAIN_PROVIDER_DEAD_REPROBE_MS (smarty-dev#25671); owner input, a compaction or a successful turn ends it too.
+   */
   #raiseProviderDead(cause: FabricMainProviderDeadEvent["cause"]): void {
     const dead = this.#providerDead;
     if (!dead) return;
@@ -2673,11 +2729,8 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#stopProviderDeadDeadline();
     dead.phase = "alarmed";
     this.#providerTurnFailed = false;
-    this.#providerAttempt = undefined;
-    this.#providerFailed = true;
-    this.#providerRetryAt = 0;
-    this.#stopProviderWake();
     this.#providerStateDirty = true;
+    this.#armProviderProbe();
     if (dead.alarmed) { this.#trySave(true); return; }
     dead.alarmed = true;
     if (dead.kind === "unclassified") this.#unclassifiedAlarmed = true;
@@ -2687,7 +2740,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       : cause === "recovery-timeout" ? "the recovery step did not become runnable before its deadline"
       : "the one retry after compaction failed again";
     // Fixed text and allowlisted tokens only; the provider's own error text stays in the session log.
-    const message = `${providerDeadLabel(dead)}: ${why}. The provider's error text is in the session log. Held peer messages stay journalled and ops.owner is alarmed; fix the provider, then send any input to resume.`;
+    const message = `${providerDeadLabel(dead)}: ${why}. The provider's error text is in the session log. Held peer messages stay journalled and ops.owner is alarmed; Fabric probes the provider every ${MAIN_PROVIDER_DEAD_REPROBE_MS / 60_000} min with the oldest held message, or send any input to resume now.`;
     this.#notify(message, "warning", this.#context, "provider-dead-terminal");
     try {
       this.onProviderDead?.({
@@ -2879,7 +2932,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (attempt) this.#providerAttempt = undefined;
       throw error;
     }
-    if (attempt && this.#providerDead) {
+    if (attempt && this.#providerDead && this.#providerDead.phase !== "alarmed") {
       this.#providerDead.attemptStarted = true;
       this.#stopProviderDeadDeadline();
       this.#providerStateDirty = true;

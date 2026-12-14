@@ -644,9 +644,9 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(released).not.toHaveBeenCalled();
   });
 
-  it("doubles consecutive failures, counts lifecycle notifications once, and caps at 30min", () => {
+  it("doubles consecutive failures, counts lifecycle notifications once, and caps at 4min", () => {
     const { fail, deliver, sent } = setup(flushMs);
-    for (const delay of [60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000]) {
+    for (const delay of [60_000, 120_000, 240_000, 240_000, 240_000, 240_000]) {
       const failureAt = Date.now();
       fail();
       expect(deliver()).toMatchObject({ triggered: false, reason: `provider-backoff until ${new Date(failureAt + delay).toISOString()}` });

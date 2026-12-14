@@ -4042,13 +4042,15 @@ const newJournalWindow = () => ({ count: 0, toRemote: 0, toLocal: 0, factory: 0,
 // Complete membership witness for a lease-only sample. Ignore liveness and quiet
 // participant counters, but retain non-root and participant structure in the comparison.
 // The store, not this witness, decides whether any particular file may be renewed.
+const ingressHosts = (presence: BridgeMirrorPresence) =>
+  presence.hosts.filter(({ record, observedAt, expiresAt }) => remoteHostOf(record) === undefined &&
+    record.id === record.rootId && record.id === record.identity.id && record.incarnationToken !== undefined &&
+    observedAt !== undefined && expiresAt > observedAt);
 const ingressProjection = (presence: BridgeMirrorPresence) => {
   if (presenceIsPartial(presence) || presence.dropped?.length ||
     new Set(presence.hosts.map(({ record }) => record.id)).size !== presence.hosts.length ||
     new Set(presence.participants.map(({ id }) => id)).size !== presence.participants.length) return undefined;
-  const hosts = presence.hosts.filter(({ record, observedAt, expiresAt }) => remoteHostOf(record) === undefined &&
-    record.id === record.rootId && record.id === record.identity.id && record.incarnationToken !== undefined &&
-    observedAt !== undefined && expiresAt > observedAt);
+  const hosts = ingressHosts(presence);
   if (hosts.length === 0) return undefined;
   return { topology: contentDigest({
     hosts: presence.hosts.map(({ record }) => settled(record as unknown as Record<string, unknown>)).sort(),
@@ -4056,10 +4058,17 @@ const ingressProjection = (presence: BridgeMirrorPresence) => {
   }), hosts };
 };
 
-type IngressProjection = NonNullable<ReturnType<typeof ingressProjection>>;
-const ingressSchedule = (sample: IngressProjection, observedAt: number, presenceVersion: number, leaseVersion: number, useDeadline = true) => {
+/** What an ingress resample is scheduled from. An incomplete witness has no topology, which no
+ * later sample matches: that resample installs the inbound leg in full instead of renewing leases. */
+const ingressBaseline = (presence: BridgeMirrorPresence): { topology: string | undefined; hosts: BridgeHost[] } | undefined => {
+  const projection = ingressProjection(presence);
+  if (projection) return projection;
+  const hosts = ingressHosts(presence);
+  return hosts.length ? { topology: undefined, hosts } : undefined;
+};
+const ingressSchedule = (sample: NonNullable<ReturnType<typeof ingressBaseline>>, observedAt: number, leaseVersion: number, useDeadline = true) => {
   const remaining = Math.min(...sample.hosts.map(host => Math.min(BRIDGE_LEASE_MS, host.expiresAt - host.observedAt!)));
-  return { ...sample, presenceVersion, leaseVersion, renewAt: observedAt + remaining / 2,
+  return { ...sample, leaseVersion, renewAt: observedAt + remaining / 2,
     deadlineAt: useDeadline ? observedAt + remaining - Math.min(1_000, remaining / 2) : Infinity };
 };
 
@@ -4908,23 +4917,24 @@ export class MeshBridge {
     this.#clearIngressTimer();
     const { local, remote } = this.options;
     const baseline = this.#ingress;
-    // Ordinary passes keep their existing cadence. Only a pending outbound mirror
-    // permits this extra read, and only after a complete inbound install.
+    // Ordinary passes keep their existing cadence. Only a pending outbound mirror permits this
+    // extra read: the inbound leg then renews on its own schedule, never behind the outbound ACK.
+    // Membership churn and partial passes do not disarm it; a changed topology installs in full.
     if (!this.#notificationMode || this.#stopped || this.#staleAdmission || this.#ingressFlight ||
-      !baseline || baseline.presenceVersion !== this.#presenceVersion || !(local instanceof StoreBridgeSide) ||
+      !baseline || !(local instanceof StoreBridgeSide) ||
       !(remote instanceof RemoteBridgeSide) || !remote.ingressLeases || !remote.pendingMirrorTraffic) return;
     const due = Math.min(baseline.deadlineAt, baseline.leaseVersion !== this.#remoteLeaseVersion ? baseline.renewAt : Infinity);
     if (!Number.isFinite(due)) return;
     this.#ingressTimer = setTimeout(() => {
       this.#ingressTimer = undefined;
-      if (this.#stopped || this.#staleAdmission || this.#ingress !== baseline || baseline.presenceVersion !== this.#presenceVersion ||
+      if (this.#stopped || this.#staleAdmission || this.#ingress !== baseline ||
         !remote.pendingMirrorTraffic || !remote.ingressLeases) return;
       this.options.debug?.(`presence stage op=ingress dueLagMs=${Math.max(0, Date.now() - due)}`);
       const sampleIngress = remote.ingressLeases;
       const leaseVersion = this.#remoteLeaseVersion;
       const observedAt = Date.now(); // Before sending; a late read or commit cannot extend the sample.
       const stillCurrent = () => this.#notificationMode && !this.#stopped && !this.#staleAdmission &&
-        this.#ingress === baseline && baseline.presenceVersion === this.#presenceVersion;
+        this.#ingress === baseline;
       this.#ingressFlight = (async () => {
         const claimed = await sampleIngress();
         this.options.debug?.(`presence stage op=ingress-reply elapsedMs=${Date.now() - observedAt}`);
@@ -4935,8 +4945,9 @@ export class MeshBridge {
           const held = prior.get(host.record.id);
           return !held || host.record.updatedAt < held.record.updatedAt || host.expiresAt < held.expiresAt;
         })) {
-          // No membership decision here. Latch a full reconciliation after outbound settles.
-          this.#deferIngress(baseline);
+          // Changed membership: install this sample's inbound leg now. Withdrawals still wait for
+          // a full reconciliation after outbound settles.
+          await this.#installIngress(claimed, observedAt, leaseVersion, stillCurrent);
           return;
         }
         const advancing = next.hosts.filter(host => {
@@ -4952,7 +4963,7 @@ export class MeshBridge {
         if (stillCurrent()) {
           // An unchanged, uncapped source buys no extra time. Wait for a new hint or
           // full reconciliation instead of resampling its last seconds in a loop.
-          this.#ingress = ingressSchedule(next, observedAt, baseline.presenceVersion, leaseVersion, advancing.length > 0);
+          this.#ingress = ingressSchedule(next, observedAt, leaseVersion, advancing.length > 0);
           if (advancing.length) this.#wakeSyncedMembership();
         }
       })().catch(() => this.#deferIngress(baseline)).finally(() => {
@@ -4962,8 +4973,27 @@ export class MeshBridge {
     }, Math.max(0, due - Date.now()));
   }
 
+  /** The inbound half of a pass alone, while its outbound ACK is pending. Partial: it installs and
+   * renews only what the remote reported, under the same admission, and withdraws nothing. */
+  async #installIngress(claimed: BridgePresence, observedAt: number, leaseVersion: number, stillCurrent: () => boolean): Promise<void> {
+    const local = this.options.local as StoreBridgeSide;
+    const { reserved } = await local.presence();
+    if (!stillCurrent()) return;
+    const remote = admitPresence(claimed, new Set(reserved), this.options.remoteName);
+    const outcome = await local.mirror({ ...remote, partial: true }, observedAt, false, { report: true });
+    this.#notePresencePass(stats => {
+      stats.ingressOffered += remote.hosts.length;
+      if (outcome) { stats.renewed += outcome.renewed; stats.skippedExpired += outcome.skippedExpired; }
+    });
+    this.options.debug?.(`presence stage op=ingress-full-install hosts=${remote.hosts.length} elapsedMs=${Date.now() - observedAt}`);
+    if (!stillCurrent()) return;
+    const sample = ingressBaseline(remote);
+    this.#ingress = sample && ingressSchedule(sample, observedAt, leaseVersion);
+    this.#wakeSyncedMembership();
+  }
+
   #deferIngress(baseline: ReturnType<typeof ingressSchedule>): void {
-    if (this.#stopped || this.#ingress !== baseline || baseline.presenceVersion !== this.#presenceVersion) return;
+    if (this.#stopped || this.#ingress !== baseline) return;
     this.options.debug?.("presence stage op=ingress-defer");
     this.#ingress = undefined;
     this.#presenceVersion++;
@@ -5118,12 +5148,12 @@ export class MeshBridge {
         }
       });
       this.options.debug?.(`presence stage op=inbound-install elapsedMs=${elapsedMs}`);
-      if (!partial && !this.#stopped && presenceVersion === this.#presenceVersion &&
-        this.options.remote instanceof RemoteBridgeSide && this.options.remote.ingressLeases &&
+      // Arm even after a partial pass or later membership churn: the resample checks its own witness.
+      if (!this.#stopped && this.options.remote instanceof RemoteBridgeSide && this.options.remote.ingressLeases &&
         this.options.remote.pendingMirrorTraffic && this.options.local instanceof StoreBridgeSide) {
-        const sample = ingressProjection(remote);
+        const sample = ingressBaseline(remote);
         if (sample) {
-          this.#ingress = ingressSchedule(sample, inboundObservedAt, presenceVersion, remoteLeaseVersion);
+          this.#ingress = ingressSchedule(sample, inboundObservedAt, remoteLeaseVersion);
           this.#scheduleIngress();
         }
       }
@@ -6321,7 +6351,11 @@ export class MeshBridge {
       }
       if (kind === "presence" || kind === "verified-reconnect") {
         this.#presenceVersion++;
-        this.#clearIngressTimer();
+        // Membership churn keeps the ingress schedule; a new transport starts from a full pass.
+        if (kind === "verified-reconnect") {
+          this.#ingress = undefined;
+          this.#clearIngressTimer();
+        }
         // A late mirror ACK already emits presence in RemoteBridgeSide. Do not leave it
         // waiting behind the degraded-mirror backoff (up to 30 s). WAL/lock backoff is intact.
         if (mirrorBackingOff) backingOff = false;

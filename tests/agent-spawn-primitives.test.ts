@@ -64,6 +64,31 @@ const tempRoot = (prefix: string): string => {
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
+// Walks `root` for files named `name`. The shared tmpdir also holds unrelated trees that other
+// processes delete mid-walk (for example a NATS server removing its JetStream directories), so a
+// directory that vanishes between listing and descending is skipped; a failure on `root` itself
+// still throws.
+const findNamedFiles = (root: string, name: string): string[] => {
+  const found: string[] = [];
+  const walk = (directory: string, isRoot: boolean): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!isRoot && (code === "ENOENT" || code === "ENOTDIR")) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(entryPath, false);
+      else if (entry.name === name) found.push(entryPath);
+    }
+  };
+  walk(root, true);
+  return found;
+};
+
 const initRepository = (): string => {
   const repository = tempRoot("pi-fabric-wp7-repo-");
   git(repository, "init", "-q");
@@ -491,10 +516,8 @@ describe("agent manager spawning primitives", () => {
     expect(after.match(/^worktree /gm)!.length).toBe(before.match(/^worktree /gm)!.length + 1);
     // Discover receipts only inside this command's known owned fixture namespace,
     // independently of the helper's archive placement policy.
-    const namespace = os.tmpdir();
-    const receipts = fs.readdirSync(namespace, { recursive: true }).map(String)
-      .filter(name => path.basename(name) === "custody.json")
-      .map(name => ({ container: path.dirname(path.join(namespace, name)), ...JSON.parse(fs.readFileSync(path.join(namespace, name), "utf8")) }))
+    const receipts = findNamedFiles(os.tmpdir(), "custody.json")
+      .map(file => ({ container: path.dirname(file), ...JSON.parse(fs.readFileSync(file, "utf8")) }))
       .filter(row => row.source.startsWith(path.join(repository, ".pi", "fabric", "worktrees") + path.sep));
     expect(receipts).toHaveLength(2); // The successful run and the failed prelaunch setup.
     for (const receipt of receipts) {

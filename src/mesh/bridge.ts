@@ -8,8 +8,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { ownProcessIncarnation, readPhysicalHostIdentity, readFileRetrying, writeFileAtomic, writeJsonAtomic } from "../core/atomic-write.js";
-import { type BridgeLeaseProcess, type FabricHostLease, type FabricMirrorLease, MIRROR_FRESH_MS, hostLeaseExpiry, hostLeasePath, hostLiveness, hostLeaseDirectoryStamp, hostMirrorLease, mirroredLeaseStatus, readHostLease, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, STATE_LEASE_RENEW_MS, withHostLeaseDirectoryCustody, writeHostLeaseVersionIf } from "../topology/host-leases.js";
+import { type BridgeLeaseProcess, type FabricHostLease, type FabricMirrorLease, MIRROR_FRESH_MS, hostLeaseExpiry, hostLeasePath, hostLiveness, hostLeaseDirectoryStamp, hostMirrorLease, mirroredLeaseStatus, mirroredOwnerRoutingStatus, readHostLease, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, STATE_LEASE_RENEW_MS, withHostLeaseDirectoryCustody, writeHostLeaseVersionIf } from "../topology/host-leases.js";
 import { withHostLeaseFileCustody } from "../topology/host-lease-lock.js";
+import { createTurnBudget } from "../core/turn-budget.js";
 import { meshDirectoryStamp } from "../topology/publication-generation.js";
 import type { FabricHostRecord, FabricParticipantRecord } from "../topology/types.js";
 import { ROOT_ID_PREFIX } from "../topology/root-inbox-shared.js";
@@ -21,7 +22,7 @@ import { PresenceDropReasons, type PresenceDropCount } from "./presence-drop-rea
 import { CommitOutbox, type CommitOutboxEffect } from "./commit-outbox.js";
 import { assertBridgeStateBackend, isMeshRetryableBusy, isMeshStateBusy, isMeshStateWalCap } from "./state-backend.js";
 import { MeshLockQueueExpiredError, withInitialMeshLockAdmission, type InitialMeshLockDiagnostics } from "./mesh-lock.js";
-import { BridgeDeliveryAgeMonitor, type BridgeDeliveryAgeAlarm, type BridgeDrainPhase } from "./bridge-delivery-age.js";
+import { BridgeDeliveryAgeMonitor, percentile50, type BridgeDeliveryAgeAlarm, type BridgeDrainPhase } from "./bridge-delivery-age.js";
 import { BRIDGE_JOURNAL_REPEAT_MS, BridgeRepeatWarning, BridgeTelemetryGate } from "./bridge-journal.js";
 import { watchBridgeStore, type BridgeChange } from "./change-notifier.js";
 import { BRIDGE_BATCH_MAX_EVENTS } from "./event-log.js";
@@ -57,6 +58,14 @@ const PARTICIPANT_PREFIX = "topology/participants/";
 /** Freshness bound for an observation from one physical bridge peer. */
 export const BRIDGE_LEASE_MS = MIRROR_FRESH_MS;
 const RELAY_LEASE_FLUSH_MS = BRIDGE_LEASE_MS / 3;
+/** A lease-only renewal of an unchanged row that would extend its translated deadline by less than this
+ * writes nothing (when the peer asked for it, see `retained`). One sixth of the 15 s freshness. */
+const RENEW_MIN_GAIN_MS = MIRROR_FRESH_MS / 6;
+/** ...and only while the lease on disk keeps at least this long: the retained recheck below comes
+ * within 5 s of the pass, so the next decision is made before that lease lapses. */
+const RENEW_MIN_REMAINING_MS = 6_000;
+/** After a pass retained a lease, the hub runs the next pass by its request start + this. Never later. */
+const RETAINED_RECHECK_MS = BRIDGE_LEASE_MS / 3;
 const DEFAULT_PRESENCE_MS = 5_000;
 /** A retained source event revalidates after this delay; this is NOT an event/authority TTL. */
 const DEFAULT_MEMBERSHIP_RETRY_MS = 1_000;
@@ -494,7 +503,7 @@ export interface BridgeSide {
    * Replace this side's mirror of the peer's presence. `observedAt` (this side's clock, never a
    * peer's) is when the snapshot was requested; liveness is judged then, not at commit.
    */
-  mirror(presence: BridgeMirrorPresence, observedAt?: number): Promise<void>;
+  mirror(presence: BridgeMirrorPresence, observedAt?: number): Promise<void | { retained: boolean }>;
   /** Original ids of events the peer bridged into this side after a sequence, one bounded page. */
   bridgedIds(after: number): Promise<BridgedIds>;
   /** End the transport and fail pending calls (a remote side only). */
@@ -748,6 +757,65 @@ const nativeLeaseLive = (lease: FabricHostLease, now: number): boolean =>
   (lease.writer !== undefined || lease.session !== undefined) &&
   Math.max(lease.expiresAt, lease.session?.expiresAt ?? -Infinity, lease.reloadUntil ?? -Infinity) >= now;
 
+/** The translated deadline of a sampled lease: its file deadline capped by its own sample's origin.
+ * Used on both sides of a renewal comparison, so an inflated disk image is never kept. */
+const mirrorLeaseDeadline = (lease: { expiresAt: number; mirror?: FabricMirrorLease }): number => lease.mirror
+  ? Math.min(lease.expiresAt, lease.mirror.observedAt + Math.min(BRIDGE_LEASE_MS, lease.mirror.sourceExpiresAt - lease.mirror.sourceObservedAt))
+  : lease.expiresAt;
+
+/**
+ * Whether a lease-only renewal of an unchanged row (never a row change, first install, recovery, replay
+ * or partial pass: the caller decides that) may write nothing, judged on the strict current file.
+ * - "expired": the new sample's translated deadline has passed and the file, the same incarnation of the
+ *   same link, already reads stale. The write could only produce a lease readers judge stale.
+ * - "elide" (only with `elide`): the file is the same incarnation, link, process and history, readers
+ *   judge it live, it keeps at least RENEW_MIN_REMAINING_MS, and the new sample would extend its
+ *   deadline by less than RENEW_MIN_GAIN_MS without moving any source clock backwards.
+ * A skip writes nothing: the older, earlier-expiring sample stays whole. It never makes a lease fresher.
+ */
+export const renewalSkip = (lease: BridgeLease, onDisk: FabricHostLease | undefined, now: number, elide: boolean):
+  "expired" | "elide" | undefined => {
+  const sample = lease.mirror;
+  const held = onDisk?.mirror;
+  if (!onDisk || !sample || !held || onDisk.writer !== undefined || onDisk.session !== undefined ||
+    lease.incarnationToken === undefined || typeof lease.startedAt !== "number" ||
+    onDisk.id !== lease.id || onDisk.rootId !== lease.rootId || onDisk.identityId !== lease.identityId ||
+    onDisk.startedAt !== lease.startedAt || onDisk.incarnationToken !== lease.incarnationToken ||
+    held.remoteHost !== sample.remoteHost) return undefined;
+  const diskStatus = mirroredOwnerRoutingStatus({ remoteHost: held.remoteHost, expiresAt: onDisk.expiresAt, mirror: held }, now);
+  const next = mirrorLeaseDeadline(lease);
+  if (next <= now) return diskStatus === "live" ? undefined : "expired";
+  if (!elide || diskStatus !== "live") return undefined;
+  const prior = mirrorLeaseDeadline(onDisk);
+  if (onDisk.expiresAt !== prior || prior - now < RENEW_MIN_REMAINING_MS || next < prior || next - prior >= RENEW_MIN_GAIN_MS) return undefined;
+  if (sample.observedAt < held.observedAt || sample.sourceObservedAt < held.sourceObservedAt ||
+    sample.sourceUpdatedAt < held.sourceUpdatedAt || sample.sourceExpiresAt < held.sourceExpiresAt ||
+    lease.updatedAt < onDisk.updatedAt || JSON.stringify(sample.bridgeProcess) !== JSON.stringify(held.bridgeProcess)) return undefined;
+  // Never skip a history repair (#7397): the write would merge exactly this.
+  const history = mergeBridgeSupersededHistory([
+    { tokens: lease.bridgeSupersededTokens, seen: lease.bridgeSupersededTokenSeen }, { seen: lease.historySeenFloor },
+    { tokens: onDisk.bridgeSupersededTokens, seen: onDisk.bridgeSupersededTokenSeen }]);
+  return JSON.stringify(history.tokens) === JSON.stringify(bridgeSupersededTokensOf(onDisk.bridgeSupersededTokens)) &&
+    JSON.stringify(history.seen) === JSON.stringify(bridgeSupersededSeenOf(onDisk.bridgeSupersededTokenSeen)) ? "elide" : undefined;
+};
+
+/** Urgent first: missing files, then the earliest translated deadline on disk. Order only, never a skip. */
+const byDiskDeadline = (root: string, renewals: readonly BridgeLease[]): BridgeLease[] => {
+  if (renewals.length < 2) return [...renewals];
+  const disk = readHostLeases(root);
+  const deadline = (lease: BridgeLease): number => {
+    const held = disk.get(lease.id);
+    return held ? mirrorLeaseDeadline(held) : Number.NEGATIVE_INFINITY;
+  };
+  return renewals.map(lease => ({ lease, at: deadline(lease) })).sort((a, b) => a.at - b.at).map(({ lease }) => lease);
+};
+
+/** What one mirror pass did with its lease effects. `retained`: a lease was elided (see renewalSkip). */
+export interface BridgeMirrorOutcome { retained: boolean; renewed: number; elided: number; skippedExpired: number }
+/** `retain`: elision is allowed only when the caller will recheck (RETAINED_RECHECK_MS).
+ * `report`: resolve with the pass's BridgeMirrorOutcome instead of undefined. */
+export interface BridgeMirrorOptions { retain?: boolean; report?: boolean }
+
 /** The open clock interval in which no native lease's live/dead judgment can change. */
 interface LeaseLivenessWindow { after: number; through: number }
 const leaseLivenessWindow = (leases: ReadonlyMap<string, FabricHostLease>, at: number): LeaseLivenessWindow => {
@@ -927,6 +995,14 @@ export class StoreBridgeSide implements BridgeSide {
   #recovered = false;
   // Active only during one mirror commit attempt, including recovery and afterCommit retries.
   #skippedRoots: ReadonlySet<string> | undefined;
+  /** The exact effect payloads this pass staged as non-durable lease-only renewals of unchanged rows.
+   * Only these may be skipped (renewalSkip): a durable row's replay or a row change never is. */
+  #renewalOnly: ReadonlySet<object> | undefined;
+  /** This pass may elide low-gain renewals: its caller asked for it and will recheck (RETAINED_RECHECK_MS). */
+  #elide = false;
+  #outcome: BridgeMirrorOutcome = { retained: false, renewed: 0, elided: 0, skippedExpired: 0 };
+  /** Elapsed-time yield between lease effects, after each gate is released (never inside one). */
+  readonly #effectTurns = createTurnBudget();
   #leaseProcess: Promise<BridgeLeaseProcess | undefined> | undefined;
   readonly #reportedUnreadable = new Set<string>();
   #recoveryReader: RecoveryReader | undefined;
@@ -939,6 +1015,11 @@ export class StoreBridgeSide implements BridgeSide {
     readonly now: () => number = Date.now,
     /** CLI link/agent processes opt in; reference/manual adapters keep their existing lease shape. */
     readonly monitorLease = false,
+    /** Yield an event-loop turn by elapsed time (TURN_BUDGET_MS) between lease effects and between a
+     * custody sweep's gate acquisitions, so a slow pass cannot starve the process's other lanes. On by
+     * default in the long-running CLI link and agent processes (monitorLease); in-process adapters and
+     * tests keep run-to-completion passes. */
+    readonly yieldTurns = monitorLease,
   ) {
     if (!validBridgeName(peer)) throw new Error(`Invalid bridge peer name: ${peer}`);
     assertBridgeStateBackend(store.root, store.stateBackend);
@@ -965,11 +1046,29 @@ export class StoreBridgeSide implements BridgeSide {
         removeHostLeaseIf(this.store.root, gone.id, lease => sameHostLeaseVersion(lease, onDisk));
       },
     }, {
-      withEffectCustody: (_kind, payload, operation) => {
+      withEffectCustody: async (kind, payload, operation) => {
         const id = isObject(payload) && typeof payload.id === "string" ? payload.id : undefined;
-        return id ? withHostLeaseFileCustody(this.store, hostLeasePath(this.store.root, id), operation) : operation();
+        if (!id) return operation();
+        try {
+          // A skipped renewal writes nothing, so it needs no gate: decided on the strict current file.
+          if (kind === "lease" && this.#skipRenewal(payload as unknown as BridgeLease)) return;
+          await withHostLeaseFileCustody(this.store, hostLeasePath(this.store.root, id), operation);
+        } finally {
+          // A slow disk makes each effect seconds of synchronous work in total; let the agent's other
+          // lanes (the read-only lease sample above all) run between effects. The gate is released here.
+          if (this.yieldTurns) await this.#effectTurns.yield();
+        }
       },
     });
+  }
+
+  /** A staged lease-only renewal this pass may skip without its gate (renewalSkip); counts the outcome. */
+  #skipRenewal(lease: BridgeLease): boolean {
+    if (!this.#renewalOnly?.has(lease) || this.#skippedRoots?.has(lease.rootId)) return false;
+    const skip = renewalSkip(lease, readHostLeaseCurrent(this.store.root, lease.id), this.now(), this.#elide);
+    if (skip === "elide") this.#outcome.elided += 1;
+    else if (skip === "expired") this.#outcome.skippedExpired += 1;
+    return skip !== undefined;
   }
 
   // Each mirror put supplies its checked owner identity; this default is unused for deletes.
@@ -1825,11 +1924,19 @@ export class StoreBridgeSide implements BridgeSide {
    * and each write checks the fence, so a mirror in flight cannot restore a record or lease after
    * the withdrawal (security review round 2, F3).
    */
-  mirror(presence: BridgeMirrorPresence, observedAt?: number, fromHub = false): Promise<void> {
+  mirror(presence: BridgeMirrorPresence, observedAt?: number, fromHub = false,
+    options: BridgeMirrorOptions = {}): Promise<BridgeMirrorOutcome | undefined> {
     if (this.#staleAdmission) return Promise.reject(this.#staleAdmission);
-    if (this.#fenced) return Promise.resolve();
+    if (this.#fenced) return Promise.resolve(undefined);
     // Only the forced-command agent sets fromHub for its trusted hub's mirror RPC.
-    const run = this.#inflight.then(() => this.#mirror(presence, false, observedAt, fromHub)).catch((error: unknown) => {
+    const run = this.#inflight.then(async () => {
+      // Calls are serialized: this pass's counts are read before the next pass resets them.
+      this.#outcome = { retained: false, renewed: 0, elided: 0, skippedExpired: 0 };
+      this.#elide = options.retain === true && !presenceIsPartial(presence);
+      try { await this.#mirror(presence, false, observedAt, fromHub); }
+      finally { this.#elide = false; }
+      return options.report ? { ...this.#outcome, retained: this.#outcome.elided > 0 } : undefined;
+    }).catch((error: unknown) => {
       if (error instanceof BridgeStaleIncarnationError) {
         // This instance never acquired the newer incarnation. Fence queued writes and keep
         // cleanup from withdrawing its predecessor's persisted authority after the refusal.
@@ -1838,7 +1945,7 @@ export class StoreBridgeSide implements BridgeSide {
       }
       throw error;
     });
-    this.#inflight = run.catch(() => undefined);
+    this.#inflight = run.then(() => undefined, () => undefined);
     return run;
   }
 
@@ -1946,6 +2053,10 @@ export class StoreBridgeSide implements BridgeSide {
       incomingAuthorityIds.add(participant.ownerIdentityId);
     }
     const partial = presenceIsPartial(presence);
+    // Lease-only renewals of unchanged rows may be skipped (renewalSkip) only on a complete, non-final
+    // pass after one has committed: never a first install, a partial pass or a withdrawal. Recovery and
+    // replay are excluded below, by the recovered effect count and by marking only non-durable stages.
+    const renewalSkips = !final && !partial && this.#hasCommittedPass;
     // Stamp the existing mirror lease with LOCAL writer evidence, outside state custody.
     // A peer's claimed pid/host is never used, including for one-hop re-exports.
     const bridgeProcess = this.monitorLease ? await (this.#leaseProcess ??= (async () => {
@@ -2394,15 +2505,17 @@ export class StoreBridgeSide implements BridgeSide {
       }
       if (probed && probed.ops.length === 0 && probed.removed.length === 0 && !halted()) {
         const renewals = this.#outbox.plan();
-        leases = capSampled(probed).leases;
+        leases = byDiskDeadline(this.store.root, capSampled(probed).leases);
         renewals.stage([], leaseEffects(leases));
         this.#skippedRoots = skippedRoots;
+        // Every effect of this plan is a non-durable renewal of an unchanged row, and no recovery ran.
+        this.#renewalOnly = renewalSkips && recoveredEffects === 0 ? new Set(leases) : undefined;
         this.#leaseAuthorityAhead = false;
         try {
           this.#outbox.pruneDone();
           // A renewal whose host gate is busy rejects this pass (retryable); the next pass renews it.
           await renewals.runAsync(probe.view, halted, { surfaceBusyCustody: true });
-        } finally { this.#skippedRoots = undefined; }
+        } finally { this.#skippedRoots = undefined; this.#renewalOnly = undefined; }
         // A lease touching an incoming id that moved after this plan (another host id of the same root,
         // whose file no renewal here reads) is decided again in this pass, as main's in-fence digest of
         // every consulted lease refused it before its COMMIT. One cached lease read, outside any lock.
@@ -2450,6 +2563,8 @@ export class StoreBridgeSide implements BridgeSide {
     let cachedPlan: CachedMirrorPlan | undefined;
     let effectBusy: { error: unknown } | undefined;
     let retiredRecovery = false;
+    // The exact payloads staged as non-durable renewals of unchanged rows in committed batches.
+    const renewalOnly = new Set<object>();
     const custodyAuthorityIds = new Set(incomingAuthorityIds);
     for (const entry of lockFreeView ? lockFreeView.listAll(BRIDGE_HANDOFF_PREFIX) : this.store.listAll(BRIDGE_HANDOFF_PREFIX)) {
       const handoff = bridgeHandoffOf(entry);
@@ -2462,7 +2577,8 @@ export class StoreBridgeSide implements BridgeSide {
     // took none; its unlease effects still run under their own host gates.
     const withMirrorCustody = (operation: () => Promise<void>): Promise<void> => custodyAuthorityIds.size === 0 ? operation()
       : withParticipantFileDirectoryCustody(this.store,
-        () => withHostLeaseDirectoryCustody(this.store, operation, custodyAuthorityIds), custodyAuthorityIds);
+        () => withHostLeaseDirectoryCustody(this.store, operation, custodyAuthorityIds, { yieldTurns: this.yieldTurns }),
+        custodyAuthorityIds, { yieldTurns: this.yieldTurns });
     await withMirrorCustody(async () => {
     for (;;) {
       let retries = 0;
@@ -2472,12 +2588,14 @@ export class StoreBridgeSide implements BridgeSide {
       // The unchanged rows' non-durable renewals, staged with the pass's last state batch.
       let renewalPlan: ReturnType<CommitOutbox["plan"]> | undefined;
       let stagedKeys: string[] = [];
+      let stagedRenewals: BridgeLease[] = [];
       let batchStateOps: MeshBatchOperation[] = [];
       let activePlan: CachedMirrorPlan | undefined;
       for (;;) {
         if (retries >= MIRROR_PLAN_ATTEMPTS) throw new MeshSnapshotRetriesExhaustedError(retries);
         committedView = undefined;
         stagedKeys = [];
+        stagedRenewals = [];
         more = false;
         renewalPlan = undefined;
         plan = this.#outbox.plan();
@@ -2610,13 +2728,17 @@ export class StoreBridgeSide implements BridgeSide {
                 // Once every row write/removal has committed, the unchanged rows' renewals are
                 // staged together and non-durably (main's lease-only semantics; nothing to COMMIT).
                 // New and changed rows' lease effects stay durable in their rows' commit above.
-                if (stateOps.length === 0) batchLeases = leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`));
+                const durableBatch = recoveredEffects > 0 && !retiredRecovery;
+                if (stateOps.length === 0) batchLeases = byDiskDeadline(this.store.root, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`)));
                 // The LAST state batch also stages those renewals, on a second (non-durable) plan in this
                 // same transaction, rather than opening one more empty transaction (.lock on file) for
                 // them: a pass that fits one batch takes one write lock, as main did.
                 const batchLeaseKeys = new Set(batchLeases.map(lease => `lease:${lease.id}`));
                 const tailRenewals = stateOps.length > 0 && fullOps.length <= stateOps.length
-                  ? leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`) && !batchLeaseKeys.has(`lease:${lease.id}`)) : [];
+                  ? byDiskDeadline(this.store.root, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`) &&
+                    !batchLeaseKeys.has(`lease:${lease.id}`))) : [];
+                // Only effects staged without a durable row: the tail plan, and a no-row batch outside recovery.
+                stagedRenewals = [...(stateOps.length === 0 && !durableBatch ? batchLeases : []), ...tailRenewals];
                 renewalPlan = undefined;
                 if (tailRenewals.length > 0) {
                   renewalPlan = this.#outbox.plan();
@@ -2636,7 +2758,7 @@ export class StoreBridgeSide implements BridgeSide {
                   leases.some(lease => !stagedEffects.has(`lease:${lease.id}`) && !batchEffectKeys.has(`lease:${lease.id}`)) ||
                   removed.some(gone => !stagedEffects.has(`unlease:${gone.key}`) && !batchEffectKeys.has(`unlease:${gone.key}`));
                 const staged = plan!.stage(stateOps, batchEffects, { maxRetire: MIRROR_RETIRE_BATCH_SIZE,
-                  ...(recoveredEffects > 0 && !retiredRecovery ? { durable: true } : {}) });
+                  ...(durableBatch ? { durable: true } : {}) });
                 return staged.filter(op => {
                   if (op.kind !== "delete" || !op.key.startsWith(this.#outbox.prefix)) return true;
                   const row = view.get(op.key)?.value;
@@ -2687,6 +2809,7 @@ export class StoreBridgeSide implements BridgeSide {
       if (committedView && renewalPlan) pendingEffects.push({ plan: renewalPlan, view: committedView });
       if (halted()) break;
       for (const key of stagedKeys) stagedEffects.add(key);
+      if (committedView) for (const lease of stagedRenewals) renewalOnly.add(lease);
       if (!more) break;
       // P2-b: a real event-loop turn after each FULL state batch of a large pass. A pass that fits one
       // batch stages its remaining renewals at once, as main did, with no timer turn in between.
@@ -2698,6 +2821,7 @@ export class StoreBridgeSide implements BridgeSide {
       // last topology batch; the stored views keep per-batch stamp checks, and runAsync yields
       // between bounded effect batches without an extra state transaction or early retirement.
       this.#skippedRoots = skippedRoots;
+      this.#renewalOnly = renewalSkips && recoveredEffects === 0 ? renewalOnly : undefined;
       this.#leaseAuthorityAhead = false;
       try {
         this.#outbox.pruneDone();
@@ -2710,7 +2834,7 @@ export class StoreBridgeSide implements BridgeSide {
           try { await pending.plan.runAsync(pending.view, halted, { surfaceBusyCustody: true }); }
           catch (error) { if (!isMeshLockTimeout(error)) throw error; effectBusy ??= { error }; }
         }
-      } finally { this.#skippedRoots = undefined; }
+      } finally { this.#skippedRoots = undefined; this.#renewalOnly = undefined; }
       refuseIfSupersededOnDisk();
     }
     if (!final) {
@@ -2726,6 +2850,7 @@ export class StoreBridgeSide implements BridgeSide {
   #applyLease(lease: BridgeLease, replay: boolean, markAuthorityAhead = true): void {
     // The target lease gate is held by CommitOutbox. This fresh row/version and the staged row
     // stamp are checked after custody, never on the pre-commit snapshot.
+    const renewalOnly = markAuthorityAhead && !replay && this.#renewalOnly?.has(lease) === true;
     const key = keyFor(HOST_PREFIX, lease.id);
     const entry = this.store.get(key, { fresh: true });
     const held = entry && mirrorLinkOf(entry.value) === this.peer ? hostOf(entry.key, entry.value) : undefined;
@@ -2756,6 +2881,12 @@ export class StoreBridgeSide implements BridgeSide {
       onDisk.incarnationToken !== undefined && onDisk.incarnationToken !== lease.incarnationToken &&
       !bridgeSupersededTokensOf(lease.bridgeSupersededTokens).includes(onDisk.incarnationToken)))) {
       if (markAuthorityAhead) this.#leaseAuthorityAhead = true;
+      return;
+    }
+    // A renewal-only effect whose sample expired while it waited (a saturated pass) writes nothing over a
+    // same-incarnation file that already reads stale, as renewMirroredLeases skips one. Row changes still write.
+    if (renewalOnly && renewalSkip(lease, onDisk, this.now(), false) === "expired") {
+      this.#outcome.skippedExpired += 1;
       return;
     }
     // Recovery must not erase newer file authority while its state row is still catching up.
@@ -2812,7 +2943,7 @@ export class StoreBridgeSide implements BridgeSide {
         currentHost.startedAt !== lease.startedAt || currentHost.incarnationToken !== lease.incarnationToken) return;
     // Exact file-version CAS under the same per-host gate; a superseding renewal cannot be
     // overwritten between the current-owner/version check and the atomic replacement.
-    writeHostLeaseVersionIf(this.store.root, onDisk, repaired);
+    if (writeHostLeaseVersionIf(this.store.root, onDisk, repaired) && markAuthorityAhead) this.#outcome.renewed += 1;
   }
 
   async bridgedIds(after: number): Promise<BridgedIds> {
@@ -3120,6 +3251,8 @@ const dispatch = async (side: StoreBridgeSide, request: RpcRequest, receivedAt: 
         ? BRIDGE_PROTOCOL_VERSION : LEGACY_BRIDGE_PROTOCOL_VERSION,
       tail: true, publishBatch: typeof side.publishBatch === "function", publishReceipts: true, changes: true, independentRpc: true,
       partialPresence: true, nonRootHosts: true, ingressLeases: true,
+      // A hub that sees this may ask a mirror to elide low-gain renewals; the ACK then says retained.
+      retainedRenewals: true,
     };
     case "latestSequence": return side.latestSequence();
     case "latestCursor": return side.latestCursor();
@@ -3141,7 +3274,12 @@ const dispatch = async (side: StoreBridgeSide, request: RpcRequest, receivedAt: 
       if (!Array.isArray(request.args)) throw new Error("Invalid bridge publish receipt sequences");
       return side.publishReceipts(request.args as number[]);
     }
-    case "mirror": return side.mirror(presenceArg(request.args, side.peer), receivedAt, true);
+    case "mirror": {
+      // Only a hub that negotiated retainedRenewals sends retain, and it rechecks within 5 s of a retained ACK.
+      const retain = isObject(request.args) && request.args.retain === true;
+      const outcome = await side.mirror(presenceArg(request.args, side.peer), receivedAt, true, { retain, report: retain });
+      return outcome?.retained ? { retained: true } : undefined;
+    }
     case "bridgedIds": return side.bridgedIds(numberArg(request.args, "after"));
     default: throw new Error(`Unknown bridge operation: ${String(request.op)}`);
   }
@@ -3174,6 +3312,7 @@ export class RemoteBridgeSide implements BridgeSide {
   #legacyMirrorSnapshot: LegacyMirrorSnapshot | undefined;
   #lastPresenceRenewalAt = Number.NEGATIVE_INFINITY;
   #independentRpc = false;
+  #retainedRenewals = false;
   #protocolVersion: number | undefined;
   #agentRelease: string | null = null;
   #changesReady: Promise<void> | undefined;
@@ -3359,7 +3498,7 @@ export class RemoteBridgeSide implements BridgeSide {
   async hello(changes = false, presenceOnly = false): Promise<void> {
     const reply = await this.#call<{ version?: unknown; tail?: unknown; publishBatch?: unknown; publishReceipts?: unknown; changes?: unknown;
       independentRpc?: unknown; partialPresence?: unknown; nonRootHosts?: unknown; responsivePing?: unknown; busyTail?: unknown;
-      ingressLeases?: unknown; agentRelease?: unknown }>("hello", {
+      ingressLeases?: unknown; agentRelease?: unknown; retainedRenewals?: unknown }>("hello", {
       version: BRIDGE_PROTOCOL_VERSION, busyTail: true, ...(changes ? { changes: true } : {}),
     });
     if (reply?.version !== BRIDGE_PROTOCOL_VERSION && reply?.version !== LEGACY_BRIDGE_PROTOCOL_VERSION) {
@@ -3377,6 +3516,7 @@ export class RemoteBridgeSide implements BridgeSide {
     this.#independentRpc = reply.independentRpc === true;
     if (this.#independentRpc && reply.ingressLeases === true) this.ingressLeases = () => this.#call("ingressLeases");
     else delete this.ingressLeases;
+    this.#retainedRenewals = reply.retainedRenewals === true;
     if (reply.responsivePing === true) this.watchdogPing = timeoutMs => this.#call("ping", undefined, { timeoutMs, fatalTimeout: false });
     else delete this.watchdogPing;
     // Notification setup must not silently switch a caller's chosen read/publication mode.
@@ -3431,7 +3571,13 @@ export class RemoteBridgeSide implements BridgeSide {
   }
   presence(): Promise<BridgePresence> { return this.#call("presence"); }
   publish(event: BridgePublish): Promise<{ sequence: number }> { return this.#call("publish", event); }
-  async mirror(presence: BridgeMirrorPresence): Promise<void> {
+  /** `options.retain` reaches only an agent that negotiated retainedRenewals; an older one never elides. */
+  async mirror(presence: BridgeMirrorPresence, _observedAt?: number, options: BridgeMirrorOptions = {}): Promise<void | { retained: boolean }> {
+    const outcome = await this.#mirrorOutbound(presence, options);
+    return options.report ? outcome : undefined;
+  }
+
+  async #mirrorOutbound(presence: BridgeMirrorPresence, options: BridgeMirrorOptions): Promise<{ retained: boolean }> {
     if (this.#closed) throw this.#closed;
     const partial = presenceIsPartial(presence);
     if (this.#protocolVersion === undefined) await this.hello(false, true);
@@ -3448,7 +3594,7 @@ export class RemoteBridgeSide implements BridgeSide {
           this.#legacyNoBaselineSince = Date.now();
           this.#legacyNoBaselineSinceMonotonic = monotonicClock.now();
         }
-        return;
+        return { retained: false };
       }
       let complete = completeLegacyPartial(outbound, this.#legacyMirrorSnapshot, Date.now());
       if (Buffer.byteLength(JSON.stringify(complete.presence), "utf8") > BRIDGE_PAGE_BYTES) {
@@ -3458,9 +3604,10 @@ export class RemoteBridgeSide implements BridgeSide {
       this.#legacyCompletedPartials += 1;
       this.#legacyMirrorSnapshot = complete;
       this.#lastPresenceRenewalAt = Date.now();
-      return;
+      return { retained: false };
     }
-    await this.#call("mirror", outbound);
+    const retain = options.retain === true && this.#retainedRenewals && !partial;
+    const reply = await this.#call<unknown>("mirror", retain ? { ...outbound, retain: true } : outbound);
     this.#lastPresenceRenewalAt = Date.now();
     if (!partial) {
       this.#legacyMirrorSnapshot = copyLegacySnapshot(outbound);
@@ -3468,6 +3615,8 @@ export class RemoteBridgeSide implements BridgeSide {
       this.#legacyNoBaselineSince = undefined;
       this.#legacyNoBaselineSinceMonotonic = undefined;
     }
+    // Only an asked-for retention counts; a reply can bring the next pass forward, never grant authority.
+    return { retained: retain && isObject(reply) && reply.retained === true };
   }
   bridgedIds(after: number): Promise<BridgedIds> { return this.#call("bridgedIds", { after }); }
 }
@@ -3842,6 +3991,11 @@ const ingressSchedule = (sample: IngressProjection, observedAt: number, presence
     deadlineAt: useDeadline ? observedAt + remaining - Math.min(1_000, remaining / 2) : Infinity };
 };
 
+interface PresencePassStats {
+  minute: number; passes: number; failed: number; ackMs: number[]; installMaxMs: number; ingressRenewals: number;
+  renewed: number; elided: number; skippedExpired: number; retained: number;
+}
+
 export class MeshBridge {
   #cursor: CursorFile | undefined;
   #seen = { toRemote: new Set<string>(), toLocal: new Set<string>() };
@@ -3879,6 +4033,14 @@ export class MeshBridge {
   #syncedRelayLeaseVersion = 0;
   #legacyPolling = false;
   #expiryAt = Infinity;
+  /** A pass whose ACK (or local install) retained a lease: the next pass runs by this time. A later
+   * retained pass never moves it later; only a complete pass that retained nothing clears it. */
+  #retainedRecheckAt = Infinity;
+  /** After a failed or ambiguous pass, the next one asks no side to elide anything. */
+  #retainForced = false;
+  /** Counters for one `bridge presence-pass v1` line per non-idle minute. */
+  #passStats: PresencePassStats | undefined;
+  #passStatsTimer: ReturnType<typeof setTimeout> | undefined;
   /** The loop's current pass, so stop() can fence it before the final withdrawal. */
   #running: Promise<void> = Promise.resolve();
   /** run()'s two direction loops (smarty-dev#9751); stop() fences on them too. */
@@ -4084,6 +4246,38 @@ export class MeshBridge {
 
   #log(message: string): void {
     this.options.log?.(message);
+  }
+
+  /** Accrue to this minute's presence-pass line; a pass in a new minute first reports the previous one. */
+  #notePresencePass(update: (stats: PresencePassStats) => void): void {
+    const now = Date.now();
+    const minute = Math.floor(now / 60_000) * 60_000;
+    if (this.#passStats && this.#passStats.minute !== minute) this.#flushPresencePass();
+    if (!this.#passStats) {
+      this.#passStats = { minute, passes: 0, failed: 0, ackMs: [], installMaxMs: 0, ingressRenewals: 0,
+        renewed: 0, elided: 0, skippedExpired: 0, retained: 0 };
+      // Diagnostics only: on the load-captured timer, as the watchdog, so caller fake timers never see it.
+      this.#passStatsTimer = setWatchdogTimeout(() => { this.#passStatsTimer = undefined; this.#flushPresencePass(); },
+        Math.max(0, minute + 60_000 - now));
+      this.#passStatsTimer.unref?.();
+    }
+    update(this.#passStats);
+  }
+
+  /** Hub-side pass timing: the early warning a 45 s lease alarm is not. Idle minutes print nothing. */
+  #flushPresencePass(): void {
+    if (this.#passStatsTimer !== undefined) clearWatchdogTimeout(this.#passStatsTimer);
+    this.#passStatsTimer = undefined;
+    const stats = this.#passStats;
+    this.#passStats = undefined;
+    if (!stats || (stats.passes === 0 && stats.ingressRenewals === 0)) return;
+    const ackMax = stats.ackMs.reduce((max, value) => Math.max(max, value), Number.NEGATIVE_INFINITY);
+    try {
+      this.#log(`bridge presence-pass v1 peer=${this.options.remoteName} minute=${new Date(stats.minute).toISOString()} ` +
+        `passes=${stats.passes} ackP50Ms=${percentile50(stats.ackMs) ?? "none"} ackMaxMs=${stats.ackMs.length ? ackMax : "none"} ` +
+        `installMaxMs=${stats.installMaxMs} ingressRenewals=${stats.ingressRenewals} renewed=${stats.renewed} ` +
+        `elided=${stats.elided} skippedExpired=${stats.skippedExpired} retained=${stats.retained} failed=${stats.failed}`);
+    } catch { /* Diagnostics only. */ }
   }
 
   /** One per-link INFO line, no more than once a minute except the first baseline-outage alarm. */
@@ -4621,7 +4815,7 @@ export class MeshBridge {
     }
     const startedAt = this.options.debug ? performance.now() : 0;
     if (this.options.debug) {
-      const dueAt = Math.min(this.#expiryAt, this.#nextLeaseFlush(), this.#unaddressedRefreshAt ?? Infinity);
+      const dueAt = Math.min(this.#expiryAt, this.#nextLeaseFlush(), this.#retainedRecheckAt, this.#unaddressedRefreshAt ?? Infinity);
       this.options.debug(`presence stage op=full-start overdueMs=${Math.max(0, Date.now() - dueAt)} membershipPending=${this.#presenceVersion !== this.#syncedPresenceVersion}`);
     }
     return this.#presenceSync = this.#syncPresence().finally(() => {
@@ -4676,7 +4870,10 @@ export class MeshBridge {
           return host.record.updatedAt > held.record.updatedAt || host.expiresAt > held.expiresAt ||
             host.expiresAt - host.observedAt! > BRIDGE_LEASE_MS;
         });
-        if (advancing.length) await local.renewMirroredLeases(advancing, observedAt, stillCurrent);
+        if (advancing.length) {
+          await local.renewMirroredLeases(advancing, observedAt, stillCurrent);
+          this.#notePresencePass(stats => { stats.ingressRenewals += advancing.length; });
+        }
         this.options.debug?.(`presence stage op=ingress-install elapsedMs=${Date.now() - observedAt}`);
         if (stillCurrent()) {
           // An unchanged, uncapped source buys no extra time. Wait for a new hint or
@@ -4805,12 +5002,45 @@ export class MeshBridge {
     // Both settle before a failure is reported, so no local topology write outlives
     // this pass. Once inbound installation completes, its witness can schedule a
     // separate lease-only read without waiting for the outbound ACK.
+    // Only the steady notification loop, which runs a retained pass's recheck (#retainedRecheckAt), lets a
+    // side elide low-gain renewals. Manual step(), legacy polling and the pass after a failure never do.
+    const retain = this.#notificationMode && !this.#legacyPolling && !this.#retainForced && !partial;
+    // Latch at the retained ACK itself, never after the slower leg: a failure there must not drop it. The
+    // recheck counts from this pass's start and never moves an earlier pending one later.
+    const latchRetained = (): void => {
+      const prior = this.#retainedRecheckAt;
+      this.#retainedRecheckAt = prior > syncedAt ? Math.min(prior, syncedAt + RETAINED_RECHECK_MS) : syncedAt + RETAINED_RECHECK_MS;
+      // A pass the run loop did not start (a traffic refresh) can latch a recheck earlier than the loop's
+      // current sleep: wake it so it recomputes its deadline. Waking runs no pass before one is due.
+      if (this.#retainedRecheckAt < prior) this.#wake?.();
+    };
+    const { local: localSide, remote: remoteSide } = this.options;
+    let installOutcome: BridgeMirrorOutcome | undefined;
+    let ackRetained = false;
     const outboundAt = Date.now();
-    const sending = this.options.remote.mirror(outboundPresence).then(() => {
-      this.options.debug?.(`presence stage op=mirror-ack elapsedMs=${Date.now() - outboundAt}`);
+    const sending = (remoteSide instanceof RemoteBridgeSide ? remoteSide.mirror(outboundPresence, undefined, { retain, report: true })
+      : remoteSide.mirror(outboundPresence)).then(ack => {
+      const elapsedMs = Date.now() - outboundAt;
+      const retained = isObject(ack) && ack.retained === true;
+      ackRetained = retained;
+      if (retained) latchRetained();
+      this.#notePresencePass(stats => { stats.ackMs.push(elapsedMs); if (retained) stats.retained += 1; });
+      this.options.debug?.(`presence stage op=mirror-ack elapsedMs=${elapsedMs}${retained ? " retained=true" : ""}`);
     });
-    const installing = this.options.local.mirror(inboundPresence, inboundObservedAt).then(() => {
-      this.options.debug?.(`presence stage op=inbound-install elapsedMs=${Date.now() - inboundObservedAt}`);
+    const installing = (localSide instanceof StoreBridgeSide ? localSide.mirror(inboundPresence, inboundObservedAt, false, { retain, report: true })
+      : localSide.mirror(inboundPresence, inboundObservedAt)).then(outcome => {
+      const elapsedMs = Date.now() - inboundObservedAt;
+      if (isObject(outcome)) installOutcome = outcome as BridgeMirrorOutcome;
+      if (installOutcome?.retained) latchRetained();
+      this.#notePresencePass(stats => {
+        stats.installMaxMs = Math.max(stats.installMaxMs, elapsedMs);
+        if (installOutcome) {
+          stats.renewed += installOutcome.renewed;
+          stats.elided += installOutcome.elided;
+          stats.skippedExpired += installOutcome.skippedExpired;
+        }
+      });
+      this.options.debug?.(`presence stage op=inbound-install elapsedMs=${elapsedMs}`);
       if (!partial && !this.#stopped && presenceVersion === this.#presenceVersion &&
         this.options.remote instanceof RemoteBridgeSide && this.options.remote.ingressLeases &&
         this.options.remote.pendingMirrorTraffic && this.options.local instanceof StoreBridgeSide) {
@@ -4824,6 +5054,11 @@ export class MeshBridge {
     const results = await Promise.allSettled([sending, installing]);
     // A transient failure must not hide a simultaneous permanent/transport failure.
     const failures = results.filter((result) => result.status === "rejected");
+    this.#notePresencePass(stats => { stats.passes += 1; if (failures.length) stats.failed += 1; });
+    // An unknown outcome (a timed-out, late or failed leg) forces the next pass to write every renewal.
+    this.#retainForced = failures.length > 0;
+    // A complete pass that retained nothing wrote every renewal it judged: earlier retentions are served.
+    if (!failures.length && !partial && !ackRetained && !installOutcome?.retained) this.#retainedRecheckAt = Infinity;
     const stale = failures.find(result => result.reason instanceof BridgeStaleIncarnationError);
     if (stale) {
       this.#staleAdmission = stale.reason as BridgeStaleIncarnationError;
@@ -4937,7 +5172,7 @@ export class MeshBridge {
   #presenceDue(): boolean {
     if (!this.#notificationMode) return Date.now() - this.#presenceAt >= (this.options.presenceMs ?? DEFAULT_PRESENCE_MS);
     return this.#presenceVersion !== this.#syncedPresenceVersion || Date.now() >= this.#expiryAt ||
-      Date.now() >= this.#nextLeaseFlush() ||
+      Date.now() >= this.#nextLeaseFlush() || Date.now() >= this.#retainedRecheckAt ||
       (this.#legacyPolling && Date.now() - this.#presenceAt >= (this.options.presenceMs ?? DEFAULT_PRESENCE_MS));
   }
 
@@ -6083,7 +6318,7 @@ export class MeshBridge {
             remote.legacyNoBaselineCycles > 0 && remote.legacyNoBaselineSinceMonotonic !== undefined && this.options.publishLegacyBaselineAlarm
             ? this.#legacyBaselineAlarm.nextAttemptAt(remote.legacyNoBaselineSinceMonotonic) ?? Infinity : Infinity;
           const deadline = Math.min(this.#expiryAt, this.#unaddressedRefreshAt ?? Infinity,
-            this.#nextLeaseFlush(), legacyInfoAt);
+            this.#nextLeaseFlush(), this.#retainedRecheckAt, legacyInfoAt);
           if (Number.isFinite(deadline)) delay = Math.max(0, deadline - Date.now());
           if (Number.isFinite(noBaselineAlarmAt)) {
             delay = Math.min(delay ?? Infinity, Math.max(0, noBaselineAlarmAt - monotonicClock.now()));
@@ -6134,6 +6369,7 @@ export class MeshBridge {
       for (const unsubscribe of unsubscribers) unsubscribe();
       this.#notificationMode = false;
       this.#clearIngressTimer();
+      this.#flushPresencePass();
       this.#closeJournalDiagnostics();
       this.#deliveryAge.close();
       await this.#watchdogTask?.catch(() => undefined);

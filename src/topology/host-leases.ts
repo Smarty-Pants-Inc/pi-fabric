@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isMeshLockTimeout, readFileRetrying, syncPathNamespaceAsync, writeJsonAtomic, writeJsonAtomicAsync,
   type PhysicalHostIdentity } from "../core/atomic-write.js";
+import { createTurnBudget } from "../core/turn-budget.js";
 import { effectiveLiveness, type Liveness } from "./liveness.js";
 import { watchBridgeStore } from "../mesh/change-notifier.js";
 import { FabricPeerLeaseStaleError, PEER_LEASE_WAIT_MS } from "../agents/peer-lease-stale.js";
@@ -284,7 +285,7 @@ export const hostLeasePath = (meshRoot: string, hostId: string): string =>
 /** Locks the namespace and only lease receipts that can affect this mirror's authority. Callers
  * pass the identities they will admit; omitting the filter is reserved for full reaper custody. */
 export const withHostLeaseDirectoryCustody = <T>(mesh: HostLeaseMesh,
-  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>): Promise<T> =>
+  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>, options: { yieldTurns?: boolean } = {}): Promise<T> =>
   mesh.leaseCustody(hostLeaseAdditionsGatePath(mesh.root), async () => {
     const directory = path.join(mesh.root, LEASE_DIR);
     let names: string[];
@@ -303,9 +304,14 @@ export const withHostLeaseDirectoryCustody = <T>(mesh: HostLeaseMesh,
       }
     }
     const files = names.filter(name => relevant === undefined || relevant.has(name)).map(name => path.join(directory, name));
+    // Each acquisition is synchronous lock-directory work (5 namespace operations). On a slow disk the
+    // whole sweep would run without an event-loop turn; `yieldTurns` (the bridge's long-running link and
+    // agent processes) yields by elapsed time between acquisitions. Other callers keep one run.
+    const turns = options.yieldTurns ? createTurnBudget() : undefined;
     const acquire = (index: number): Promise<T> => index === files.length
       ? Promise.resolve().then(operation)
-      : mesh.leaseCustody(files[index]!, () => acquire(index + 1));
+      : mesh.leaseCustody(files[index]!, turns ? async () => { await turns.yield(); return acquire(index + 1); }
+        : () => acquire(index + 1));
     return acquire(0);
   });
 

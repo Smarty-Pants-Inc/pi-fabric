@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ownProcessIncarnation, processIncarnation, validProcessIncarnation, readFileRetrying, renameAtomic, AtomicFileWriter, MeshLockTimeoutError,
   namespaceBarrierAvailable } from "../core/atomic-write.js";
+import { createTurnBudget } from "../core/turn-budget.js";
 import type { MeshStateEntry } from "../mesh/store.js";
 
 // Participant records outside the shared state (smarty-dev#2004). Each record lived in the one
@@ -299,11 +300,11 @@ const withParticipantNamespaceLock = <T>(mesh: ParticipantFileMesh, operation: (
 /** Stabilize additions and the selected existing records in key order. The ID filter excludes
  * unrelated native heartbeat files while still locking every entry that can alias this mirror. */
 export const withParticipantFileDirectoryCustody = async <T>(mesh: ParticipantFileMesh,
-  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>): Promise<T> => {
+  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>, options: { yieldTurns?: boolean } = {}): Promise<T> => {
   // Only this custody's own acquisitions are converted; the operation's errors pass through unchanged.
   let entered = false;
   try {
-    return await participantFileDirectoryCustody(mesh, () => { entered = true; return operation(); }, relevantIds);
+    return await participantFileDirectoryCustody(mesh, () => { entered = true; return operation(); }, relevantIds, options);
   } catch (error) {
     if (!entered && error instanceof ParticipantFileLockWaitTimeout) {
       throw new ParticipantFileCustodyTimeoutError(error.lock, error.attempts, error.maxGapMs);
@@ -313,7 +314,8 @@ export const withParticipantFileDirectoryCustody = async <T>(mesh: ParticipantFi
 };
 
 const participantFileDirectoryCustody = <T>(mesh: ParticipantFileMesh,
-  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>): Promise<T> => withParticipantNamespaceLock(mesh, async () => {
+  operation: () => T | Promise<T>, relevantIds?: ReadonlySet<string>, options: { yieldTurns?: boolean } = {}): Promise<T> =>
+  withParticipantNamespaceLock(mesh, async () => {
     const directory = path.join(mesh.root, DIR);
     let names: string[];
     try { names = fs.readdirSync(directory).filter(name => NAME.test(name)).sort(); }
@@ -336,9 +338,12 @@ const participantFileDirectoryCustody = <T>(mesh: ParticipantFileMesh,
       }
     }
     const files = names.filter(name => relevantFiles === undefined || relevantFiles.has(name)).map(name => path.join(directory, name));
+    // As the lease sweep: synchronous lock-directory work per file; `yieldTurns` yields by elapsed time.
+    const turns = options.yieldTurns ? createTurnBudget() : undefined;
     const acquire = (index: number): Promise<T> => index === files.length
       ? Promise.resolve().then(operation)
-      : withKeyLock(mesh, files[index]!, () => acquire(index + 1));
+      : withKeyLock(mesh, files[index]!, turns ? async () => { await turns.yield(); return acquire(index + 1); }
+        : () => acquire(index + 1));
     return acquire(0);
   });
 

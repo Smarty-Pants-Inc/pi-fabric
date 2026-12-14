@@ -23,6 +23,13 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   origin `createdAt` through the destination's durable append timestamp, plus the destination RPC
   receipt latency. It logs one event-driven line per nonempty minute:
   `bridge delivery-age v1 peer=<peer> minute=<RFC3339-UTC> toRemote count=<n> deliveryP50Ms=<ms|none> deliveryMaxMs=<ms|none> ackP50Ms=<ms|none> ackMaxMs=<ms|none> cursorLagSequences=<n> cursorLagSeconds=<s> toLocal ...`.
+  The hub also logs one line per link for each minute with a presence pass:
+  `bridge presence-pass v1 peer=<peer> minute=<RFC3339-UTC> passes=<n> ackP50Ms=<ms|none> ackMaxMs=<ms|none> installMaxMs=<ms> ingressRenewals=<n> renewed=<n> elided=<n> skippedExpired=<n> retained=<n> failed=<n>`.
+  `ackMs` is the remote mirror round trip and `installMaxMs` the hub's own install; `renewed`,
+  `elided` and `skippedExpired` count the hub's own lease effects, `ingressRenewals` the leases
+  offered through the ingress lane, and `retained` the remote ACKs that reported an elided renewal.
+  An `ackMaxMs` over 7.5 s is the early warning that a disk is too slow for the 15 s freshness; the
+  lease alarm fires only after 45 s.
   Cursor lag is sampled from the source head minus that direction's persisted cursor, with age in
   seconds from the oldest sampled event. A delivery age over 30 seconds, an RPC receipt latency
   over 30 seconds, or a command appended after its `deadlineAt` emits one `ops.owner` alarm per
@@ -83,7 +90,34 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   owners; it cannot install membership, withdraw a root, or hand off authority. Partial or changed
   membership still requires the serialized full pass. The lease clock starts before the request,
   and the current owner, custody, and exact-version checks still apply at install. Older peers
-  keep the serialized path. A lapsed mirror is refreshed and revalidated once before an event is refused. A source that stops renewing can remain mirrored
+  keep the serialized path. In the CLI link and agent processes, a mirror pass yields one event-loop
+  turn whenever 25 ms of synchronous lease work has passed (after each lease effect, once its gate is
+  released, and between the gate acquisitions of a custody sweep), so on a slow disk the agent's one
+  thread still answers that sample within milliseconds, while the pass is still running.
+  Yields move no deadline and skip no work.
+  Within a pass, lease-only renewals of unchanged rows run most urgent first (missing file, then
+  earliest translated deadline). Such a renewal writes nothing in two cases, decided on a strict
+  read of the current file: its new sample's translated deadline has already passed and the file,
+  the same incarnation of the same link, already reads stale (as the ingress lane already skips
+  one); or, only when the hub asked for it, the file is the same incarnation, link, bridge process
+  and supersession history, reads live with at least 6 s left, and the new sample would move its
+  deadline later by less than 2.5 s without moving any source clock back. Both deadlines are
+  `min(expiresAt, observedAt + min(15 s, sourceExpiresAt - sourceObservedAt))`, so an inflated disk
+  image is never kept. A skip writes nothing and keeps the whole older, earlier-expiring sample; it
+  never makes a lease fresher. Row changes, first installs, recovery and replay, partial passes,
+  withdrawal, and unsampled or tokenless input always write. Agents advertise the additive hello
+  capability `retainedRenewals: true`; only then may the hub ask a mirror to elide, and that
+  mirror's ACK carries `retained: true` when it did. The hub then runs its next pass by the
+  request's start + 5 s; a later retained pass never moves that recheck later, and only a complete
+  pass that retained nothing clears it. After a failed or late pass the next one asks for no
+  elision. The hub's own install follows the same rule under its own recheck; manual `step()`,
+  legacy polling and either side of an older peer never elide. Freshness stays 15 s on the
+  receiving clock. Limit: every mirrored lease still needs its own write within its translated
+  span. A spoke whose disk takes more than about span / N per renewal (for 300 leases on SQLite,
+  roughly 7 ms per journaled operation) still sees the hub's other roots go stale. The skips end
+  such a pass after about one span and the yields keep other hosts' view of that spoke live, but
+  neither keeps that spoke's own view fresh.
+  A lapsed mirror is refreshed and revalidated once before an event is refused. A source that stops renewing can remain mirrored
   for at most twice its TTL from its last renewal (at most one extra capped TTL after the last live
   observation). Without a fresh bridge sample, roots remain discoverable with `bridgeStale: true`
   for a precise routing error, but do not authorize bridged traffic. Traffic retains its stricter

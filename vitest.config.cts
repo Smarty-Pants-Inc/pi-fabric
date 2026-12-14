@@ -14,17 +14,17 @@ const fleet = isolateTestFleetEnvironment();
 // Vitest appends vitest/<project hash>/results.json. The pinned run root already falls back to
 // os.tmpdir() when TMPDIR is absent (including Windows); a retained run keeps its cache too.
 const cacheDir = join(temp.TMPDIR, "vite");
-// smarty-dev#7554: fixtures assert 0644/0755 modes; an agent shell's umask 0077 must not decide them.
+// Fixtures assert 0644/0755 modes; an agent shell's umask 0077 must not decide them.
 // Forked workers inherit it. POSIX-only: Windows has no meaningful umask.
 if (process.platform !== "win32") process.umask(0o022);
 
-// GitHub Actions sets CI=true; a local CI=0 or CI=false must not enable retries (review c6081609482).
+// GitHub Actions sets CI=true; a local CI=0 or CI=false must not enable retries.
 const ci = process.env.CI === "true";
 
-// smarty-dev#4664/#11145: fleet-isolation-setup installs the Node fs deletion guard before suite imports;
+// fleet-isolation-setup installs the Node fs deletion guard before suite imports;
 // Node children inherit its pinned TMPDIR ceiling via NODE_OPTIONS --import. Native/tool deletion that
 // bypasses that seam stays hosted-only, as do suites restored by the revert rule below. New native
-// deletions or deleting children that drop/ignore NODE_OPTIONS (including Bun, smarty-dev#13001)
+// deletions or deleting children that drop/ignore NODE_OPTIONS (including Bun)
 // must be added here. flock/setpriv only lock: their callers still delete through guarded Node fs.
 // Revert rule: any deletion outside TMPDIR by a moved suite restores that suite's exclusion.
 // ponytail: reviewed explicit denylist, not an import-name detector that hides guardable suites.
@@ -40,7 +40,7 @@ const hostedOnlyDeletionSuites = [
   "tests/residency.test.ts", // restored/tampered worktree cleanup and fixture teardown invoke git removal.
   "tests/routed-session-boundaries.test.ts", // rollback and successful cleanup invoke git worktree remove.
   "tests/stall-alarms.test.ts", // nice/bun crash fixture reaches MeshStore/lock cleanup before its crash.
-  "tests/task-write-policy.test.ts", // sentinel run's native proof timed out; unproven slice stays hosted-only (#13018).
+  "tests/task-write-policy.test.ts", // sentinel run's native proof timed out; unproven slice stays hosted-only.
   "tests/mesh-state-windows-acl.test.ts", // native ACL fixtures are created/removed below USERPROFILE, outside TMPDIR.
   "tests/verified-remove-windows.test.ts", // fabric-win-remove.exe deletes by handle, outside Node fs.
   "tests/windows-temp-root-native.test.ts", // diskpart formats a native NTFS VHD mounted outside TMPDIR.
@@ -87,7 +87,7 @@ const sharedTests = {
   testTimeout: 15_000,
   restoreMocks: true,
   // ponytail: CI-only retries for load-timing flakes on 2-core hosted runners (three runs of pi-fabric#694 each failed
-  // one different timing test). Every retried test is listed by scripts/ci-retry-reporter.ts; smarty-dev#7651 fixes
+  // one different timing test). Every retried test is listed by scripts/ci-retry-reporter.ts; a follow-up fixes
   // them and removes this retry. Local runs never retry.
   retry: ci ? 2 : 0,
 } satisfies NonNullable<UserConfig["test"]>;
@@ -136,7 +136,7 @@ module.exports = {
       },
       {
         cacheDir,
-        // smarty-dev#8953: its own policy file, so the staged processSlice never reaches another file's config.
+        // Its own policy file, so the staged processSlice never reaches another file's config.
         define: policyConstants("scope-e2e"),
         test: { ...sharedTests, name: "scope-e2e", include: ["tests/process-slice-scope-e2e.test.ts"] },
       },

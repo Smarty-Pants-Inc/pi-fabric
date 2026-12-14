@@ -85,7 +85,7 @@ branch on ryzen5 (32 CPUs, shared and loaded, `nice -n 19`) with the default loa
 
 ## CI
 
-The `runtime-bench` lane inside the `linux-tests` job of `.github/workflows/test.yml` (ubuntu-latest,
+The `runtime-bench` lane inside the `linux-lanes-b` job of `.github/workflows/test.yml` (ubuntu-latest,
 Node 24; on pushes to `main` and on pull requests whose base matches the workflow's
 `pull_request.branches`: `main` and the `refactor/sd-6477-**` / `feat/sd-6477-**` stack branches)
 runs the default load against the committed baseline:
@@ -101,7 +101,7 @@ the table on stderr (class `timing`, with their delta) but never gate there: a s
 them by tens of percent (one local pass shows them at +27-33% while the ratchet metrics stay within
 0.05%). The default load takes about 2.5 minutes (seeding, 15 s warm-up, 120 s window, drain). The
 lane keeps and prints the benchmark log and writes PASS/FAIL to the workflow step summary; a failed
-ratchet emits a warning but is non-fatal to `linux-tests` and the required `check (ubuntu-latest)`.
+ratchet emits a warning but is non-fatal to `linux-tests` (the finish job that needs both Linux lane jobs) and the required `check (ubuntu-latest)`.
 A dedicated runner can add `--gate-timing` against a baseline recorded on that runner.
 
 **Updating the baseline intentionally.** A change that is meant to move the numbers (an

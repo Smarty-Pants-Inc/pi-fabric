@@ -1,6 +1,7 @@
 // Build the synthetic replay JSONL from its spec, tests/fixtures/activation-recorded-synthetic.json.
 // The spec holds structure, lengths and token counts only: every id, timestamp, name, cost and text in the replay is
 // generated here (ids from counters, timestamps from 2001-09-09, text as x-filler with whitespace laid out evenly).
+// Exception: the recording's numeric tool parameters and token counts are kept because the replay asserts them; no identity, timestamps, text or costs remain.
 // Usage: node activation-recorded-synthetic.mjs SPEC.json [OUT.jsonl]   (also exports buildReplay(spec) -> string)
 import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";

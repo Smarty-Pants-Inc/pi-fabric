@@ -97,10 +97,12 @@ also refuse (throw), never return a reason, for the same reason.
 
 ### Publish-outcome conformance
 
-**CI prerequisite (#2205):** before running this suite in `.github/workflows/test.yml`, the NATS step needs a
-private, retained `FABRIC_TEST_TRACE_DIR` outside disposable job and Vitest temp storage. Do not clean it up or
-publish its contents. The `nats-publish` Vitest project creates a private directory there before installing the
-normal deletion guard; mesh logs and transaction journals stay there from creation, including failed runs.
+**Where its traces go:** the `nats-publish` Vitest project creates a private directory under
+`FABRIC_TEST_TRACE_DIR` before installing the normal deletion guard; mesh logs and transaction journals stay there
+from creation, including failed runs. On a private host, point `FABRIC_TEST_TRACE_DIR` at private, retained storage
+outside disposable job and Vitest temp storage, and do not clean it up or publish its contents. On a disposable
+hosted CI runner the suite's sessions are wholly synthetic test data, so the default location beside the Vitest
+root is enough there.
 Run `bunx vitest run --retry=0 tests/state-backend-nats-publish-outcomes.test.ts` against both pinned 2.14.7
 profiles (`NATS_STATE_PROFILE=single` and `cluster`, with `NATS_SERVER_REQUIRED=1`, `NATS_SERVER_URL` and
 `NATS_MONITOR_URL` set). Only the test's owned child writer is killed; workspace edits use non-trace sentinels.

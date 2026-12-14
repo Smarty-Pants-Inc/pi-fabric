@@ -19,6 +19,31 @@ merge_queue:
 # (smarty-dev#2974), but review statuses only refuse failed reviews: queue updates create
 # a new head with no review statuses (smarty-dev#455).
 queue_rules:
+  # Owner rule 12-14: nothing waits for a reviewer's read, except the paths the principal named
+  # (message delivery, Retry, traces, credentials, personal data). A PR that touches none of the
+  # mesh/delivery or trace-storage code queues on CI alone (this rule, checked first) and is
+  # reviewed after merge; a PR that touches them falls through to "default" below.
+  - name: ci-only
+    batch_size: 4
+    batch_max_wait_time: 2 min
+    checks_timeout: 180 min
+    merge_method: merge
+    queue_conditions:
+      - -files ~= ^src/(mesh|seat-bridge|seat-drain|main-drain|transport|storage|residency)/|^src/(mesh|mesh-bridge|mesh-bridge-nats-cli|main-agent|main-restart|protocol|durable-input|result-consumption)\.ts$
+      - -label ~= (?i)^(hold|do[ -]?not[ -]?merge|dnm|freeze|frozen)$
+      - -label ~= (?i)^(wip|work[ -]?in[ -]?progress|do[ -]?not[ -]?land|never[ -]?land)$
+      - base = main
+      - -draft
+      - -label = hold
+      - -title ~= (?i)do not land
+      - check-success = check (ubuntu-latest)
+    merge_conditions:
+      - -label ~= (?i)^(hold|do[ -]?not[ -]?merge|dnm|freeze|frozen)$
+      - -label ~= (?i)^(wip|work[ -]?in[ -]?progress|do[ -]?not[ -]?land|never[ -]?land)$
+      - base = main
+      - -label = hold
+      - -title ~= (?i)do not land
+      - check-success = check (ubuntu-latest)
   - name: default
     # ponytail: one Ubuntu+Windows run takes ~30 min under fleet load, so a serial queue of N PRs takes N
     # half-hours (7 queued on 10-02 = 3.5 h). Batching tests up to 4 queued PRs in one CI run; Mergify

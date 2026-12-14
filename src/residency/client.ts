@@ -43,6 +43,7 @@ import { MeshStore, meshOutageAlarmSink, type MeshStateEntry } from "../mesh/sto
 import { MeshBackgroundRetry } from "../core/atomic-write.js";
 import { DegradedObservation } from "../core/observation-watch.js";
 import { isMeshWriteDeferred } from "../core/atomic-write.js";
+import { residencyLaunchEnvironment } from "./launch-environment.js";
 import type { FabricParticipantSource } from "../topology/types.js";
 import {
   abandonResidentRequest,
@@ -467,6 +468,9 @@ export class ResidencyClient {
       this.#hostPath,
       ["--config", this.#configPath, "--launch-token", launchToken],
       this.options.config.cwd,
+      undefined,
+      // The launcher serves this root, never the calling session: drop its session identity.
+      residencyLaunchEnvironment(),
     );
     this.#startupLauncher = launcher;
     // The budget counts from the launcher's first sign of life (its

@@ -1459,6 +1459,11 @@ const runRootHasExitVeto = (root: string, prelaunchIds: ReadonlySet<string>): bo
   }
 };
 
+/** This module's own release worker, and its provenance recorded at module load while
+ * that release is certainly on disk (a later manager may be built after it was removed). */
+const LOADED_WORKER_PATH = fileURLToPath(new URL("../worker.js", import.meta.url));
+const LOADED_WORKER_PROVENANCE = fabricWorkerProvenance(LOADED_WORKER_PATH);
+
 export class AgentManager {
   readonly #runs = new Map<string, ManagedAgent>();
   readonly #queued = new Map<string, QueuedAgent>();
@@ -1480,7 +1485,7 @@ export class AgentManager {
   readonly #parentOwnedRunRoot: boolean;
   readonly #retention: FabricRetentionConfig;
   readonly #workerPath: string;
-  /** Recorded at construction, while the loaded release is on disk: is #workerPath its Fabric worker? */
+  /** Recorded while the loaded release is on disk: is #workerPath its Fabric worker? */
   readonly #knownFabricWorker: FabricWorkerProvenance | undefined;
   readonly #sweepPath: string;
   readonly #fabricExtensionPath: string;
@@ -1721,9 +1726,12 @@ export class AgentManager {
       path.basename(this.#runRoot) === "nested" &&
       path.basename(path.dirname(this.#runRoot)) === this.#parentLineage.runId;
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
-    this.#workerPath =
-      options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
-    this.#knownFabricWorker = fabricWorkerProvenance(this.#workerPath);
+    this.#workerPath = options.workerPath ?? LOADED_WORKER_PATH;
+    // This release's own worker keeps the provenance recorded at module load, so a manager
+    // built after the release was removed still falls back instead of refusing it.
+    this.#knownFabricWorker = path.resolve(this.#workerPath) === LOADED_WORKER_PATH
+      ? LOADED_WORKER_PROVENANCE
+      : fabricWorkerProvenance(this.#workerPath);
     this.#sweepPath =
       options.sweepPath ?? fileURLToPath(new URL("../storage/sweep-main.js", import.meta.url));
     this.#fabricExtensionPath =

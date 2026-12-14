@@ -577,6 +577,11 @@ export class ProcessTransport implements AgentTransportAdapter {
     // Core sets cgroup only after admitting a capped receipt; structural read keeps
     // this compatible with handles that never carry one.
     const { cgroup } = processHandle as typeof processHandle & { cgroup?: string };
+    // The stderr relay is waited on only after this worker exited; a run judged dead while
+    // its worker still holds the pipe (lost contact) reads the tail at once.
+    let workerExited = false;
+    const noteExit = (): void => { workerExited = true; };
+    void Promise.race([processHandle.primaryExit ?? processHandle.closed, processHandle.closed]).then(noteExit, noteExit);
     return {
       kind: this.kind,
       ...(warnings.length ? { warnings } : {}),
@@ -596,7 +601,9 @@ export class ProcessTransport implements AgentTransportAdapter {
       ...(processHandle.nativeExit ? { nativeExit: processHandle.nativeExit } : {}),
       ...(processHandle.treeClosed ? { treeClosed: processHandle.treeClosed } : {}),
       stop: processHandle.stop,
-      ...(stderrFile ? { readStderr: () => readCapturedWorkerStderr(stderrFile) } : {}),
+      ...(stderrFile ? {
+        readStderr: () => readCapturedWorkerStderr(stderrFile, { workerExited, budgetSpent: processHandle.stderrBudgetSpent === true }),
+      } : {}),
     };
   }
 }

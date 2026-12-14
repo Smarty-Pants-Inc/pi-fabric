@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Writable } from "node:stream";
@@ -18,8 +18,20 @@ const RELAY_SETTLE_MS = 2_000;
  * The child never gets the file itself. Its stderr is a pipe into a small relay that
  * appends at most the run's remaining budget and then discards the rest, so the bound
  * holds for any worker: custom and older ones, and failures before a worker's own code
- * runs. The relay is detached and outlives a restarted Main, like the worker it serves;
- * it exits when the last writer closes the pipe.
+ * runs.
+ *
+ * Lifetime: the relay is detached and outlives a restarted Main, like the worker it
+ * serves. It exits when the last writer closes the pipe, so a grandchild that inherited
+ * fd 2 keeps it (and its reserved budget) alive after the worker exits; readers wait for
+ * it at most RELAY_SETTLE_MS and only once the worker itself has exited.
+ * EPIPE: after its budget the relay keeps draining instead of exiting, so a writer never
+ * meets a closed pipe while the relay lives. If the relay is killed, the next write to
+ * fd 2 fails with EPIPE; the Fabric worker ignores that (capCapturedStderr), while a
+ * custom worker sees what it would see with any closed stderr.
+ * Windows: the relay is `<runtime> -e <script>` spawned without a shell. A runtime that
+ * is a .cmd/.bat shim cannot be spawned that way (EINVAL); the relay is then skipped and
+ * this attempt's stderr is discarded. The Windows relay opens the file only per chunk, so
+ * it never holds a handle that would block renaming the live run directory.
  */
 const POSIX_RELAY = '"$3" -c "$1" >> "$2"; exec "$4" > /dev/null';
 let posixTools: { head: string; cat: string } | undefined;
@@ -38,9 +50,15 @@ const relayTools = (): { head: string; cat: string } | undefined => {
 const SCRIPT_RELAY = [
   "const fs = require(\"node:fs\");",
   "let left = Number(process.env.FABRIC_STDERR_RELAY_LIMIT);",
-  "const fd = fs.openSync(process.env.FABRIC_STDERR_RELAY_FILE, \"a\");",
-  "process.stdin.on(\"data\", chunk => { if (left > 0) { const part = chunk.subarray(0, left); fs.writeSync(fd, part); left -= part.length; } });",
+  "const file = process.env.FABRIC_STDERR_RELAY_FILE;",
+  "process.stdin.on(\"data\", chunk => { if (left > 0) { const part = chunk.subarray(0, left); left -= part.length; try { fs.appendFileSync(file, part); } catch {} } });",
 ].join("\n");
+
+/** The relay is not a worker launch. It starts through its own handle on the built-in
+ * module, so code that observes or intercepts worker spawns (custody probes, recorded
+ * launches) still sees exactly one launch per attempt. */
+const relaySpawn = (...args: Parameters<typeof import("node:child_process").spawn>): ChildProcess =>
+  process.getBuiltinModule("node:child_process").spawn(...args);
 
 type Relay = { budget: number; exited: Promise<void> };
 /** Relays still able to write, per file. Their whole budget stays reserved until they exit. */
@@ -69,9 +87,12 @@ export interface CapturedStderr {
   readonly stdio: Writable | "ignore";
   /** Spawn the child, then always drop the launcher's copy of the pipe: only the child holds it. */
   during<T>(launch: () => T): T;
+  /** The run's budget was already spent: this attempt's stderr is not kept at all. */
+  readonly budgetSpent?: true;
 }
 
 const ignored: CapturedStderr = { stdio: "ignore", during: launch => launch() };
+const spent: CapturedStderr = { ...ignored, budgetSpent: true };
 
 /** Launcher side, synchronous so it never widens the authorization-to-spawn window. */
 export const captureWorkerStderr = (file: string | undefined, environment: NodeJS.ProcessEnv, runtime: string): CapturedStderr => {
@@ -86,17 +107,17 @@ export const captureWorkerStderr = (file: string | undefined, environment: NodeJ
   }
   // Bytes already written plus every live relay's full budget: never more than the run budget.
   const budget = WORKER_STDERR_MAX_BYTES - size - reserved(file);
-  if (budget <= 0) return ignored;
+  if (budget <= 0) return spent;
   const tools = process.platform === "win32" ? undefined : relayTools();
   if (process.platform !== "win32" && !tools) return ignored;
   let relay: ChildProcess;
   try {
     relay = !tools
-      ? spawn(runtime, ["-e", SCRIPT_RELAY], {
+      ? relaySpawn(runtime, ["-e", SCRIPT_RELAY], {
           stdio: ["pipe", "ignore", "ignore"], windowsHide: true,
           env: { ...process.env, FABRIC_STDERR_RELAY_FILE: file, FABRIC_STDERR_RELAY_LIMIT: String(budget) },
         })
-      : spawn("/bin/sh", ["-c", POSIX_RELAY, "fabric-worker-stderr", String(budget), file, tools.head, tools.cat], {
+      : relaySpawn("/bin/sh", ["-c", POSIX_RELAY, "fabric-worker-stderr", String(budget), file, tools.head, tools.cat], {
           stdio: ["pipe", "ignore", "ignore"], detached: true,
         });
   } catch {
@@ -148,10 +169,19 @@ export const readWorkerStderrTail = (file: string, bytes = TAIL_BYTES): string =
   }
 };
 
-/** The tail once this file's relays drained, so a just-exited worker's last lines are included. */
-export const readCapturedWorkerStderr = async (file: string): Promise<string> => {
-  await workerStderrSettled(file);
-  return readWorkerStderrTail(file);
+/** The tail for a transport handle. Only after the worker exited does it wait (bounded)
+ * for the relays to drain, so a just-exited worker's last lines are included; a worker
+ * that is still alive (e.g. a run whose contact was lost) is read at once, never waited on.
+ * When this attempt's stderr was not kept, an earlier attempt's tail is labelled as such. */
+export const readCapturedWorkerStderr = async (
+  file: string,
+  options: { workerExited: boolean; budgetSpent?: boolean },
+): Promise<string> => {
+  if (options.workerExited) await workerStderrSettled(file);
+  const tail = readWorkerStderrTail(file);
+  return options.budgetSpent && tail.trim()
+    ? `[this attempt's stderr was not kept: the run's ${WORKER_STDERR_MAX_BYTES / 1024} KiB stderr budget is spent; earlier attempts:]\n${tail}`
+    : tail;
 };
 
 /** In the worker: stop writing past the launcher's remaining budget (the relay enforces it

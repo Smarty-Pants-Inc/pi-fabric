@@ -7,7 +7,7 @@ import type { AgentNativeExitDiagnostic, AgentTransportLaunch } from "../types.j
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
 import { terminateWindowsTree } from "../../child-process-tree.js";
 import { observeLinuxDescendants } from "./process-observation.js";
-import { captureWorkerStderr } from "../worker-stderr.js";
+import { captureWorkerStderr, workerStderrSettled } from "../worker-stderr.js";
 
 export interface ExecFileResult {
   stdout: string;
@@ -316,7 +316,7 @@ export const spawnDetached = async (
   executionCustodian = false,
   /** Relay the worker's own stderr into this file, bounded per run; absent keeps it discarded. */
   stderrFile?: string,
-): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void> }> => {
+): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void>; stderrBudgetSpent?: true }> => {
   const runtime = await resolveScriptRuntime(runtimeOptionsForWorker(workerPath));
   const treeOwner = process.platform === "linux" ? await import("../../residency/launcher-owner.js") : undefined;
   assertTransportLaunchAllowed(authority);
@@ -347,6 +347,9 @@ export const spawnDetached = async (
     fs.rmSync(scopeRoot!, { recursive: true, force: true });
     assertTransportLaunchAllowed(authority);
     scope.warn(spawnError?.message ?? "systemd-run did not launch");
+    // Let the failed attempt's relay drain (bounded) so its reserved budget is returned
+    // to the fallback's capture; the callee re-checks launch authority after this await.
+    if (stderrFile) await workerStderrSettled(stderrFile);
     return spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian, stderrFile);
   }
   const pid = child.pid;
@@ -545,6 +548,7 @@ export const spawnDetached = async (
   const handle = {
     pid,
     closed,
+    ...(captured.budgetSpent ? { stderrBudgetSpent: true as const } : {}),
     primaryExit,
     nativeExit: () => nativeExit,
     lostContact: () => lost,
@@ -674,6 +678,9 @@ export const spawnDetached = async (
       assertTransportLaunchAllowed(authority);
       if (fs.existsSync(marker)) return handle; // admitted during teardown: never replay
       scope.warn(spawnError?.message ?? "systemd-run failed or scope admission timed out");
+      // Let the failed attempt's relay drain (bounded) so its reserved budget is returned
+      // to the fallback's capture; the callee re-checks launch authority after this await.
+      if (stderrFile) await workerStderrSettled(stderrFile);
       return await spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian, stderrFile);
     } finally { fs.rmSync(scopeRoot!, { recursive: true, force: true }); }
   }

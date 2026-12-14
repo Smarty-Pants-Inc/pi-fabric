@@ -279,6 +279,8 @@ const runFiles = new Set([
   // The Pi worker's settlement receipt (worker.ts savePiSettlementReceipt), written for every completed process run:
   // without it no such run was ever collected (smarty-dev#9855).
   "settlement.json",
+  // The process worker's own stderr, relayed by ProcessTransport and bounded per run.
+  "worker-stderr.log",
 ]);
 const runFile = (name: string): boolean => runFiles.has(name) ||
   /^manager-restored-result-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/.test(name) ||

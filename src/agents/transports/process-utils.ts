@@ -14,6 +14,7 @@ import {
   type TaskCgroupBoundary,
 } from "./task-cgroup.js";
 import { taskScopeWrapperSource } from "./task-scope-wrapper.js";
+import { captureWorkerStderr, workerStderrSettled } from "../worker-stderr.js";
 
 /** A bounded tree observation ended without proof of descendant exit. */
 export class ProcessTreeCustodyUnconfirmedError extends Error {
@@ -316,11 +317,13 @@ export const spawnDetached = async (
   /** Ordinary workers need time to run their five-second execution-child cleanup. */
   termGraceMs = STOP_TERM_MS,
   executionCustodian = false,
-): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; treeClosed?: Promise<void>; cgroup?: string; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void> }> => {
+  /** Relay the worker's own stderr into this file, bounded per run; absent keeps it discarded. */
+  stderrFile?: string,
+): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; treeClosed?: Promise<void>; cgroup?: string; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void>; stderrBudgetSpent?: true }> => {
   // No PR observer or timer is created on the unscoped/unsupported path.
   const scopedLinux = Boolean(scope && process.platform === "linux");
   if (!scopedLinux) {
-    return spawnDetachedLegacy(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian);
+    return spawnDetachedLegacy(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian, stderrFile);
   }
   const runtime = await resolveScriptRuntime(runtimeOptionsForWorker(workerPath));
   const treeOwner = process.platform === "linux" ? await import("../../residency/launcher-owner.js") : undefined;
@@ -374,7 +377,9 @@ export const spawnDetached = async (
     } catch { return false; }
     finally { if (fd !== undefined) fs.closeSync(fd); }
   };
-  const child = spawn(scope?.executable ?? runtime, scope ? [
+  const captured = captureWorkerStderr(stderrFile, childEnvironment, runtime);
+  const stderr = captured.stdio;
+  const child = captured.during(() => spawn(scope?.executable ?? runtime, scope ? [
     "--user", "--scope", `--slice=${scope.slice}`, "--quiet", "--collect", `--unit=${scopeUnit}`,
     ...(capped ? taskScopeProperties(memoryMaxBytes) : []), "--",
     "/bin/sh", "-c", capped ? taskScopeShim(gateFd) : 'while IFS= read -r line; do printf "%s\\n" "$line"; done < /proc/self/cgroup > "$1.cgroup" || exit 125; printf "admitted %s" "$2" > "$1" || exit 125; shift 2; exec "$@"',
@@ -384,9 +389,9 @@ export const spawnDetached = async (
     env: childEnvironment,
     detached: process.platform !== "win32",
     stdio: capped
-      ? ["ignore", "ignore", "ignore", ...(tracksExecution ? ["ipc" as const] : []), "pipe"]
-      : tracksExecution ? ["ignore", "ignore", "ignore", "ipc"] : "ignore",
-  });
+      ? ["ignore", "ignore", stderr, ...(tracksExecution ? ["ipc" as const] : []), "pipe"]
+      : tracksExecution ? ["ignore", "ignore", stderr, "ipc"] : ["ignore", "ignore", stderr],
+  }));
   let spawnError: Error | undefined;
   child.once("error", error => { spawnError = error; });
   const gate = capped ? child.stdio[gateFd] as import("node:stream").Writable | null : null;
@@ -407,7 +412,10 @@ export const spawnDetached = async (
     }
     assertTransportLaunchAllowed(authority);
     scope.warn(spawnError?.message ?? "systemd-run did not launch");
-    return spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian);
+    // Let the failed attempt's relay drain (bounded) so its reserved budget is returned
+    // to the fallback's capture; the callee re-checks launch authority after this await.
+    if (stderrFile) await workerStderrSettled(stderrFile);
+    return spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian, stderrFile);
   }
   const pid = child.pid;
   let birth: LinuxGroupMember | undefined;
@@ -786,6 +794,7 @@ export const spawnDetached = async (
   const handle = {
     pid,
     closed,
+    ...(captured.budgetSpent ? { stderrBudgetSpent: true as const } : {}),
     primaryExit: workerExited,
     nativeExit: () => nativeExit,
     lostContact: () => lost,
@@ -1051,7 +1060,10 @@ export const spawnDetached = async (
       // Report the stop only when the authorized uncapped fallback will proceed;
       // capped refusals and revoked launches already surface their own errors.
       scope.warn(admissionStopReason);
-      return await spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian);
+      // Let the failed attempt's relay drain (bounded) so its reserved budget is returned
+      // to the fallback's capture; the callee re-checks launch authority after this await.
+      if (stderrFile) await workerStderrSettled(stderrFile);
+      return await spawnDetached(workerPath, workerArguments, cwd, authority, environment, undefined, termGraceMs, executionCustodian, stderrFile);
     } finally {
       if (!gateReleased) gate?.destroy();
       if (!scratchRetained) fs.rmSync(scopeRoot!, { recursive: true, force: true });

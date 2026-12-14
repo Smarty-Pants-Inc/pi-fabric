@@ -26,6 +26,10 @@ import { processStartTime } from "./residency/process-identity.js";
 import { executionGroup, observeExecutionGroup } from "./worker/execution-group.js";
 import { waitForExecutionExit } from "./worker/execution-exit.js";
 import { createCrashFinisher } from "./worker/crash-finish.js";
+import { capCapturedStderr } from "./agents/worker-stderr.js";
+
+// The launcher may relay this process's stderr into a bounded run-directory file.
+capCapturedStderr();
 
 // ProcessTransport's native channel transfers the execution cleanup obligation
 // before spawning. Other transports have no channel and retain normal signals.

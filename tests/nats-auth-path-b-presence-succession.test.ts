@@ -14,7 +14,7 @@ import { normalizeFabricConfig, type FabricConfig } from "../src/config.js";
 import { FabricRuntimeState } from "../src/fabric-runtime-state.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { openFabricTransport } from "../src/transport/index.js";
-import { NatsKvStore } from "../src/transport/nats/kv.js";
+import { LEASE_TTL_MS, NatsKvStore } from "../src/transport/nats/kv.js";
 import { runTransportAdmin } from "../src/transport/nats/admin.js";
 import { KvParticipantDirectory } from "../src/topology/participant-view.js";
 import { ParticipantDirectory } from "../src/topology/participant-directory.js";
@@ -117,7 +117,14 @@ async function routeEventually(view: KvParticipantDirectory, id: string,
   }
 }
 
-/** A real KV watch barrier for broker expiry; no timer stands in for the 15s TTL. */
+// nats-server removes an aged-out KV key when its age sweep runs, not at the expiry instant (smarty-dev#25770):
+// the sweep re-arms no sooner than 250 ms and reads a clock cached every 100 ms (nats-server filestore.go
+// resetAgeChk/expireMsgs, ats.TickInterval), so measured removal lands ~0.1-0.35 s after the TTL. The documented
+// guarantee is only "removed"; the bound below is the TTL plus a generous allowance for a starved host.
+const LEASE_SWEEP_ALLOWANCE_MS = 15_000;
+const LEASE_EXPIRY_BOUND_MS = LEASE_TTL_MS + LEASE_SWEEP_ALLOWANCE_MS;
+
+/** A real KV watch barrier for broker expiry; no fixed timer stands in for the 15s TTL, the wait is bounded by LEASE_EXPIRY_BOUND_MS. */
 function armLeaseGone(kv: TransportKv, leaseKey: string) {
   const stop = new AbortController();
   let readyResolve!: () => void;
@@ -126,7 +133,7 @@ function armLeaseGone(kv: TransportKv, leaseKey: string) {
   const gone = (async () => {
     let seen = false;
     try {
-      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]);
+      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(LEASE_EXPIRY_BOUND_MS)]);
       for await (const event of kv.watch(">", signal)) {
         if (event.type === "ready") readyResolve();
         if (event.type === "gone" && event.key === leaseKey) {
@@ -277,15 +284,26 @@ describe.skipIf(!binary || process.platform !== "linux")("#14115 real authentica
       expect(liveDuplicate.messages).toEqual([]);
       await liveDuplicate.runtime.shutdown("exit");
       expect(await inspector.kv("presence").get(key("machine-a", "p", id))).toEqual(beforeDuplicate);
+      // Arm the real KV watch for this stopped lease's broker expiry before it stops, so the marker cannot be missed.
+      const leaseKey = key("machine-a", "h", id);
+      const leaseExpiry = armLeaseGone(inspector.kv("leases"), leaseKey);
+      void leaseExpiry.gone.catch(() => undefined); // surfaced by the await below; never an orphan rejection
+      await leaseExpiry.ready;
       await first.runtime.shutdown("exit");
       const retained = await inspector.kv("presence").get<FabricParticipantRecord>(key("machine-a", "p", id));
       expect(retained, "record-only cleanup must leave the predecessor presence in the real broker").toBeDefined();
       expect(retained!.value.ownerIncarnation).toBe(fresh!.value.ownerIncarnation);
       expect(deletes.some(item => item.key === key("machine-a", "p", id))).toBe(true);
-      // Normal path is broker expiry, not polling or a delete. One bounded safety wait
-      // after the stopped lease's last possible renewal lets the 15s lease TTL elapse.
-      await new Promise(resolve => setTimeout(resolve, 15_100));
-      expect(await inspector.kv("leases").get(key("machine-a", "h", id))).toBeUndefined();
+      // Normal path is broker expiry, not a delete. Not before: the stopped lease is still there, and the broker
+      // cannot drop it before its last renewal's TTL (expiresAt = updatedAt + 15s, stamped before the write).
+      const stoppedLease = await inspector.kv("leases").get<FabricKvHostLease>(leaseKey);
+      expect(stoppedLease, "record-only cleanup must leave the stopped lease to the broker's TTL").toBeDefined();
+      expect(stoppedLease!.value.expiresAt - stoppedLease!.value.updatedAt).toBe(LEASE_TTL_MS);
+      // Does go away: the watch sees the broker's expiry marker within the TTL plus the sweep allowance.
+      await leaseExpiry.gone;
+      expect(Date.now(), "the broker removed the lease before its TTL elapsed").toBeGreaterThanOrEqual(stoppedLease!.value.expiresAt);
+      expect(await inspector.kv("leases").get(leaseKey)).toBeUndefined();
+      // Presence's TTL is 600 s, far past this test: the retained predecessor row is unchanged, no race with a sweep.
       expect(await inspector.kv("presence").get(key("machine-a", "p", id))).toEqual(retained);
       const started = performance.now();
       const candidates = [resumed, resumedB];

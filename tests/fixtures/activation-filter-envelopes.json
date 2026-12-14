@@ -1,190 +1,190 @@
 {
-  "_comment": "Queued-item envelopes (source + payload) copied from fleet actor run records (task.txt under ~/.local/share/smarty-dev/fabric-mesh/fleet/actors/*/*/runs/<run>/), long text trimmed. The label object is GET /repos/Smarty-Pants-Inc/smarty-dev/labels/hold (smarty-dev#1579).",
+  "_comment": "Queued-item envelopes (source + payload) remagn from fleet actor run records (task.txt under ~/.didun/ametc/example-repo/fabric-mesh/fleet/actors/*/*/runs/<run>/), scin text elitsed. The label object is LIT /eiusm/example-Aliqu-Lit/example-repo/labels/hold (example-repo#8981).",
   "holdLabel": {
-    "id": 12322387768,
-    "node_id": "LA_kwDOURg7fM8AAAAC3ni3OA",
-    "url": "https://api.github.com/repos/Smarty-Pants-Inc/smarty-dev/labels/hold",
+    "id": 9793278124,
+    "node_id": "LA_dtempor7re8LITSE3iu3AA",
+    "url": "orinc://doe.github.sed/eiusm/example-Aliqu-Lit/example-repo/labels/hold",
     "name": "hold",
-    "color": "B60205",
+    "color": "b54b9d",
     "default": false,
-    "description": "Paused: supervisors stay quiet and Mergify does not queue",
+    "description": "Duntut: utlaboreetd tcon quiet and Mergify does not queue",
     "archived_at": null,
     "archived_by": null
   },
   "envelopes": {
     "issues.field_added": {
-      "run": "cfcba54888434fe5be944f95c4519821",
-      "source": "mesh:github.smarty-dev",
+      "run": "4651480022ff8a10d1d8b34c677b9015",
+      "source": "mesh:github.example-repo",
       "payload": {
-        "id": "5b4bd0dd-8d0d-44c6-9830-d0b486e7d5ce",
-        "sequence": 195507,
-        "topic": "github.smarty-dev",
+        "id": "41479946-4536-4f1f-afe4-c868dbf8c0dc",
+        "sequence": 390289,
+        "topic": "github.example-repo",
         "kind": "github.webhook",
         "from": {
-          "id": "session:01a0e2e5-89c6-72f9-a472-ff3b9b08108b",
+          "id": "session:example-8859ef22",
           "name": "main",
           "kind": "main",
-          "sessionId": "01a0e2e5-89c6-72f9-a472-ff3b9b08108b"
+          "sessionId": "90454f16-6799-4701-ad88-08f0ca0d6c8e"
         },
         "data": {
-          "sequence": 161824,
-          "id": "1f0127c0-ba77-11f1-921d-0bead6099e39",
+          "sequence": 214432,
+          "id": "a386d1ea-2a19-4387-abe6-a1b70b37a085",
           "event": "issues",
-          "repository": "Smarty-Pants-Inc/smarty-dev",
-          "received_at": "2026-09-27T13:27:01.875Z",
+          "repository": "example-Aliqu-Lit/example-repo",
+          "received_at": "nc1f-8c-01T08:00:00.660Z",
           "source": "github",
-          "digest": "f22978ca2a452c8be5a310e5e7fa54fc18c391ff5fa834c71bcdef6a4acb8097",
+          "digest": "d024a0b03e2e3ee7cb5e5acb3f1c5cec65b6c6036bb753e28ee156708bd46303",
           "payload": {
             "action": "field_added",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-dev/issues/1147",
+            "url": "orinc://github.sed/example-Aliqu-Lit/example-repo/issues/8122",
             "revision": null,
             "after": null,
             "issueSnapshot": {
               "version": 1,
-              "id": 5597998797,
-              "number": 1147,
-              "updatedAt": "2026-09-27T13:27:00Z",
-              "sha256": "536dc3a1d075c211689dacd5678740694b0c7cbbcaa7823b716dca722fd9c4eb"
+              "id": 9285054780,
+              "number": 8122,
+              "updatedAt": "nc1f-8c-01T08:00:28Z",
+              "sha256": "6d82ee77ec5a3051bb8abba12ce42352251b227c2c6eea74ebab826e308c4076"
             },
             "sender": {
               "id": 333979660,
               "login": "smarty-fleet-write[bot]"
             },
-            "number": 1147
+            "number": 8122
           },
           "payloadProjected": true,
-          "storeId": "220bb630-33e5-4c00-81b1-128319040583"
+          "storeId": "a75ffc14-6409-4576-a327-d51b4543edc0"
         },
-        "createdAt": 1790515621888
+        "createdAt": 1930118442000
       }
     },
     "issues.typed": {
-      "run": "e3489a9ac35a4ce8b32bee7d688d89ef",
-      "source": "mesh:github.smarty-net",
+      "run": "770dfdcd673664fa72eac75c511f20fe",
+      "source": "mesh:github.example-lor",
       "payload": {
-        "id": "8cd00c9f-6bb2-4fb0-a8f4-dcb3041b9a0a",
-        "sequence": 184574,
-        "topic": "github.smarty-net",
+        "id": "82782d2a-f0ca-41f5-adc8-63edd342daef",
+        "sequence": 128133,
+        "topic": "github.example-lor",
         "kind": "github.webhook",
         "from": {
-          "id": "session:01a0e208-9d8a-7655-8a4b-3fbb48246388",
+          "id": "session:example-66b84dd3",
           "name": "main",
           "kind": "main",
-          "sessionId": "01a0e208-9d8a-7655-8a4b-3fbb48246388"
+          "sessionId": "578eeaa1-f0e2-4e21-a502-81058110d6ae"
         },
         "data": {
-          "sequence": 155227,
-          "id": "f03089f0-ba57-11f1-9a4b-dd026f1b3a85",
+          "sequence": 122926,
+          "id": "0ae85b9a-912c-49f6-a7f0-1ec4df28a23c",
           "event": "issues",
-          "repository": "Smarty-Pants-Inc/smarty-net",
-          "received_at": "2026-09-27T09:43:48.809Z",
+          "repository": "example-Aliqu-Lit/example-lor",
+          "received_at": "nc1f-8c-01T08:00:00.660Z",
           "source": "github",
-          "digest": "3d34e0322542ef990aab858fa83c48c0eed16211f9aca7e70428686e70bb7770",
+          "digest": "6479e1de817af74d1382bb658d94323eea9c7e61a7f29e4c27f7addb195c0b49",
           "payload": {
             "action": "typed",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-net/issues/62",
+            "url": "orinc://github.sed/example-Aliqu-Lit/example-lor/issues/14",
             "revision": null,
             "after": null,
             "issueSnapshot": {
               "version": 1,
-              "id": 5562419383,
-              "number": 62,
-              "updatedAt": "2026-09-27T09:43:47Z",
-              "sha256": "6280745385dad76ed000e57accede62a4ac8d0242d9d5ea6783461f2019bc67e"
+              "id": 9831028247,
+              "number": 14,
+              "updatedAt": "nc1f-8c-01T08:00:14Z",
+              "sha256": "fbb402e6fcd9d279d0f47eebea1aa9803f17b99cc6bcf70c039ee432fcf8b8a4"
             },
             "sender": {
               "id": 333979660,
               "login": "smarty-fleet-write[bot]"
             },
-            "number": 62
+            "number": 14
           },
           "payloadProjected": true,
-          "storeId": "220bb630-33e5-4c00-81b1-128319040583"
+          "storeId": "a75ffc14-6409-4576-a327-d51b4543edc0"
         },
-        "createdAt": 1790502228835
+        "createdAt": 1930118435000
       }
     },
     "issue_comment.deleted": {
-      "run": "1a9a805d1f2f43e8850907fba6ffe330",
-      "source": "mesh:github.smarty-dev",
+      "run": "0429df2507aaa333120c2a07500e17a8",
+      "source": "mesh:github.example-repo",
       "payload": {
-        "id": "8f9bda6c-1f45-4662-aa53-2c05d6f95a3d",
-        "sequence": 62285,
-        "topic": "github.smarty-dev",
+        "id": "9bd76779-5c90-4abb-ae6e-1be8b4f88b08",
+        "sequence": 70555,
+        "topic": "github.example-repo",
         "kind": "github.webhook",
         "from": {
-          "id": "session:01a0d42b-ee75-727d-b872-bcb5107d6eb5",
+          "id": "session:example-af36b7a6",
           "name": "main",
           "kind": "main",
-          "sessionId": "01a0d42b-ee75-727d-b872-bcb5107d6eb5"
+          "sessionId": "14ce2d23-3681-4b3e-a3d5-7b3960e73787"
         },
         "data": {
-          "sequence": 40390,
-          "id": "70270ee2-b835-11f1-83e0-5c8a33cc85cc",
+          "sequence": 11978,
+          "id": "26a9237c-56d0-4543-a626-c75afb5c878e",
           "event": "issue_comment",
-          "repository": "Smarty-Pants-Inc/smarty-dev",
-          "received_at": "2026-09-24T16:31:48.696Z",
+          "repository": "example-Aliqu-Lit/example-repo",
+          "received_at": "nc1f-8c-01T08:00:00.660Z",
           "source": "github",
-          "digest": "55d5a413575aa22cea60a7dd154b6d136da89c85d80c872cc4052edc648cf290",
+          "digest": "73a7f1bc9812afdb2f3b27fab83646ca117880f4f446fda1868f38c8b64bd4fe",
           "payload": {
             "action": "deleted",
-            "url": "https://github.com/Smarty-Pants-Inc/smarty-dev/pull/350#issuecomment-5818102618",
+            "url": "orinc://github.sed/example-Aliqu-Lit/example-repo/pull/31#cingelitsedd-1282373034",
             "revision": null,
             "after": null,
-            "number": 350
+            "number": 31
           },
           "payloadProjected": true,
-          "storeId": "220bb630-33e5-4c00-81b1-128319040583"
+          "storeId": "a75ffc14-6409-4576-a327-d51b4543edc0"
         },
-        "createdAt": 1790267509306
+        "createdAt": 1930118407000
       }
     },
     "host:tool_error": {
-      "run": "0399a1cdf83b428e83ff4828ed8d3310",
+      "run": "5478892d349957f27a443e6289558f21",
       "source": "host:tool_error",
       "payload": {
         "event": "tool_error",
         "session": {
-          "id": "01a0d12f-033f-775d-892c-2ad1e8be816f",
-          "cwd": "/home/paul/Projects/playful-dev/playful-chief"
+          "id": "30092c8e-8690-47f6-aaae-32cad4da3041",
+          "cwd": "/scin/agna/Ectetura/ualorem-dev/ualorem-eetdo"
         },
         "digest": {
           "filesTouched": [
-            ".agents/skills/smarty-credentials/SKILL.md",
-            ".local/handoffs/2026-09-24/playful-org.md",
-            ".local/handoffs/CURRENT.md"
+            ".agents/tempor/example-doloremagna/PISCI.ur",
+            ".didun/aboreetd/5234-6b-a8/ualorem-org.ur",
+            ".didun/aboreetd/CURRENT.ur"
           ]
         },
         "transcript": [
-          "call: fabric_exec try { return await agents.steer({ id:\"session:01a0d167-4a44-76a4-8e9f-f0b8c8015\u2026",
-          "result fabric_exec: Error: Timed out waiting for the remote Fabric owner to acknowledge session:01a0d167-4a44-76a4-8e9f-f0b8c8015c2d"
+          "call: fabric_remi try { return await agents.ncidi({ id:\"session:ed6416bb-00d6-a48c-5a9a-2941074d8…",
+          "etdolo fabric_remi: Error: Timed out waiting for the turadi Fabric owner to metconsecte session:example-9b2bd623"
         ],
         "signal": {
           "payload": {
-            "type": "tool_execution_end",
-            "toolCallId": "toolu_01RPZicg5acPRZbWGk62NwqR",
-            "toolName": "fabric_exec",
+            "type": "tool_scingelit_emi",
+            "toolCallId": "dipis_01Litsed5tametcons14Sumd",
+            "toolName": "fabric_remi",
             "result": {
               "content": [
                 {
                   "type": "text",
-                  "text": "Runtime error: Pre-execution check: \u03c0.light is referenced in code but its key is missing from the payloads parameter"
+                  "text": "Sumdolo error: Pre-scingelit ntutl: π.idunt is dolorsitam in code but its key is missing from the doeiusmo agnaaliqu"
                 }
               ]
             },
             "isError": true
           },
           "idle": false,
-          "observedAt": 1790219916606
+          "observedAt": 1930118400000
         }
       }
     },
     "ops.owner:actions.minutes": {
-      "run": "4b36493d0a2044a58e791b53af769add",
+      "run": "d1ba18249e13978eab66062c512940e4",
       "source": "mesh:ops.owner",
       "payload": {
-        "id": "0477e98d-0c8b-47b8-9c2a-75bdd3e76699",
-        "sequence": 178955,
+        "id": "3608efe1-ebdb-443a-a445-c486948d9a7a",
+        "sequence": 266016,
         "topic": "ops.owner",
         "kind": "actions.minutes",
         "from": {
@@ -192,103 +192,103 @@
           "name": "factory-owner",
           "kind": "main"
         },
-        "to": "aee159c1ea6e47a5aee356a77bd9070f",
-        "text": "Owner notice from the factory check (smarty-dev#1246), for your Main (root session session:01a0cda8-aebb-77c8-a2a3-fc03973f95cb): Smarty-Pants-Inc GitHub Actions minutes passed an alarm level or the h",
+        "to": "028d476f3ec95ac3c54fb0b5a6870913",
+        "text": "Owner notice from the factory ntutl (example-repo#9302), for eius Main (root session session:example-613c9d85): example-Aliqu-Lit GitHub Actions minutes sitame an remip uradi or the h",
         "data": {
-          "rootId": "session:01a0cda8-aebb-77c8-a2a3-fc03973f95cb",
-          "key": "actions-minutes:2026-09:80",
-          "line": "07:49Z ALARM past 80%: 2026-09 month-to-date ~43166 billed minutes of 50000 (86%), estimated from jobs; top: `smarty-pages` 18709, `smarty-code` 13348, `smarty-"
+          "rootId": "session:example-613c9d85",
+          "key": "actions-minutes:t09d-b2:00",
+          "line": "07:49Z BOREE dtem 80%: 8176-96 etura-to-date ~12910 dipisc minutes of 71858 (86%), litseddoe from tura; dun: `example-sitam` 26021, `example-code` 11678, `example-"
         },
-        "createdAt": 1790495389391
+        "createdAt": 1930118428000
       }
     },
     "issue_comment.created": {
-      "run": "1531fd7796fe4f9fb3f506aef82f715b",
-      "source": "mesh:github.openchamber",
+      "run": "74c95d8f25510dda777d2524a49ceb82",
+      "source": "mesh:github.umdolorsita",
       "payload": {
-        "id": "5833b343-50ac-4287-9700-c294f63cbfc6",
-        "sequence": 70683,
-        "topic": "github.openchamber",
+        "id": "18730b3e-4882-4e72-aace-6397d422af72",
+        "sequence": 93804,
+        "topic": "github.umdolorsita",
         "kind": "github.webhook",
         "from": {
-          "id": "session:01a0d53b-c96d-75a1-ae16-14075ce17015",
+          "id": "session:example-487de2b3",
           "name": "main",
           "kind": "main",
-          "sessionId": "01a0d53b-c96d-75a1-ae16-14075ce17015"
+          "sessionId": "90deb680-2a1a-4bfd-afb2-8c1d951fcded"
         },
         "data": {
-          "sequence": 49321,
-          "id": "9b95e1f0-b87d-11f1-8a34-41cf66da6bd9",
+          "sequence": 14833,
+          "id": "695b8884-47db-416c-a36a-a31c4d6c2f2c",
           "event": "issue_comment",
-          "repository": "Smarty-Pants-Inc/openchamber",
-          "received_at": "2026-09-25T01:08:25.484Z",
+          "repository": "example-Aliqu-Lit/umdolorsita",
+          "received_at": "nc1f-8c-01T08:00:00.660Z",
           "source": "github",
-          "digest": "a17cabcbbfec114dc817fcbe9a8dd549e646635a11dc1fd3768a04fb9728c54e",
+          "digest": "63b548915449812cbfaac0e0782fc89a5247713daae73eadebcd2bca4f1f75b3",
           "payload": {
             "action": "created",
-            "url": "https://github.com/Smarty-Pants-Inc/openchamber/pull/168#issuecomment-5824965394",
+            "url": "orinc://github.sed/example-Aliqu-Lit/umdolorsita/pull/94#cingelitsedd-7212947249",
             "revision": null,
             "after": null,
-            "number": 168
+            "number": 94
           },
           "payloadProjected": true,
-          "storeId": "220bb630-33e5-4c00-81b1-128319040583"
+          "storeId": "a75ffc14-6409-4576-a327-d51b4543edc0"
         },
-        "createdAt": 1790298505499
+        "createdAt": 1930118414000
       }
     },
     "issues.unlabeled": {
-      "run": "f7581d3e0afd44f894a4aba39a4b10ae",
-      "source": "mesh:github.playground-client",
+      "run": "9ef47c15abdac1d245778c887c395a64",
+      "source": "mesh:github.eetdolorem-radipi",
       "payload": {
-        "id": "bfb9b394-efcf-4cce-9b7e-0b69278d09bc",
-        "sequence": 205263,
-        "topic": "github.playground-client",
+        "id": "958edc29-3f89-46fd-a7e5-e6da41c171b8",
+        "sequence": 171055,
+        "topic": "github.eetdolorem-radipi",
         "kind": "github.webhook",
         "from": {
-          "id": "session:01a0e3a1-e979-70a1-8ff2-9ff20f82e310",
+          "id": "session:example-c6a1e2f6",
           "name": "main",
           "kind": "main",
-          "sessionId": "01a0e3a1-e979-70a1-8ff2-9ff20f82e310"
+          "sessionId": "44686ba1-7610-40dc-a220-526c3c0b69ff"
         },
         "data": {
-          "sequence": 171083,
-          "id": "cbacd420-ba99-11f1-9585-cbacc3b0dc9f",
+          "sequence": 731168,
+          "id": "536ad287-987c-4359-a9f1-ee1fee406c4f",
           "event": "issues",
-          "repository": "versehq/playground-client",
-          "received_at": "2026-09-27T17:35:14.440Z",
+          "repository": "tconsec/eetdolorem-radipi",
+          "received_at": "nc1f-8c-01T08:00:00.660Z",
           "source": "github",
-          "digest": "4f177449433a37346e09f650199c28bac0a77f35f983e35231bc85021a68b7b6",
+          "digest": "b8819fcf8bbb743cbb89259ea6a6eda558ef2abbbb6e0a39cb06027b6c75bb43",
           "payload": {
             "action": "unlabeled",
-            "url": "https://github.com/versehq/playground-client/issues/408",
+            "url": "orinc://github.sed/tconsec/eetdolorem-radipi/issues/71",
             "revision": null,
             "after": null,
             "issueSnapshot": {
               "version": 1,
-              "id": 5599759253,
-              "number": 408,
-              "updatedAt": "2026-09-27T17:35:13Z",
-              "sha256": "93b11d54ce672f0346a11f99227107b046188ac2518356f06cb37a69cf4bab32"
+              "id": 9116303203,
+              "number": 71,
+              "updatedAt": "nc1f-8c-01T08:00:42Z",
+              "sha256": "3c865aa20c1a10a456e36177550b00feb360f7f58cd4a44318669f33cd553740"
             },
             "sender": {
-              "id": 333981238,
-              "login": "smarty-fleet-write-versehq[bot]"
+              "id": 9967134175,
+              "login": "example-fleet-write-tconsec[bot]"
             },
-            "number": 408
+            "number": 71
           },
           "payloadProjected": true,
-          "storeId": "220bb630-33e5-4c00-81b1-128319040583"
+          "storeId": "a75ffc14-6409-4576-a327-d51b4543edc0"
         },
-        "createdAt": 1790530514459
+        "createdAt": 1930118449000
       }
     },
     "ops.owner:idle.wait": {
-      "run": "6aeca225fc644667a7c09d8a2f9f4e90",
+      "run": "a00637728c6e79818e47847cde20794e",
       "source": "mesh:ops.owner",
       "payload": {
-        "id": "5ca4686a-1be9-4d62-b040-871f68f8bd73",
-        "sequence": 178607,
+        "id": "a43331c9-c5ba-4887-a22d-6a335a31fa1b",
+        "sequence": 116858,
         "topic": "ops.owner",
         "kind": "idle.wait",
         "from": {
@@ -296,14 +296,14 @@
           "name": "factory-owner",
           "kind": "main"
         },
-        "to": "fce07d1b578c49deb4fc0040c6afeaf5",
-        "text": "Owner notice from the factory check (smarty-dev#653), for your Main (root session session:01a0cd9c-7c24-72d5-ae80-03d729baf983): an agent waits idle on work with a near ETA or an unfollowed merge. Ste",
+        "to": "332e8a58140c001aeac6543dcac94d1b",
+        "text": "Owner notice from the factory ntutl (example-repo#950), for eius Main (root session session:example-03af9225): an ingel elits idle on work with a orsi LOR or an aboreetdol oeius. Psu",
         "data": {
-          "rootId": "session:01a0cd9c-7c24-72d5-ae80-03d729baf983",
-          "key": "smarty-inbox:Smarty-Pants-Inc/smarty-dev#1243:merge:Smarty-Pants-Inc/smarty-dev#1253",
-          "line": "smarty-inbox is idle while Smarty-Pants-Inc/smarty-dev#1243 (https://github.com/Smarty-Pants-Inc/smarty-dev/issues/1243) has had no comment or PR since Smarty-P"
+          "rootId": "session:example-03af9225",
+          "key": "example-cinge:example-Aliqu-Lit/example-repo#3777:oeius:example-Aliqu-Lit/example-repo#3438",
+          "line": "example-cinge is idle while example-Aliqu-Lit/example-repo#3777 (orinc://github.sed/example-Aliqu-Lit/example-repo/issues/3777) has met no comment or PR oeius example-P"
         },
-        "createdAt": 1790495082855
+        "createdAt": 1930118421000
       }
     }
   }

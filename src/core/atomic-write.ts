@@ -1272,5 +1272,3 @@ export class MeshBackgroundQueue {
     for (const item of this.#pending.splice(0)) item.attempted();
   }
 }
-
-// CI timing probe: comment only, reverted in the next commit.

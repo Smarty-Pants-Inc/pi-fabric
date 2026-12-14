@@ -113,10 +113,12 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   never makes a lease fresher. A later sample with the same source clocks as an elided one (a
   replay), or as a distinct one skipped as expired, keeps that sample's observation, as it would had
   it been written. The agent holds these in memory only while the lease file is still the same
-  incarnation, and drops them on the next write, removal or complete pass that no longer matches; a
-  restart of the agent forgets them. Known limit: a replay of a skipped sample that arrives after a
-  restart is anchored at its own, later observation, so that lease can read live for up to one
-  lease period (at most 15 s) longer than a written sample's would have. Row
+  incarnation, and drops them on the next write or removal, or on the next complete pass that commits
+  through the state transaction (a pass that only renews leases does not reconcile them; one that drops
+  a host always commits), once they no longer match; a restart of the agent forgets them. Known
+  limit: a replay of a skipped sample that arrives after a restart is anchored at its own, later
+  observation, so that lease can read live for up to one lease period (at most 15 s) longer than a
+  written sample's would have. Row
   changes, first installs, recovery and replay, partial passes, withdrawal, and unsampled or
   tokenless input (whose incarnation comes from the held row) always write. Agents advertise the
   additive hello capability `retainedRenewals: true`; only then may the hub ask that agent's mirror

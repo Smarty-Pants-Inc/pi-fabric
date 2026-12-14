@@ -2895,10 +2895,11 @@ export class StoreBridgeSide implements BridgeSide {
     if (!final && !partial && !halted()) this.#pruneElidedSamples();
   }
 
-  /** After a successful complete pass, keep an elided sample only for a lease this link still holds as the same
-   * incarnation whose file is still on disk (the one case #asElided serves). A file that is already missing,
-   * replaced or reaped elsewhere, or a row that is gone, never reaches a write or the removal path that
-   * forgets it, so reconcile here: the cache stays within the current membership. */
+  /** After a successful complete pass that took the state-transaction path, keep an elided sample only for a lease
+   * this link still holds as the same incarnation whose file is still on disk (the one case #asElided serves). A
+   * file that is already missing, replaced or reaped elsewhere, or a row that is gone, never reaches a write or the
+   * removal path that forgets it, so reconcile here: the cache stays within the current membership. The lease-only
+   * probe path returns before this; it removes no row, and a pass that drops a host always takes this path. */
   #pruneElidedSamples(): void {
     for (const [id, elided] of this.#elidedSamples) {
       const entry = this.store.get(keyFor(HOST_PREFIX, id), { fresh: true });

@@ -2,9 +2,10 @@
 // turns of its own, which would hide the starvation). One agent-side StoreBridgeSide behind the worker's own
 // MessagePort transport (serveBridgeAgentOnPort), so each request arrives as an event-loop message as in production:
 // a renewal pass of N leases with every rename under the mesh delayed synchronously by DELAY ms, and the
-// hub's read-only lease sample sent once the pass is inside that work. With MODE `release`, the unlink and
-// rmdir of a lock release are delayed as well: a custody sweep unwinds 2 such operations per gate. Prints
-// one JSON line that counts the delayed release operations (pinned unlinks and rmdirs).
+// hub's read-only lease sample sent once the pass is inside that work. With MODE `release`, the removal half
+// of a lock release is delayed as well: a custody sweep unwinds 2 such operations per gate. Prints one JSON
+// line that counts the delayed release operations (pinned unlinks and rmdirs on Linux, removals of a gate
+// released by name elsewhere).
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel } from "node:worker_threads";
@@ -39,12 +40,15 @@ port2.on("message", line => {
   const reply = JSON.parse(line);
   if (typeof reply.id === "number") replies.set(reply.id, { at: performance.now(), ok: reply.ok });
 });
-const realRename = fs.renameSync, realUnlink = fs.unlinkSync, realRmdir = fs.rmdirSync;
+const realRename = fs.renameSync, realUnlink = fs.unlinkSync, realRmdir = fs.rmdirSync, realRm = fs.rmSync;
 const blocker = new Int32Array(new SharedArrayBuffer(4));
-let renames = 0, releaseOps = 0, pinnedUnlinks = 0, rmdirs = 0, sampledAt;
+/** A custody gate released by name (no /proc/self/fd pin: not Linux) is first renamed to `<lock>.released.<token>`. */
+const RELEASED = /\.released\.[^\\/]+$/;
+let renames = 0, releaseOps = 0, pinnedUnlinks = 0, rmdirs = 0, releasedRenames = 0, releasedRemoves = 0, sampledAt;
 fs.renameSync = (from, to) => {
   realRename(from, to);
   if (!String(to).startsWith(dir)) return;
+  if (RELEASED.test(String(to))) releasedRenames += 1;
   Atomics.wait(blocker, 0, 0, delayMs);
   if (++renames === 12) {
     sampledAt = performance.now();
@@ -70,6 +74,20 @@ if (mode === "release") {
   };
   fs.unlinkSync = slow(realUnlink, "unlink");
   fs.rmdirSync = slow(realRmdir, "rmdir");
+  // Off Linux there is no pin: custody-lock.ts releases a gate by name through verifiedRemove's fallback, a rename
+  // to `<lock>.released.<token>` (delayed above, as every rename) and then fs.rmSync of that name, which neither
+  // unlinkSync nor rmdirSync sees. Delay and count that removal, or the release would go unproven there.
+  fs.rmSync = (target, ...rest) => {
+    try { return realRm(target, ...rest); }
+    finally {
+      const text = String(target);
+      if (text.startsWith(dir) && RELEASED.test(text)) {
+        releaseOps += 1;
+        releasedRemoves += 1;
+        Atomics.wait(blocker, 0, 0, delayMs);
+      }
+    }
+  };
 }
 let turns = 0, running = true, last = performance.now(), maxNoTurnMs = 0;
 const tick = () => {
@@ -88,10 +106,11 @@ running = false;
 fs.renameSync = realRename;
 fs.unlinkSync = realUnlink;
 fs.rmdirSync = realRmdir;
+fs.rmSync = realRm;
 port2.postMessage({ end: true });
 await serving; // closes the store and the port
 port2.close();
 const mirror = replies.get(1), sample = replies.get(2);
-process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mode, releaseOps, pinnedUnlinks, rmdirs, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
+process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mode, releaseOps, pinnedUnlinks, rmdirs, releasedRenames, releasedRemoves, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
   mirrorMs: mirror && Math.round(mirror.at - sentAt), sampleMs: sample && sampledAt !== undefined ? Math.round(sample.at - sampledAt) : null,
   sampleBeforeMirrorMs: mirror && sample ? Math.round(mirror.at - sample.at) : null, turns, maxNoTurnMs: Math.round(maxNoTurnMs) })}\n`);

@@ -269,9 +269,13 @@ describe.each(backends)("lease-only renewal skips (%s)", backend => {
     }) as typeof fs.statSync);
     expect(await f.leaseRenames(() => f.pass())).toBe(6);
     expect(f.store.writeBatch).toHaveBeenCalled();
-    // The file backend plans inside its prepare (no revision view) and that plan reads each lease once, as
-    // on the base revision (6 there too). Renewal ordering adds no read: it had added one scan (12 in all).
-    expect(reads).toHaveLength(backend === "sqlite" ? 0 : f.ids.length);
+    // What prepare reads anyway, as on the base revision: the file backend plans inside it (no revision view),
+    // one stat per lease. sqlite plans before it; its recheck of the plan's lease stamp (hostLeaseDirectoryStamp)
+    // is one directory stat, except on Windows, where a replace need not move the directory's mtime, so the
+    // stamp stats each lease file. Renewal ordering may add none: before it read the disk deadlines ahead of
+    // writeBatch, it added one read per lease here (sqlite 6 and file 12 on Linux).
+    const allowed = backend === "file" || process.platform === "win32" ? f.ids.length : 0;
+    expect(reads.length).toBeLessThanOrEqual(allowed);
   });
 });
 
@@ -294,16 +298,23 @@ describe("slow mirror pass on the agent's one thread", () => {
     const { stdout } = await run(process.execPath, [path.join(bundle, "agent.js"), dir, backend, "48", "25", mode], { timeout: 80_000 });
     const result = JSON.parse(stdout.trim().split("\n").at(-1)!) as { mirrorOk: boolean; sampleOk: boolean; mirrorMs: number;
       sampleMs: number; sampleBeforeMirrorMs: number; turns: number; maxNoTurnMs: number; releaseOps: number;
-      pinnedUnlinks: number; rmdirs: number };
+      pinnedUnlinks: number; rmdirs: number; releasedRenames: number; releasedRemoves: number };
     console.log("slow-pass ingress", JSON.stringify(result));
     expect(result).toMatchObject({ mirrorOk: true, sampleOk: true });
-    // The injected delays are counted, so a release that dodged them (the pinned owner unlink goes through
-    // /proc/self/fd, not the mesh path) cannot pass for a slow one: each gate's release is one unlink plus one rmdir.
+    // The injected delays are counted, so a release that dodged them cannot pass for a slow one. Each gate's
+    // release takes the platform's own path (custody-lock.ts): on Linux the pinned release, one unlink through
+    // /proc/self/fd (not the mesh path) plus one rmdir; elsewhere there is no pin, and the gate is released by
+    // name, a rename to `<lock>.released.<token>` plus an rmSync of that name.
     if (mode === "release") {
-      expect(result.rmdirs).toBeGreaterThanOrEqual(48);
-      if (process.platform === "linux") expect(result.pinnedUnlinks).toBe(result.rmdirs);
-      expect(result.releaseOps).toBeGreaterThanOrEqual(result.pinnedUnlinks + result.rmdirs);
-    } else expect(result).toMatchObject({ releaseOps: 0, pinnedUnlinks: 0, rmdirs: 0 });
+      if (process.platform === "linux") {
+        expect(result.rmdirs).toBeGreaterThanOrEqual(48);
+        expect(result.pinnedUnlinks).toBe(result.rmdirs);
+      } else {
+        expect(result.releasedRemoves).toBeGreaterThanOrEqual(48);
+        expect(result.releasedRenames).toBeGreaterThanOrEqual(result.releasedRemoves);
+      }
+      expect(result.releaseOps).toBeGreaterThanOrEqual(result.pinnedUnlinks + result.rmdirs + result.releasedRemoves);
+    } else expect(result).toMatchObject({ releaseOps: 0, pinnedUnlinks: 0, rmdirs: 0, releasedRemoves: 0 });
     // The pass stays slow (48 leases, several 25 ms renames each); only the gaps between effects change.
     expect(result.mirrorMs).toBeGreaterThan(2_000);
     expect(result.sampleMs).toBeLessThan(750);

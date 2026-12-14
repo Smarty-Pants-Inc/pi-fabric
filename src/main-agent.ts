@@ -610,8 +610,11 @@ export class MainAgentController implements FabricMainAgentTarget {
   #providerWake: ReturnType<typeof setTimeout> | undefined;
   #providerReleaseUntil: number | undefined;
   // Never place a second native continuation beyond a retry whose outcome is still unknown.
-  #providerAttempt: { phase: "starting"; items: readonly HeldAgentMessage[] } | { phase: "running" } | undefined;
+  // preparing: Pi took an alarmed probe at idle and went busy for it, so a return to idle without
+  // agent_start is a rejection before the run started (#watchProbeAdmission), not a deferred send.
+  #providerAttempt: { phase: "starting"; items: readonly HeldAgentMessage[]; preparing?: true } | { phase: "running" } | undefined;
   get #providerAttemptInFlight(): boolean { return this.#providerAttempt !== undefined; }
+  #probeAdmissionWatch: ReturnType<typeof setInterval> | undefined;
   // smarty-dev#8742: a non-retryable provider error is never backoff. recovering waits for idle,
   // compacting runs ctx.compact once, probation allows one attempt, alarmed holds until owner
   // input or a successful turn. One alarm per incident.
@@ -775,6 +778,7 @@ export class MainAgentController implements FabricMainAgentTarget {
   prepareReload(): void {
     this.#bindingsLive = false;
     this.#reloading = true;
+    this.#stopProbeAdmissionWatch();
     this.#stopWake();
     this.#stopProviderDeadDeadline();
   }
@@ -1823,14 +1827,17 @@ export class MainAgentController implements FabricMainAgentTarget {
     };
     on("agent_before_settle", (event, ctx) => settleGate(event, ctx));
     on("agent_settled", (event, ctx) => {
+      // Read before the final settle clears the run's refusal or retry veto.
+      const declined = this.#runRecoverySuppressed || ctx.signal?.aborted === true || event.aborted === true ||
+        (event as { outcome?: string }).outcome === "aborted";
       settleGate(event, ctx, true);
       // Success and classified failure already consumed the attempt. Cancellation, refusal
       // and a retry veto end it too, but neither earn a new early wake nor retry the context.
       // Never settle a new handoff deferred by Pi until these handlers finish.
       if (this.#providerAttempt?.phase === "running") {
         // Only a successful turn ends an alarmed incident: a probe ended by a veto, refusal or abort
-        // keeps the alarm and waits one more re-probe interval.
-        this.#endProviderAttempt();
+        // keeps the alarm, but that context is never sent again automatically (no continuation).
+        this.#endProviderAttempt(!declined);
         if (!(flushMs > 0) && !this.#interrupts.size) this.#release(false);
       }
     });
@@ -2012,6 +2019,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#interrupts.clear();
     this.#bindingsLive = false;
     this.#userTurnBound = false;
+    this.#stopProbeAdmissionWatch();
     this.#stopWake();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#closed = true;
@@ -2298,7 +2306,8 @@ export class MainAgentController implements FabricMainAgentTarget {
 
   // pi.sendMessage returns void: a pre-start rejection is reported to the SDK's error
   // listener, not to the extension, and has no settle. Reconcile at the next admission,
-  // never on elapsed time. Once agent_start fired, only the run's own boundaries count.
+  // never on elapsed time; an alarmed probe Pi went busy for is also watched (#watchProbeAdmission).
+  // Once agent_start fired, only the run's own boundaries count.
   #checkProviderAdmission(): void {
     const ctx = this.#context as (ExtensionContext & { isSettling?: () => boolean }) | undefined;
     const attempt = this.#providerAttempt;
@@ -2306,13 +2315,20 @@ export class MainAgentController implements FabricMainAgentTarget {
       !ctx.isIdle() || promptPending(ctx) || ctx.hasPendingMessages?.() !== false) return;
     const settling = ctx.isSettling?.();
     if (settling === true) return;
-    if (settling !== false) {
+    // Busy for this send, idle again and never started: confirmed, whatever the host reports.
+    if (settling !== false && !attempt.preparing) {
       // Pi 1.1 reports idle and no pending messages even for a trigger deferred until
       // agent_settled returns. Let distinct work proceed, but leave the original in
       // the handed journal: without a settlement signal we cannot safely resend it.
       this.#endProviderAttempt();
       return;
     }
+    this.#rejectProviderAttempt(attempt);
+  }
+
+  /** Pi rejected this attempt before its run started: its batch goes back to the front of the hold. */
+  #rejectProviderAttempt(attempt: { phase: "starting"; items: readonly HeldAgentMessage[] }): void {
+    this.#stopProbeAdmissionWatch();
     // Only this handoff failed. Other sent items (notably nextTurn) may still belong
     // to Pi. As in #reconcile, even a memory-only entry rules out a second send.
     const delivered = this.#refreshDelivered(true);
@@ -2328,9 +2344,42 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#trySave();
     }
     this.#endProviderAttempt();
-    // Restore the originals as context in both drain modes. Only the new admission
-    // can trigger a turn, subject to the usual owner and delivery policy.
+    // Restore the originals as context in both drain modes. Only a new admission (or an alarmed
+    // hold's next probe) can trigger a turn, subject to the usual owner and delivery policy.
     if (rejected.length) this.#release(false);
+  }
+
+  /**
+   * An alarmed probe has no next admission to reconcile it: with nothing more delivered, a probe Pi
+   * rejects while preparing its run would leave the attempt starting and the hold without a next
+   * probe. Pi 1.10 reports that rejection only to the SDK host (send_message), without agent_start
+   * or a settle, but it went busy for the send at idle and returns to idle without starting the run.
+   * Watch for that return (as the drain's 25 ms idle waiters do), not for elapsed time. A send Pi
+   * defers until settlement ends stays idle, and is never watched; agent_start, owner input, reload
+   * and close end the watch. An operator halt does not: the reconciled probe then stays unscheduled.
+   */
+  #watchProbeAdmission(): void {
+    const attempt = this.#providerAttempt;
+    const ctx = this.#context;
+    if (attempt?.phase !== "starting" || this.#providerDead?.phase !== "alarmed" || !ctx || ctx.isIdle()) return;
+    attempt.preparing = true;
+    this.#stopProbeAdmissionWatch();
+    this.#probeAdmissionWatch = setInterval(() => {
+      // closeFollowUpDrain stops this watch; #closed alone only disables the busy drain (flushMs 0).
+      if (this.#providerAttempt !== attempt || this.#reloading || this.#contextRetired()) {
+        this.#stopProbeAdmissionWatch();
+        return;
+      }
+      const current = this.#context;
+      if (!current || !current.isIdle() || promptPending(current)) return;
+      this.#rejectProviderAttempt(attempt);
+    }, 25);
+    this.#probeAdmissionWatch.unref?.();
+  }
+
+  #stopProbeAdmissionWatch(): void {
+    if (this.#probeAdmissionWatch) clearInterval(this.#probeAdmissionWatch);
+    this.#probeAdmissionWatch = undefined;
   }
 
   /** Coordinate the one-shot recovery hook with the inbox's protected retry window. */
@@ -2527,17 +2576,29 @@ export class MainAgentController implements FabricMainAgentTarget {
     } catch (error) {
       diagnostics.warn("src/main-agent.ts", "[pi-fabric] provider probe continuation failed", error);
       this.#armProviderProbe();
+      return;
     }
+    this.#watchProbeAdmission();
   }
 
   /**
    * A provider attempt ended without a success or a classified failure: a retry veto, a refusal, an
    * abort, or a pre-start rejection. Only a successful turn ends an alarmed incident, so the alarm
-   * stays and one more probe is armed; otherwise the attempt simply ends.
+   * stays and one more probe is armed; otherwise the attempt simply ends. The alarm is not permission
+   * to resend a context the model refused, Pi vetoed or a caller aborted (retryContext false): that
+   * ends the continuation, and only newly held work or owner input makes the next request. A
+   * pre-start rejection never reached the provider, so its continuation stays.
    */
-  #endProviderAttempt(): void {
-    if (this.#providerDead?.phase === "alarmed") this.#armProviderProbe();
-    else this.#recoverProvider(false);
+  #endProviderAttempt(retryContext = true): void {
+    this.#stopProbeAdmissionWatch();
+    const dead = this.#providerDead;
+    if (dead?.phase !== "alarmed") { this.#recoverProvider(false); return; }
+    if (!retryContext && dead.probeUnanswered) {
+      delete dead.probeUnanswered;
+      this.#providerStateDirty = true;
+    }
+    this.#armProviderProbe();
+    if (this.#providerStateDirty) this.#trySave(true);
   }
 
   /** Keep a failed probe's explicit provider retry delay as the earliest next probe. */
@@ -3018,6 +3079,8 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#providerStateDirty = true;
       this.#trySave(true);
     }
+    // Sent at idle: watch an alarmed probe's run preparation for a rejection with no settle.
+    if (attempt && triggered === true && this.#providerDead?.phase === "alarmed") this.#watchProbeAdmission();
     // Observe a busy handoff even if no later delivery or settle event arrives to arm
     // the waiter. The queued payload itself remains exclusively in Pi's custody.
     if (this.#bindingsLive && triggerTurn && deliverAs === "followUp" && triggered === false && this.#context && promptPending(this.#context)) {

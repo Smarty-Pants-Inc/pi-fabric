@@ -36,6 +36,17 @@ const bounded = async <T>(promise: Promise<T>, label: string, deadlineMs = 2_000
     if (timer) realClearTimeout(timer);
   }
 };
+// A state change with no lifecycle event of its own (Pi reports a pre-start rejection only to the
+// SDK host): check it on real timers, bounded by the same real-time deadline.
+const until = async (condition: () => boolean, label: string, deadlineMs = 2_000): Promise<void> => {
+  let done = false;
+  try {
+    await bounded(new Promise<void>(resolve => {
+      const check = (): void => { if (done) return; if (condition()) resolve(); else realSetTimeout(check, 5); };
+      check();
+    }), label, deadlineMs);
+  } finally { done = true; }
+};
 type Details = { id: string; items?: Array<{ id: string }> };
 const ids = (details: Details): string[] => (details.items ?? [details]).map(item => item.id);
 type JournalItem = { id: string; handed?: boolean };
@@ -406,6 +417,9 @@ const alarmedSetup = async (flushMs: number) => {
   const handoffs: Array<{ at: number; ids: string[] }> = [];
   const continuations: number[] = [];
   const turns: string[] = [];
+  const errors: string[] = [];
+  let rejected = gate();
+  let starts = 0;
   let failedAt = 0;
   let settled = gate();
   let main!: MainAgentController;
@@ -415,6 +429,7 @@ const alarmedSetup = async (flushMs: number) => {
     extensionFactories: [{ name: "dead-probe", factory: (pi: ExtensionAPI) => {
       registerMainProviderRecovery(pi, { halted: () => false, report: async () => undefined,
         ownsNonRetryable: () => main.ownsProviderRecovery(), providerRetryHold: () => main.providerRetryHold() });
+      pi.on("agent_start", () => { starts++; });
       pi.on("turn_end", event => {
         if (event.message.role !== "assistant") return;
         turns.push(event.message.stopReason);
@@ -438,20 +453,35 @@ const alarmedSetup = async (flushMs: number) => {
     } }],
   });
   await loader.reload();
+  const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } });
   const { session } = await createAgentSession({
     cwd: root, agentDir: path.join(root, "agent"), modelRuntime, model: faux.getModel(), resourceLoader: loader,
-    sessionManager: manager, noTools: "all",
-    settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } }),
+    sessionManager: manager, noTools: "all", settingsManager: settings,
   });
   session.subscribe(event => { if (event.type === "agent_settled") settled.resolve(); });
-  await session.bindExtensions({});
+  // Only the SDK host sees a send Pi rejects while preparing its run (send_message).
+  await session.bindExtensions({ onError: error => {
+    errors.push(`${error.event}: ${error.error}`);
+    if (error.event === "send_message") rejected.resolve();
+  } });
   const deliver = (label: string, delivery: "followUp" | "steer" = "followUp") =>
     main.deliverAgent({ from, message: `${label}: held work`, delivery, deliveryId: label, source: "fabric-host" });
   const probeAt = (reason: string | undefined) =>
     Date.parse(/held until provider probe at (\S+) or owner input$/.exec(reason ?? "")?.[1] ?? "");
   return {
-    main, session, faux, alarms, handoffs, continuations, turns, deliver, probeAt,
+    main, session, faux, alarms, handoffs, continuations, turns, errors, deliver, probeAt,
     failedAt: () => failedAt,
+    starts: () => starts,
+    /**
+     * Pi 1.10 rejects the next run during preparation, as main-provider-attempt-real-pi does on
+     * unfenced hosts: the first branch read of its compaction check throws, before agent_start.
+     */
+    rejectNextRun() {
+      rejected = gate();
+      settings.setCompactionEnabled(true);
+      vi.spyOn(manager, "getBranch").mockImplementationOnce(() => { throw new Error("branch read failed"); });
+      return bounded(rejected.promise, "the pre-start rejection").finally(() => settings.setCompactionEnabled(false));
+    },
     /** A non-retryable 409, then a failed recovery compaction: the alarmed hold, with no held work yet. */
     async alarm() {
       faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer"),
@@ -526,8 +556,71 @@ describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both re
     } finally { await f.close(); }
   });
 
-  // Only a turn the provider answered ends the incident (docs/agents.md).
-  it.each(["retry veto", "refusal"] as const)("keeps the alarm after a probe ended by a %s and continues it at the next probe", async ending => {
+  // Pi 1.10 reports a run it rejects while preparing only to the SDK host (send_message): no
+  // agent_start, no settle. With no further input, Main must still see that end and probe again.
+  it.each(["continuation", "held batch"] as const)("reconciles a %s probe that Pi rejects before its run starts and probes again with no further input", async rejectedProbe => {
+    const f = await alarmedSetup(flushMs);
+    try {
+      await f.alarm();
+      const work = f.deliver("only-work");
+      let deadline = f.probeAt(work.reason);
+      const calls = f.faux.state.callCount;
+      let inContext = 0;
+      const healthy = (context: { messages: unknown }) => {
+        inContext = JSON.stringify(context.messages).split("only-work: held work").length - 1;
+        return fauxAssistantMessage("provider healthy again");
+      };
+      const sends = rejectedProbe === "continuation" ? () => f.continuations.length : () => f.handoffs.length;
+      if (rejectedProbe === "continuation") {
+        // The batch probe meets a 503 and took the last held work: the next probe is a continuation.
+        f.faux.appendResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }), healthy]);
+        await f.probe(deadline);
+        expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
+        expect(f.main.queueDepth().pendingFollowUps).toBe(0);
+        deadline = Date.now() + REPROBE_MS;
+      } else f.faux.appendResponses([healthy]);
+      const answered = f.faux.state.callCount, started = f.starts();
+      expect(answered).toBe(calls + (rejectedProbe === "continuation" ? 1 : 0));
+      const rejection = f.rejectNextRun();
+      vi.advanceTimersByTime(deadline - Date.now() - 1);
+      expect(sends()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(sends()).toBe(1);
+      await rejection;
+      expect(f.errors).toEqual(["send_message: branch read failed"]);
+      expect(f.starts()).toBe(started);
+      expect(f.faux.state.callCount).toBe(answered);
+      expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      // Main sees Pi return to idle without starting that run: the probe is over, and the next one
+      // is one full interval later. A rejected batch is back at the front of the hold.
+      const rejectedAt = Date.now();
+      await until(() => f.main.providerRetryHold()?.until === rejectedAt + REPROBE_MS, "the next probe after the rejection");
+      expect(f.main.queueDepth().pendingFollowUps).toBe(rejectedProbe === "held batch" ? 1 : 0);
+      await f.probe(rejectedAt + REPROBE_MS, sends);
+      expect(sends()).toBe(2);
+      if (rejectedProbe === "continuation") {
+        expect(f.continuations).toEqual([deadline, rejectedAt + REPROBE_MS]);
+        expect(f.handoffs).toHaveLength(1);
+      } else {
+        expect(f.continuations).toEqual([]);
+        expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId], [work.messageId]]);
+      }
+      // The held work reaches the provider once, in the turn that ends the incident.
+      expect(inContext).toBe(1);
+      expect(f.faux.state.callCount).toBe(answered + 1);
+      expect(f.main.providerDeadState).toBeUndefined();
+      expect(f.main.queueDepth().pendingFollowUps).toBe(0);
+      vi.advanceTimersByTime(3 * REPROBE_MS);
+      await bounded(f.session.waitForIdle(), "Main idle after recovery");
+      expect(sends()).toBe(2);
+      expect(f.faux.state.callCount).toBe(answered + 1);
+      expect(f.alarms).toEqual(["compaction-failed"]);
+    } finally { await f.close(); }
+  });
+
+  // A refusal or Pi's explicit retry veto keeps the alarm, but the same context is not sent again
+  // (src/main-provider-recovery.ts): only new actionable input, or owner input, makes the next request.
+  it.each(["retry veto", "refusal"] as const)("keeps the alarm after a probe ended by a %s and never retries that context without new input", async ending => {
     const f = await alarmedSetup(flushMs);
     try {
       await f.alarm();
@@ -542,10 +635,19 @@ describe.each([120_000, 0])("alarmed provider-dead probe in real Pi with both re
       expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId]]);
       expect(f.faux.state.callCount).toBe(calls + 1);
       expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
-      // Held again until the next probe, one full interval after the probe ended.
-      const next = Date.now() + REPROBE_MS;
-      await f.probe(next, () => f.continuations.length);
-      expect(f.continuations).toEqual([next]);
+      // Nothing is held and the refused context is not retried: no request over several intervals.
+      vi.advanceTimersByTime(3 * REPROBE_MS);
+      await bounded(f.session.waitForIdle(), "Main idle after the declined probe");
+      expect(f.continuations).toEqual([]);
+      expect(f.handoffs).toHaveLength(1);
+      expect(f.faux.state.callCount).toBe(calls + 1);
+      expect(f.main.providerDeadState).toMatchObject({ phase: "alarmed" });
+      // New actionable input is the next probe: its probe is long due, so it goes at once.
+      const fresh = f.deliver("fresh-work");
+      expect(fresh).toMatchObject({ triggered: true });
+      await bounded(f.session.waitForIdle(), "the fresh probe");
+      expect(f.handoffs.map(handoff => handoff.ids)).toEqual([[work.messageId], [fresh.messageId]]);
+      expect(f.continuations).toEqual([]);
       expect(f.faux.state.callCount).toBe(calls + 2);
       expect(f.main.providerDeadState).toBeUndefined();
       expect(f.alarms).toEqual(["compaction-failed"]);

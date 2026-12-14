@@ -4,7 +4,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { MeshEvent, MeshStore } from "../mesh/store.js";
-import { childProcessEnvironment, writeJsonAtomic } from "../core/atomic-write.js";
+import { writeJsonAtomic } from "../core/atomic-write.js";
+import { residencyLaunchEnvironment } from "./launch-environment.js";
 import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../mesh/archive.js";
 import { lockFile } from "./file-lock.js";
 import type { ResidentHostConfig, ResidentHostOwner } from "./protocol.js";
@@ -426,8 +427,9 @@ export async function requestResidentWake(root: string, delivery: { id: string; 
     ["--config", configPath, "--wake"]);
   assertAdmission(); // Runtime preparation may have yielded to staging, drain, handover or close.
   assertResidentWakeConfig(root, config); // the async runtime lookup may have yielded to a config rewrite
+  // Any session's Pi may deliver this wake: never hand its session identity to this root's launcher.
   const child = spawn(runtime!, args, { cwd: config.cwd, detached: process.platform !== "win32",
-    env: childProcessEnvironment(), stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    env: residencyLaunchEnvironment(), stdio: ["ignore", "ignore", "ignore", "ipc"] });
   try {
     await waitResidentChange(root, () => residentStartupReady(root), 90_000,
       "Resident wake startup pending", child);

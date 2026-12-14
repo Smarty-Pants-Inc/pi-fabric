@@ -1,6 +1,7 @@
 // Frozen ParticipantDirectory from installed Fabric release 147890953ee591351ba285ab812bc4a25d09c2b6.
 // Original SHA-256: 5e6f6635909566e1472f519b464644bb144d5d9d27c9fde975024824f790c67f.
-// Only import paths are adapted to shared low-level helpers. Do NOT upgrade this reader's
+// Only import paths are adapted to shared low-level helpers, and private tracker references are
+// dropped from comments (so the hash above is the original's). Do NOT upgrade this reader's
 // record parser/allowlist: it represents already-running runtimes in mixed-generation tests.
 import { createHash } from "node:crypto";
 import { participantProject, participantRole, repositoryOf } from "../../src/topology/project-identity.js";
@@ -48,7 +49,7 @@ const PARTICIPANT_LEASE_MS = 15_000;
 export const MAIN_RELOAD_LEASE_MS = 30_000;
 /**
  * Change-driven refreshes (agent UI updates, actor changes) run at most once per this
- * interval, and write only when a published record changed (smarty-dev#367: each write
+ * interval, and write only when a published record changed (each write
  * rewrites the whole shared mesh state under its lock). The heartbeat timer still renews
  * the lease every heartbeat interval.
  */
@@ -56,7 +57,7 @@ const CHANGE_REFRESH_MIN_MS = 1_000;
 /**
  * Activity counters change on almost every turn and tool call. A change in them alone does not
  * rewrite the shared state; a write carries them at most this often, or with any other write
- * (smarty-dev#816: more than half of the participant rewrites were counters only). Readers
+ * (more than half of the participant rewrites were counters only). Readers
  * (the dashboard, agents.list/status/members of remote agents) show them up to this old.
  */
 const ACTIVITY_REFRESH_MS = 60_000;
@@ -70,12 +71,12 @@ const QUIET_FIELDS = {
   actorQueued: undefined,
   actorMessages: undefined,
 } as const;
-/** How often a host sweeps records of long-dead hosts (smarty-dev#367); the first sweep waits too. */
+/** How often a host sweeps records of long-dead hosts; the first sweep waits too. */
 const DEAD_HOST_SWEEP_MS = 15 * 60 * 1_000;
 const keyFor = (prefix: string, id: string): string =>
   prefix + createHash("sha256").update(id).digest("hex");
 
-// A record may be in its own file and in the shared state (smarty-dev#2004): during a mixed
+// A record may be in its own file and in the shared state: during a mixed
 // rollout a newer runtime writes both and an older one only the state. The later write wins; on a
 // tie, the file. An older runtime takes over a key only after its owner lapsed, so its write is the
 // later one.
@@ -150,7 +151,7 @@ const deepFreeze = <T>(value: T): T => {
   return value;
 };
 
-// A host name the mesh bridge marks mirrored records with (smarty-dev#2004). Absent: a record
+// A host name the mesh bridge marks mirrored records with. Absent: a record
 // this mesh's own hosts wrote. Present but invalid: the record is rejected.
 const REMOTE_HOST = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const remoteHostValid = (value: unknown): boolean =>
@@ -168,7 +169,7 @@ const participantFromEntry = (entry: MeshStateEntry): FabricParticipantRecord | 
     (value.interactive !== undefined && typeof value.interactive !== "boolean") ||
     !remoteHostValid(value.remoteHost) ||
     // Optional fields that consumers read as strings (peer cards, labels, leader selection):
-    // a malformed one drops this record alone, never the listing (smarty-dev#2045).
+    // a malformed one drops this record alone, never the listing.
     !optionalStrings(value, ["sessionId", "cwd", "label", "role", "project", "repository", "model", "thinking", "parentId"]) ||
     // v1 of the bridge mirrors root presence only; remote agents and actors come in v2.
     (value.remoteHost !== undefined && kind !== "root") ||
@@ -231,7 +232,7 @@ const peerFromParticipant = (participant: FabricParticipantInfo): FabricPeerInfo
     return undefined;
   }
   // A mirrored root's label comes from its own mesh's sequence, so it can repeat a local label:
-  // the host suffix keeps every label a selector can match unique (smarty-dev#2004).
+  // the host suffix keeps every label a selector can match unique.
   const at = participant.remoteHost ? `@${participant.remoteHost}` : "";
   const label = participant.label ? participant.label + at : undefined;
   return {
@@ -261,7 +262,7 @@ const peerFromParticipant = (participant: FabricParticipantInfo): FabricPeerInfo
 
 // A mirrored participant counts only under a host record the bridge mirrored from the same
 // remote host, and a local participant only under a local host record: neither side can claim
-// the other's owner. A mirrored host never carries this host's id (smarty-dev#2004).
+// the other's owner. A mirrored host never carries this host's id.
 const ownerMatches = (
   participant: FabricParticipantRecord,
   owner: FabricHostRecord | undefined,
@@ -273,7 +274,7 @@ const ownerMatches = (
 const isLocal = (participant: FabricParticipantRecord, localHostId: string): boolean =>
   participant.remoteHost === undefined && participant.ownerHostId === localHostId;
 
-/** Mesh topic of a refused mirrored record (smarty-dev#2004); one event per collision and process. */
+/** Mesh topic of a refused mirrored record; one event per collision and process. */
 export const MIRROR_COLLISION_TOPIC = "fabric.topology.mirror-refused";
 
 const legacyRootFromEntry = (
@@ -562,7 +563,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
       byId.set(participant.id, { ...participant, local, stale });
     }
     // A local record a mirror overwrote in the shared state still answers from memory until
-    // this host's next heartbeat puts it back: local always wins (smarty-dev#2004).
+    // this host's next heartbeat puts it back: local always wins.
     for (const id of refused) {
       const record = this.#localRecords.get(id);
       if (!record || byId.has(id)) continue;
@@ -606,7 +607,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
 
   // The directory's records, parsed once per parse of the shared state. list() ran for every
   // dashboard rebuild, peer listing and ownership check, and each call cloned every participant
-  // and host record of the fleet state: most of an idle Pi's CPU (smarty-dev#557). A new parse
+  // and host record of the fleet state: most of an idle Pi's CPU. A new parse
   // copies only the entries whose version moved; the fleet state is rewritten several times a
   // second, but by a few writers. The copies are frozen, since every caller now shares them.
   #parsed(read: { fresh: boolean }): ParsedDirectory {
@@ -621,7 +622,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
       };
     }
     const token = this.mesh.stateToken(read);
-    // Participant files are a second source (smarty-dev#2004): their listing is the same array
+    // Participant files are a second source: their listing is the same array
     // while no file changed, so it keys the cache with the state token.
     const files = this.#participantFiles(read);
     const cached = this.#parsedCache;
@@ -654,7 +655,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   // Valid host records by id, each with its effective expiry: the later of its shared-state
-  // lease and its file lease (smarty-dev#816).
+  // lease and its file lease.
   #liveHosts(entries: Iterable<MeshStateEntry>): Map<string, FabricHostRecord> {
     const leases = readHostLeases(this.mesh.root);
     const hosts = new Map<string, FabricHostRecord>();
@@ -665,7 +666,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
     return hosts;
   }
 
-  // A mirrored record never shadows a local target (smarty-dev#2004): it is refused when its id
+  // A mirrored record never shadows a local target: it is refused when its id
   // or root is a participant this host publishes, this host's own root or identity, or any
   // unmirrored host's id, root or identity on this mesh.
   // ponytail: a mirror that overwrote another local host's child agent is not detectable here;
@@ -747,7 +748,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
     if (!this.options.enabled) return undefined;
     const target = id === "main" ? this.options.rootId : id;
     // Fresh: this answers whether a lease lapsed, so a lease file read within the listing's reuse
-    // window (smarty-dev#557) must not hide a lapse or removal since. It runs only for an unknown id.
+    // window must not hide a lapse or removal since. It runs only for an unknown id.
     const participant = this.list({ scope: "project", includeStale: true, fresh: true }, now)
       .find((candidate) => candidate.id === target);
     if (!participant?.stale) return undefined;
@@ -767,7 +768,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
   get(id: string, now = Date.now(), options: { fresh?: boolean } = {}): FabricParticipantInfo | undefined {
     const target = id === "main" ? this.options.rootId : id;
     // One record and its owner's lease, not a clone of the whole directory: actor ownership
-    // checks call this per actor (smarty-dev#784). A missing or stale record takes the full
+    // checks call this per actor. A missing or stale record takes the full
     // list, which also knows legacy roots, so the answer is the same.
     if (this.options.enabled) {
       const read = { fresh: options.fresh === true };
@@ -796,7 +797,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
       .find((participant) => participant.id === target);
   }
 
-  // A stalled mesh writer (for example a signal-stopped lock holder, smarty-dev#266)
+  // A stalled mesh writer (for example a signal-stopped lock holder)
   // stops every host lease from renewing, so peers soon look departed. This reports it;
   // the directory's own reads (get, list, sessions, peers) never throw, because timers,
   // the dashboard and local ownership checks consume them. User-facing listings and
@@ -1003,7 +1004,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
           format: 1,
           ownerHostId: this.options.hostId,
           ownerIdentityId: this.options.identity.id,
-          // A root that is shutting down takes no new steer, and says why (smarty-dev#1113).
+          // A root that is shutting down takes no new steer, and says why.
           ...(this.#quiescing
             ? this.#reloadUntil !== undefined && candidate.kind === "root" && candidate.id === this.options.rootId
               ? { status: "reloading", reloadUntil: this.#reloadUntil }
@@ -1023,14 +1024,14 @@ export class ParticipantDirectory implements FabricParticipantSource {
     const root = [...desired.values()].find(
       (participant) => participant.kind === "root" && participant.id === this.options.rootId,
     );
-    // Every write of this heartbeat goes into ONE locked state write (smarty-dev#367):
+    // Every write of this heartbeat goes into ONE locked state write:
     // each separate put rewrote the whole shared state file under the mesh lock.
     const ops: MeshBatchOperation[] = [];
     let changed = false;
     // Before the fleet owner's switch to files, the shared state stays the record every runtime
     // reads, and each committed record is also written to its file. After it, records are written
     // only to their files, and this host removes its records from the shared state, and its
-    // pre-directory session entry too: every runtime then reads the records (smarty-dev#2004).
+    // pre-directory session entry too: every runtime then reads the records.
     const filesOnly = participantFilesOnly(this.mesh.get(LIVENESS_POLICY_KEY)?.value);
     const legacySessionKey = this.#legacySessionKey();
     if (legacySessionKey && (this.#quiescing || filesOnly)) {
@@ -1195,8 +1196,8 @@ export class ParticipantDirectory implements FabricParticipantSource {
     }
     if (activity && now - this.#recordsWrittenAt >= ACTIVITY_REFRESH_MS) changed = true;
     if (!full && !changed) return false;                       // nothing to publish
-    // The file lease is renewed first and on every heartbeat, without the mesh lock
-    // (smarty-dev#816). Under the fleet owner's policy, a renewal that changes nothing writes
+    // The file lease is renewed first and on every heartbeat, without the mesh lock.
+    // Under the fleet owner's policy, a renewal that changes nothing writes
     // only the file, plus the shared host record every STATE_LEASE_RENEW_MS.
     if (!this.#quiescing || this.#reloadUntil !== undefined) {
       const leaseAt = this.#renewFileLease();

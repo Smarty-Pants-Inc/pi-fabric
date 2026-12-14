@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { MeshBridge, RemoteBridgeSide, serveBridgeAgent, StoreBridgeSide, type BridgeHost, type BridgeMirrorOutcome } from "../src/mesh/bridge.js";
 import { MeshStore } from "../src/mesh/store.js";
-import { mirroredOwnerRoutingStatus, readHostLeaseCurrent, writeHostLease } from "../src/topology/host-leases.js";
+import { hostLeasePath, mirroredOwnerRoutingStatus, readHostLeaseCurrent, writeHostLease } from "../src/topology/host-leases.js";
 import { writeParticipantFile } from "../src/topology/participant-files.js";
 
 const LINK = "hub";
@@ -199,6 +199,42 @@ describe.each(backends)("lease-only renewal skips (%s)", backend => {
     }
   });
 
+  it("remembers a distinct sample skipped as expired, so an identical later one is not anchored anew", async () => {
+    const f = fixture(backend, 3);
+    await f.pass();
+    f.advance(4_000);
+    const sampled = f.presence();
+    const sampledAt = f.now();
+    f.advance(16_000); // 20 s after the install: the file and the 4 s sample (due at 19 s) both read stale
+    expect(await f.side.mirror(sampled, sampledAt, true, { report: true })).toMatchObject({ skippedExpired: 3, renewed: 0 });
+    f.advance(1_000);
+    // The same source clocks again at 21 s. Written at 4 s, that sample would still be stale; never live until 36 s.
+    expect(await f.side.mirror(sampled, f.now(), true, { report: true })).toMatchObject({ renewed: 0 });
+    for (const id of f.ids) expect(f.status(id)).toBe("bridge-stale");
+  });
+
+  it("forgets an elided sample whose lease file was reaped elsewhere once a complete pass drops the host", async () => {
+    const f = fixture(backend, 3);
+    await f.pass();
+    f.advance(1_000);
+    const sampled = f.presence();
+    const sampledAt = f.now();
+    expect(await f.side.mirror(sampled, sampledAt, true, { retain: true, report: true })).toMatchObject({ elided: 3 });
+    // Another process reaps one elided host's lease file; the next complete pass finds the host gone.
+    const gone = f.ids[2]!;
+    fs.rmSync(hostLeasePath(f.dir, gone));
+    f.advance(1_000);
+    const without = f.presence();
+    const remaining = { hosts: without.hosts.filter(h => h.record.id !== gone), participants: without.participants.filter(p => p.id !== gone) };
+    await f.side.mirror(remaining, f.now(), true, { report: true });
+    expect(f.store.get(`topology/hosts/${createHash("sha256").update(gone).digest("hex")}`, { fresh: true })).toBeUndefined();
+    // The same source sample for that host again later is a new first install: it keeps its own observation,
+    // not the observation of the sample that was elided before the file vanished.
+    f.advance(3_000);
+    await f.side.mirror(sampled, f.now(), true, { report: true });
+    expect(readHostLeaseCurrent(f.dir, gone)?.mirror?.observedAt).toBe(f.now());
+  });
+
   it("never elides a renewal whose token came from the held row, not from the input", async () => {
     const f = fixture(backend, 3);
     await f.pass();
@@ -257,9 +293,17 @@ describe("slow mirror pass on the agent's one thread", () => {
     closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const { stdout } = await run(process.execPath, [path.join(bundle, "agent.js"), dir, backend, "48", "25", mode], { timeout: 80_000 });
     const result = JSON.parse(stdout.trim().split("\n").at(-1)!) as { mirrorOk: boolean; sampleOk: boolean; mirrorMs: number;
-      sampleMs: number; sampleBeforeMirrorMs: number; turns: number; maxNoTurnMs: number };
+      sampleMs: number; sampleBeforeMirrorMs: number; turns: number; maxNoTurnMs: number; releaseOps: number;
+      pinnedUnlinks: number; rmdirs: number };
     console.log("slow-pass ingress", JSON.stringify(result));
     expect(result).toMatchObject({ mirrorOk: true, sampleOk: true });
+    // The injected delays are counted, so a release that dodged them (the pinned owner unlink goes through
+    // /proc/self/fd, not the mesh path) cannot pass for a slow one: each gate's release is one unlink plus one rmdir.
+    if (mode === "release") {
+      expect(result.rmdirs).toBeGreaterThanOrEqual(48);
+      if (process.platform === "linux") expect(result.pinnedUnlinks).toBe(result.rmdirs);
+      expect(result.releaseOps).toBeGreaterThanOrEqual(result.pinnedUnlinks + result.rmdirs);
+    } else expect(result).toMatchObject({ releaseOps: 0, pinnedUnlinks: 0, rmdirs: 0 });
     // The pass stays slow (48 leases, several 25 ms renames each); only the gaps between effects change.
     expect(result.mirrorMs).toBeGreaterThan(2_000);
     expect(result.sampleMs).toBeLessThan(750);
@@ -335,6 +379,9 @@ describe("the hub's recheck after a retained renewal", () => {
     await l.waitFor("a retained ACK", () => l.acks().some(line => line.message.includes("retained=true")));
     const retainedAt = l.acks().find(line => line.message.includes("retained=true"))!.at;
     const retainedPassStart = l.starts().filter(at => at <= retainedAt).at(-1)!;
+    // The hub's own install runs beside the ACK: wait for it too, so the settled pass is complete.
+    await l.waitFor("the retained pass's local install", () => l.lines.some(line =>
+      line.at >= retainedPassStart && line.message.startsWith("presence stage op=inbound-install")));
     return { ...l, retainedAt, retainedPassStart };
   };
 
@@ -372,8 +419,11 @@ describe("the hub's recheck after a retained renewal", () => {
     expect(l.failure()).toBeUndefined();
     await l.stop();
     // The hub's line counts no elision of its own; the remote's elisions show as retained ACKs.
-    expect(l.logs.find(line => line.startsWith("bridge presence-pass v1"))).toMatch(
+    // One line per minute: the retained ACK may not be in the first one if the passes straddle a minute boundary.
+    const summaries = l.logs.filter(line => line.startsWith("bridge presence-pass v1"));
+    expect(summaries.find(line => / retained=[1-9]\d* failed=0$/.test(line))).toMatch(
       / installMaxMs=\d+ ingressOffered=\d+ renewed=\d+ skippedExpired=\d+ retained=[1-9]\d* failed=0$/);
+    expect(summaries.reduce((sum, line) => sum + Number(/ retained=(\d+) /.exec(line)?.[1] ?? 0), 0)).toBeGreaterThanOrEqual(1);
   }, 30_000);
 
   it("does not spin when only partial passes follow a retained ACK", async () => {

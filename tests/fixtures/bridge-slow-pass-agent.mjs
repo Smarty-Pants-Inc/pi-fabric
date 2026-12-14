@@ -4,7 +4,7 @@
 // a renewal pass of N leases with every rename under the mesh delayed synchronously by DELAY ms, and the
 // hub's read-only lease sample sent once the pass is inside that work. With MODE `release`, the unlink and
 // rmdir of a lock release are delayed as well: a custody sweep unwinds 2 such operations per gate. Prints
-// one JSON line.
+// one JSON line that counts the delayed release operations (pinned unlinks and rmdirs).
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel } from "node:worker_threads";
@@ -41,7 +41,7 @@ port2.on("message", line => {
 });
 const realRename = fs.renameSync, realUnlink = fs.unlinkSync, realRmdir = fs.rmdirSync;
 const blocker = new Int32Array(new SharedArrayBuffer(4));
-let renames = 0, releaseOps = 0, sampledAt;
+let renames = 0, releaseOps = 0, pinnedUnlinks = 0, rmdirs = 0, sampledAt;
 fs.renameSync = (from, to) => {
   realRename(from, to);
   if (!String(to).startsWith(dir)) return;
@@ -52,12 +52,24 @@ fs.renameSync = (from, to) => {
   }
 };
 if (mode === "release") {
-  const slow = real => (target, ...rest) => {
+  // A Linux lock release unlinks its owner file through the pinned /proc/self/fd/<fd> path, not the mesh path:
+  // delay (and count) those too, or the unlink half of a release would go unproven.
+  const PINNED = "/proc/self/fd/";
+  const slow = (real, kind) => (target, ...rest) => {
+    const text = String(target);
+    const pinned = text.startsWith(PINNED);
     try { return real(target, ...rest); }
-    finally { if (String(target).startsWith(dir)) { releaseOps += 1; Atomics.wait(blocker, 0, 0, delayMs); } }
+    finally {
+      if (pinned || text.startsWith(dir)) {
+        releaseOps += 1;
+        if (pinned) pinnedUnlinks += 1;
+        else if (kind === "rmdir") rmdirs += 1;
+        Atomics.wait(blocker, 0, 0, delayMs);
+      }
+    }
   };
-  fs.unlinkSync = slow(realUnlink);
-  fs.rmdirSync = slow(realRmdir);
+  fs.unlinkSync = slow(realUnlink, "unlink");
+  fs.rmdirSync = slow(realRmdir, "rmdir");
 }
 let turns = 0, running = true, last = performance.now(), maxNoTurnMs = 0;
 const tick = () => {
@@ -80,6 +92,6 @@ port2.postMessage({ end: true });
 await serving; // closes the store and the port
 port2.close();
 const mirror = replies.get(1), sample = replies.get(2);
-process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mode, releaseOps, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
+process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mode, releaseOps, pinnedUnlinks, rmdirs, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
   mirrorMs: mirror && Math.round(mirror.at - sentAt), sampleMs: sample && sampledAt !== undefined ? Math.round(sample.at - sampledAt) : null,
   sampleBeforeMirrorMs: mirror && sample ? Math.round(mirror.at - sample.at) : null, turns, maxNoTurnMs: Math.round(maxNoTurnMs) })}\n`);

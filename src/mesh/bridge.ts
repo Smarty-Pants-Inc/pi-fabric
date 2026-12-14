@@ -1005,7 +1005,8 @@ export class StoreBridgeSide implements BridgeSide {
   #outcome: BridgeMirrorOutcome = { retained: false, renewed: 0, elided: 0, skippedExpired: 0 };
   /** Elapsed-time yield between lease effects, after each gate is released (never inside one). */
   readonly #effectTurns = createTurnBudget();
-  /** The last elided renewal per host id, until a write or removal of that lease (see #asElided). */
+  /** The last elided (or distinct expired-skipped) renewal per host id, until a write, removal or
+   * reconcile (#pruneElidedSamples) of that lease (see #asElided). */
   readonly #elidedSamples = new Map<string, BridgeLease>();
   #leaseProcess: Promise<BridgeLeaseProcess | undefined> | undefined;
   readonly #reportedUnreadable = new Set<string>();
@@ -1071,12 +1072,28 @@ export class StoreBridgeSide implements BridgeSide {
   #skipRenewal(staged: BridgeLease): boolean {
     if (!this.#renewalOnly?.has(staged) || this.#skippedRoots?.has(staged.rootId)) return false;
     const lease = this.#asElided(staged);
-    const skip = renewalSkip(lease, readHostLeaseCurrent(this.store.root, lease.id), this.now(), this.#elide);
+    const onDisk = readHostLeaseCurrent(this.store.root, lease.id);
+    const skip = renewalSkip(lease, onDisk, this.now(), this.#elide);
     if (skip === "elide") {
       this.#outcome.elided += 1;
       if (lease.mirror) this.#elidedSamples.set(lease.id, lease);
-    } else if (skip === "expired") this.#outcome.skippedExpired += 1;
+    } else if (skip === "expired") {
+      this.#outcome.skippedExpired += 1;
+      this.#rememberExpired(lease, onDisk);
+    }
     return skip !== undefined;
+  }
+
+  /** A distinct sample skipped as expired was never written either: remember it, as an elided one, so a later
+   * duplicate of its source clocks keeps its observation (and so its deadline) instead of being anchored anew,
+   * as the base revision would have kept it had it written the sample. A duplicate of the file's own clocks
+   * needs none: the file already holds that sample's earlier observation. */
+  #rememberExpired(lease: BridgeLease, onDisk: FabricHostLease | undefined): void {
+    const sample = lease.mirror;
+    const held = onDisk?.mirror;
+    if (!sample || !held || (held.sourceObservedAt === sample.sourceObservedAt && held.sourceUpdatedAt === sample.sourceUpdatedAt &&
+      held.sourceExpiresAt === sample.sourceExpiresAt)) return;
+    this.#elidedSamples.set(lease.id, lease);
   }
 
   /** The base revision wrote every renewal, so a later sample with the same source clocks (a replay) found
@@ -2875,6 +2892,22 @@ export class StoreBridgeSide implements BridgeSide {
     }
     reportUnreadable();
     if (effectBusy && !halted()) throw effectBusy.error;
+    if (!final && !partial && !halted()) this.#pruneElidedSamples();
+  }
+
+  /** After a successful complete pass, keep an elided sample only for a lease this link still holds as the same
+   * incarnation whose file is still on disk (the one case #asElided serves). A file that is already missing,
+   * replaced or reaped elsewhere, or a row that is gone, never reaches a write or the removal path that
+   * forgets it, so reconcile here: the cache stays within the current membership. */
+  #pruneElidedSamples(): void {
+    for (const [id, elided] of this.#elidedSamples) {
+      const entry = this.store.get(keyFor(HOST_PREFIX, id), { fresh: true });
+      const held = entry && mirrorLinkOf(entry.value) === this.peer ? hostOf(entry.key, entry.value) : undefined;
+      const onDisk = held ? readHostLeaseCurrent(this.store.root, id) : undefined;
+      const same = (a: { startedAt?: number; incarnationToken?: string }) =>
+        a.startedAt === elided.startedAt && a.incarnationToken === elided.incarnationToken;
+      if (!held || !onDisk || !same(held) || !same(onDisk)) this.#elidedSamples.delete(id);
+    }
   }
 
   // Independent watch renewals must not mutate a full mirror pass's authority-recheck latch.
@@ -2921,6 +2954,7 @@ export class StoreBridgeSide implements BridgeSide {
     if (renewalOnly && renewalSkip(lease, onDisk, this.now(), false,
       [{ tokens: held.bridgeSupersededTokens, seen: held.bridgeSupersededTokenSeen }]) === "expired") {
       this.#outcome.skippedExpired += 1;
+      this.#rememberExpired(lease, onDisk);
       return;
     }
     // Recovery must not erase newer file authority while its state row is still catching up.
@@ -4307,7 +4341,9 @@ export class MeshBridge {
     this.#passStatsTimer = undefined;
     const stats = this.#passStats;
     this.#passStats = undefined;
-    if (!stats || (stats.passes === 0 && stats.ingressOffered === 0)) return;
+    // A pass's ACK, install and settle can land in different minutes: any recorded activity prints (passes may be 0).
+    if (!stats || (stats.passes === 0 && stats.ingressOffered === 0 && stats.ackMs.length === 0 && stats.installMaxMs === 0 &&
+      stats.renewed === 0 && stats.skippedExpired === 0 && stats.retained === 0)) return;
     const ackMax = stats.ackMs.reduce((max, value) => Math.max(max, value), Number.NEGATIVE_INFINITY);
     try {
       this.#log(`bridge presence-pass v1 peer=${this.options.remoteName} minute=${new Date(stats.minute).toISOString()} ` +

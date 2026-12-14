@@ -30,6 +30,8 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   `skippedExpired` count the hub's own lease effects (lease files written, and expired renewals
   skipped). `ingressOffered` counts the leases offered to the ingress lane, not confirmed writes.
   `retained` counts the remote ACKs that reported an elided renewal.
+  A pass that straddles a minute boundary can count its ACK, install and settle in different minutes, so a
+  line can show `passes=0` alongside an ACK or install.
   An `ackMaxMs` over 7.5 s is the early warning that a disk is too slow for the 15 s freshness; the
   lease alarm fires only after 45 s.
   Cursor lag is sampled from the source head minus that direction's persisted cursor, with age in
@@ -109,7 +111,12 @@ existing events and mirrors root presence. The additive publish-receipt hello ca
   `min(expiresAt, observedAt + min(15 s, sourceExpiresAt - sourceObservedAt))`, so an inflated disk
   image is never kept. A skip writes nothing and keeps the whole older, earlier-expiring sample; it
   never makes a lease fresher. A later sample with the same source clocks as an elided one (a
-  replay) keeps the elided sample's observation, as it would had that sample been written. Row
+  replay), or as a distinct one skipped as expired, keeps that sample's observation, as it would had
+  it been written. The agent holds these in memory only while the lease file is still the same
+  incarnation, and drops them on the next write, removal or complete pass that no longer matches; a
+  restart of the agent forgets them. Known limit: a replay of a skipped sample that arrives after a
+  restart is anchored at its own, later observation, so that lease can read live for up to one
+  lease period (at most 15 s) longer than a written sample's would have. Row
   changes, first installs, recovery and replay, partial passes, withdrawal, and unsampled or
   tokenless input (whose incarnation comes from the held row) always write. Agents advertise the
   additive hello capability `retainedRenewals: true`; only then may the hub ask that agent's mirror

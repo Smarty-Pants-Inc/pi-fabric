@@ -1,5 +1,5 @@
 // Real JetStream conformance, both NATS_STATE_PROFILEs. No manufactured ACKs, errors or deliveries.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
@@ -319,13 +319,23 @@ describe("NATS mesh publish proof", () => {
     }, 30_000);
   }
 
-  for (const slot of ["current", "superseded", "foreign", "wrong bytes", "vacant", "drifted"] as const) {
-    it(`restarts after SIGKILL with a ${slot} workspace slot and retains the resolved journal`, async () => {
+  // An excluded target (Git-ignored, or under a directory the non-Git walk skips) is outside the
+  // workspace fingerprint, so only a per-path post-operation proof can tell a newer edit from ours.
+  for (const variant of ["current", "superseded", "foreign", "wrong bytes", "vacant", "drifted",
+    "vacant ignored", "drifted ignored", "drifted build", "drifted dist", "unproven ignored"] as const) {
+    it(`restarts after SIGKILL with a ${variant} workspace slot and retains the resolved journal`, async () => {
+      const [slot, excluded] = variant.split(" ") as [string, "ignored" | "build" | "dist" | undefined];
       const applied = slot === "current" || slot === "superseded";
       const f = await fixture(applied ? "delivery" : "stall", 4);
       const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "publish-sentinel-"));
       const target = path.join(cwd, "sentinel.txt");
       fs.writeFileSync(target, "before");
+      const extra = excluded === "ignored" ? "ignored.txt" : excluded ? `${excluded}/out.txt` : undefined;
+      if (excluded === "ignored") {
+        execFileSync("git", ["init", "-q", cwd], { stdio: "ignore" });
+        fs.writeFileSync(path.join(cwd, ".gitignore"), "ignored.txt\n");
+      } else if (excluded) fs.mkdirSync(path.join(cwd, excluded));
+      const extraPath = extra ? path.join(cwd, extra) : undefined;
       const held = f.wait(applied ? "delivery" : "request");
       const child = spawn(process.execPath, ["--input-type=module", "-e", `
         import { createJiti } from 'jiti';
@@ -334,7 +344,7 @@ describe("NATS mesh publish proof", () => {
         const { publish } = await jiti.import('./tests/fixtures/nats-schema-publish.ts');
         await publish(...process.argv.slice(1));
         process.exit(1);
-      `, f.root, f.url, cwd], { stdio: "ignore" });
+      `, f.root, f.url, cwd, ...(extra ? [extra] : [])], { stdio: "ignore" });
       const exit = once(child, "exit");
       try { await held; } finally { child.kill("SIGKILL"); }
       expect(await exit).toEqual([null, "SIGKILL"]);
@@ -345,6 +355,7 @@ describe("NATS mesh publish proof", () => {
       const journal = () => JSON.parse(fs.readFileSync(file, "utf8"));
       expect(journal().status).toBe("confirming");
       expect(fs.readFileSync(target, "utf8")).toBe("after");
+      if (extraPath) expect(fs.readFileSync(extraPath, "utf8")).toBe("after");
       expect(await f.port.lastSequence(f.stream)).toBe(applied ? 5 : 4);
       await prepareNatsRoot(f.root);
       const mesh = new MeshStore(f.root, 64 * 1024, 1000, { stateBackend: "nats" });
@@ -357,13 +368,26 @@ describe("NATS mesh publish proof", () => {
         const projected = new Promise<void>(resolve => mesh.subscribeStateChanges(resolve));
         await f.port.publish(f.subject, Buffer.from(JSON.stringify(original)), { msgID: original.id, expectLastSequence: 4 });
         await projected;
-      } else if (slot === "drifted") fs.writeFileSync(target, "newer");
+      } else if (slot === "drifted") fs.writeFileSync(extraPath ?? target, "newer");
+      else if (slot === "unproven") {
+        // A journal without per-path proof cannot license a rollback, even of unchanged files.
+        const { after, ...unproven } = journal();
+        expect(after).toHaveLength(2);
+        fs.writeFileSync(file, JSON.stringify(unproven));
+      }
+      const quarantined = slot === "drifted" || slot === "unproven";
       const restarted = new SchemaController(cwd, DEFAULT_FABRIC_CONFIG.schema, mesh, identity);
       await restarted.recovery;
-      expect.soft(journal().status).toBe(applied ? "committed" : slot === "drifted" ? "quarantined" : "rolled_back");
+      expect.soft(journal().status).toBe(applied ? "committed" : quarantined ? "quarantined" : "rolled_back");
       expect.soft(journal().resolution).toBe(applied ? "applied" : "not-applied");
-      expect(journal().before).toHaveLength(1);
-      expect.soft(fs.readFileSync(target, "utf8")).toBe(applied ? "after" : slot === "drifted" ? "newer" : "before");
+      expect(journal().before).toHaveLength(extra ? 2 : 1);
+      if (quarantined) expect.soft(journal().error).toContain(slot === "unproven" ? "no post-operation proof" : `${extra ?? "sentinel.txt"} changed`);
+      // A quarantined transaction restores nothing: the newer edit and our applied write both stay.
+      expect.soft(fs.readFileSync(target, "utf8")).toBe(applied ? "after" : quarantined ? (extra ? "after" : "newer") : "before");
+      if (extraPath) {
+        expect.soft(fs.existsSync(extraPath) ? fs.readFileSync(extraPath, "utf8") : null)
+          .toBe(applied ? "after" : slot === "drifted" ? "newer" : quarantined ? "after" : null);
+      }
       if (slot === "vacant") {
         // A late original must now lose its CAS, not commit after we restored before-images.
         await expect(f.port.publish(f.subject, f.sends[4]!, { msgID: original.id, expectLastSequence: 4 }))

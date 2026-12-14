@@ -25,6 +25,7 @@ import {
   resolveWorkspaceFile,
   sha256File,
   snapshotWorkspace,
+  workspaceEntryMarker,
   type WorkspaceSnapshot,
 } from "./workspace.js";
 
@@ -42,11 +43,18 @@ interface BeforeImage {
   mode?: number;
 }
 
+// The applied state of one declared path. Snapshots omit ignored and skipped files; this does not.
+interface PostImage {
+  path: string;
+  marker: string;
+}
+
 interface TransactionJournal {
   format: 1;
   id: string;
   status: "prepared" | "applying" | "confirming" | "committed" | "rolled_back" | "quarantined";
   before: BeforeImage[];
+  after?: PostImage[];
   publish?: MeshPublishReceipt;
   resolution?: "applied" | "not-applied";
   appliedFingerprint?: string;
@@ -398,10 +406,12 @@ export class SchemaController {
 
       for (const operation of input.operations) this.#applyOperation(operation);
       const applied = snapshotWorkspace(this.cwd, [this.mesh.root]);
+      const appliedImages = before.map(image => ({ path: image.path, marker: workspaceEntryMarker(image.absolute) }));
       this.#assertNoOutsideDrift(baseline, applied, new Set(declared.keys()));
       const postconditionResults = await this.#verifyEvidence(input.postconditions, context);
       const afterPostconditions = snapshotWorkspace(this.cwd, [this.mesh.root]);
-      if (applied.fingerprint !== afterPostconditions.fingerprint) {
+      if (applied.fingerprint !== afterPostconditions.fingerprint ||
+          appliedImages.some(image => this.#postImageDrift(image) !== undefined)) {
         throw new Error("Schema workspace changed while postconditions ran");
       }
       if (!postconditionResults.every((result) => result.status === "confirmed")) {
@@ -418,6 +428,7 @@ export class SchemaController {
           transaction.status = "confirming";
           transaction.publish = publish;
           transaction.appliedFingerprint = applied.fingerprint;
+          transaction.after = appliedImages;
           atomicJsonWrite(journalPath, transaction);
         },
         key: WORKSPACE_KEY,
@@ -770,6 +781,28 @@ export class SchemaController {
     }
   }
 
+  /** Why a path no longer holds its recorded applied state, or undefined when it does. */
+  #postImageDrift(image: PostImage): string | undefined {
+    try {
+      const resolved = resolveWorkspaceFile(this.cwd, image.path, { allowAbsent: true });
+      return workspaceEntryMarker(resolved.absolute) === image.marker ? undefined : `${image.path} changed`;
+    } catch (error) {
+      return `${image.path}: ${errorMessage(error)}`;
+    }
+  }
+
+  /** A delayed rollback may touch only paths that provably still hold exactly what this transaction wrote. */
+  #appliedStateDrift(journal: TransactionJournal): string | undefined {
+    const after = new Map((Array.isArray(journal.after) ? journal.after : []).map(image => [image.path, image]));
+    for (const image of journal.before) {
+      const proof = after.get(image.path);
+      if (!proof || typeof proof.marker !== "string") return `${image.path} has no post-operation proof`;
+      const drift = this.#postImageDrift(proof);
+      if (drift) return drift;
+    }
+    return undefined;
+  }
+
   #restoreBeforeImages(images: BeforeImage[]): string | undefined {
     const errors: string[] = [];
     for (const image of [...images].reverse()) {
@@ -893,10 +926,16 @@ export class SchemaController {
               continue;
             }
             // A later transaction or user edit must never be overwritten by a delayed rollback.
-            if (journal.before.some(image => path.resolve(this.cwd, image.path) !== image.absolute) ||
-                snapshotWorkspace(this.cwd, [this.mesh.root]).fingerprint !== journal.appliedFingerprint) {
+            // The fingerprint omits ignored and skipped paths, so every declared path is also checked.
+            const drift = journal.before.some(image => path.resolve(this.cwd, image.path) !== image.absolute)
+              ? "declared path moved"
+              : this.#appliedStateDrift(journal) ??
+                (snapshotWorkspace(this.cwd, [this.mesh.root]).fingerprint !== journal.appliedFingerprint
+                  ? "workspace fingerprint changed"
+                  : undefined);
+            if (drift) {
               journal.status = "quarantined";
-              journal.error = "workspace publish did not apply; workspace changed before recovery";
+              journal.error = `workspace publish did not apply; workspace changed before recovery: ${drift}`;
               atomicJsonWrite(filePath, journal);
               continue;
             }

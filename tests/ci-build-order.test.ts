@@ -6,17 +6,31 @@ import { parse } from "yaml";
 const workflow = parse(fs.readFileSync(fileURLToPath(new URL("../.github/workflows/test.yml", import.meta.url)), "utf8"));
 const setup = parse(fs.readFileSync(new URL("../.github/actions/check-setup/action.yml", import.meta.url), "utf8"));
 type Step = { name?: string; run?: string; uses?: string; with?: Record<string, string> };
-const linux = workflow.jobs["linux-tests"].steps as Step[];
+const linux = workflow.jobs["linux-gates"].steps as Step[];
+const linuxRestoringJobs = ["linux-lanes-a", "linux-lanes-b", "linux-tests"];
 const windows = workflow.jobs["windows-gates"].steps as Step[];
 const testSteps = (steps: Step[]) => steps.flatMap((step, index) =>
-  /\b(?:bunx vitest|bun run test:)/.test(step.run ?? "") ? [index] : []);
+  /\b(?:bunx vitest|bun run test:|ci-linux-lanes\.sh)/.test(step.run ?? "") ? [index] : []);
 
 describe("CI build prerequisites", () => {
   it("builds the published workers before every test step", () => {
     const build = linux.findIndex(step => step.run === "bun run build");
     expect(build).toBeGreaterThanOrEqual(0);
-    expect(testSteps(linux).length).toBeGreaterThan(0);
-    for (const index of testSteps(linux)) expect(build, `build must precede ${linux[index]!.name}`).toBeLessThan(index);
+    expect(testSteps(linux)).toEqual([]);
+    expect(linux.findIndex(step => step.with?.name === "dist-ubuntu-latest")).toBeGreaterThan(build);
+    // Every Linux job that runs tests restores the one gated build; none rebuilds it.
+    for (const name of linuxRestoringJobs) {
+      const job = workflow.jobs[name];
+      const steps = job.steps as Step[];
+      const restore = steps.findIndex(step => step.uses === "./.github/actions/check-setup"
+        && step.with?.["dist-artifact"] === "dist-ubuntu-latest");
+      expect(restore, `${name} restores the gated Linux build`).toBeGreaterThanOrEqual(0);
+      expect(steps.some(step => step.run === "bun run build"), `${name} must not rebuild`).toBe(false);
+      expect(testSteps(steps).length).toBeGreaterThan(0);
+      for (const index of testSteps(steps)) expect(restore, `restore must precede ${steps[index]!.name}`).toBeLessThan(index);
+    }
+    for (const name of ["linux-lanes-a", "linux-lanes-b"]) expect(workflow.jobs[name].needs).toBe("linux-gates");
+    expect(workflow.jobs["linux-tests"].needs).toEqual(["linux-lanes-a", "linux-lanes-b"]);
 
     const nativeBuild = windows.findIndex(step => step.run === "bun run build");
     expect(nativeBuild).toBeGreaterThanOrEqual(0);
@@ -49,9 +63,9 @@ describe("CI build prerequisites", () => {
   });
 
   it("lets both platforms finish when one fails", () => {
-    expect(workflow.jobs["linux-tests"]["runs-on"]).toContain("ubuntu-latest");
+    for (const name of ["linux-gates", ...linuxRestoringJobs]) expect(workflow.jobs[name]["runs-on"]).toContain("ubuntu-latest");
     expect(workflow.jobs["windows-gates"]["runs-on"]).toBe("windows-latest");
-    for (const name of ["linux-tests", "windows-gates"]) expect(workflow.jobs[name].needs).toBeUndefined();
+    for (const name of ["linux-gates", "windows-gates"]) expect(workflow.jobs[name].needs).toBeUndefined();
     expect(workflow.jobs["windows-tests"].strategy["fail-fast"]).toBe(false);
   });
 });

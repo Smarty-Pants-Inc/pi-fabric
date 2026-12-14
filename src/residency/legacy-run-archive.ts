@@ -16,7 +16,7 @@ const DEFAULT_AGE_MS = Number.POSITIVE_INFINITY;
 const terminal = new Set(["completed", "failed", "stopped"]);
 const files = new Set([
   "task.txt", "task.txt.provenance.json", "model-policy-admission.json", "status.json", "events.jsonl", "lifecycle.jsonl", "reply.json",
-  "schema.json", "images.json", "steer.jsonl", "relaunches.jsonl", "session.jsonl", "route-session.jsonl",
+  "schema.json", "images.json", "steer.jsonl", "relaunches.jsonl", "session.jsonl", "route-session.jsonl", "worker-stderr.log",
 ]);
 const gone = (error: unknown): boolean => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const owned = async (file: string): Promise<fs.Stats> => {

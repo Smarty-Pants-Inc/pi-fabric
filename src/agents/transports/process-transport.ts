@@ -21,6 +21,7 @@ import { AgentInputError, normalizeAgentCapabilityTokens } from "../../host-comp
 import { assertAgentRequiredInputsExist, normalizeAgentRequires } from "../input-validation.js";
 import { isInside, readWritePolicy } from "../write-guard.js";
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
+import { WORKER_STDERR_FILE, readWorkerStderrTail } from "../worker-stderr.js";
 
 const regularFile = (file: string): boolean => {
   try { return fs.statSync(file).isFile(); } catch { return false; }
@@ -30,26 +31,58 @@ const regularFile = (file: string): boolean => {
  * Pin both child entrypoints to its canonical release root, never a mutable pointer.
  * Explicit source/custom workers remain caller-selected (tests and development).
  */
-const selectWorkerRelease = (workerPath: string): { workerPath: string; fabricRelease?: string; extensionPath?: string } => {
-  let canonicalWorker = path.resolve(workerPath);
-  try { canonicalWorker = fs.realpathSync(canonicalWorker); } catch { /* Preserve normal spawn errors for missing custom paths. */ }
-  const parent = loadedFabricRoot(pathToFileURL(canonicalWorker).href);
-  if (!parent) return { workerPath };
-  if (canonicalWorker !== path.join(parent, "dist/worker.js")) {
-    return { workerPath, fabricRelease: parent };
-  }
-  const fallback = { workerPath: canonicalWorker, fabricRelease: parent, extensionPath: path.join(parent, "dist/index.js") };
+type SelectedWorkerRelease = {
+  workerPath: string;
+  fabricRelease?: string;
+  extensionPath?: string;
+  /** The loaded release's worker was gone from disk; the active release replaced it. */
+  releaseFallback?: { from: string; to: string };
+};
+
+/** The profile's active release worker, only when it is complete and protocol-compatible. */
+const activeWorkerRelease = (): { current?: string; version?: unknown; usable?: SelectedWorkerRelease } => {
   const current = activeFabricRoot(path.join(resolveAgentDir(), "settings.json"));
-  if (!current || current === parent) return fallback;
+  if (!current) return {};
   let version: unknown;
   try {
     version = (JSON.parse(fs.readFileSync(path.join(current, "dist/worker-protocol.json"), "utf8")) as { version?: unknown }).version;
   } catch { /* Unversioned/malformed releases are not known-compatible. */ }
   const selectedWorker = path.join(current, "dist/worker.js");
   const selectedExtension = path.join(current, "dist/index.js");
-  if (version === WORKER_PROTOCOL_VERSION && regularFile(selectedWorker) && regularFile(selectedExtension)) {
-    return { workerPath: selectedWorker, fabricRelease: current, extensionPath: selectedExtension };
+  return version === WORKER_PROTOCOL_VERSION && regularFile(selectedWorker) && regularFile(selectedExtension)
+    ? { current, version, usable: { workerPath: selectedWorker, fabricRelease: current, extensionPath: selectedExtension } }
+    : { current, version };
+};
+
+/** A long-lived Main can outlive its own release directory. Its Fabric worker is then
+ * missing on disk: use the active release's worker, or refuse naming the missing path. */
+const missingReleaseFallback = (workerPath: string): SelectedWorkerRelease => {
+  const active = activeWorkerRelease().usable;
+  if (!active) {
+    throw new Error(`Fabric worker ${workerPath} no longer exists (its release was removed from disk) and no compatible active Fabric release is installed to replace it`);
   }
+  return { ...active, releaseFallback: { from: workerPath, to: active.workerPath } };
+};
+
+const fabricWorkerShaped = (workerPath: string): boolean =>
+  path.basename(workerPath) === "worker.js" && path.basename(path.dirname(workerPath)) === "dist";
+
+const selectWorkerRelease = (workerPath: string): SelectedWorkerRelease => {
+  let canonicalWorker = path.resolve(workerPath);
+  try { canonicalWorker = fs.realpathSync(canonicalWorker); } catch { /* Preserve normal spawn errors for missing custom paths. */ }
+  const parent = loadedFabricRoot(pathToFileURL(canonicalWorker).href);
+  if (!parent) {
+    // Only a missing Fabric release worker is replaced; explicit custom workers keep their own spawn errors.
+    return fabricWorkerShaped(canonicalWorker) && !regularFile(canonicalWorker) ? missingReleaseFallback(canonicalWorker) : { workerPath };
+  }
+  if (canonicalWorker !== path.join(parent, "dist/worker.js")) {
+    return { workerPath, fabricRelease: parent };
+  }
+  const fallback = { workerPath: canonicalWorker, fabricRelease: parent, extensionPath: path.join(parent, "dist/index.js") };
+  if (!regularFile(canonicalWorker)) return missingReleaseFallback(canonicalWorker);
+  const { current, version, usable } = activeWorkerRelease();
+  if (!current || current === parent) return fallback;
+  if (usable) return usable;
   diagnostics.warn("src/agents/transports/process-transport.ts", `[pi-fabric] Installed Fabric release ${current} (worker protocol ${typeof version === "number" ? version : "unknown"}) is incompatible or incomplete; using parent release ${parent} (worker protocol ${WORKER_PROTOCOL_VERSION}).`);
   return fallback;
 };
@@ -148,6 +181,13 @@ const findExecutableStrict = (command: string, environment: NodeJS.ProcessEnv): 
   });
   if (executable) return executable;
   if (unknown) throw unknown;
+  return undefined;
+};
+
+const flagValue = (workerArguments: readonly string[], flag: string): string | undefined => {
+  for (let index = 0; index < workerArguments.length; index += 2) {
+    if (workerArguments[index] === flag) return workerArguments[index + 1];
+  }
   return undefined;
 };
 
@@ -430,6 +470,18 @@ export class ProcessTransport implements AgentTransportAdapter {
         : undefined;
     const selected = selectWorkerRelease(request.workerPath);
     const workerArguments = [...request.workerArguments];
+    const logFile = flagValue(workerArguments, "--log-file");
+    if (selected.releaseFallback) {
+      const message = `Fabric worker ${selected.releaseFallback.from} is missing; using the active release worker ${selected.releaseFallback.to}`;
+      warnings.push(message);
+      if (logFile) {
+        try {
+          fs.appendFileSync(logFile, `${JSON.stringify({ type: "worker.release_fallback", ts: Date.now(), ...selected.releaseFallback, message })}\n`, { mode: 0o600 });
+        } catch { /* The launch warning still carries the fallback. */ }
+      }
+    }
+    // Keep the worker's own stderr (e.g. a module load failure) beside its run log.
+    const stderrFile = logFile ? path.join(path.dirname(logFile), WORKER_STDERR_FILE) : undefined;
     if (selected.extensionPath) {
       let pinned = false;
       for (let index = 0; index < workerArguments.length; index += 2) {
@@ -476,6 +528,7 @@ export class ProcessTransport implements AgentTransportAdapter {
       scope,
       7_000, // allow the worker's five-second execution-child cleanup
       process.platform !== "win32", // Windows retains its native-close/helper contract
+      stderrFile,
     );
     // Core sets cgroup only after admitting a capped receipt; structural read keeps
     // this compatible with handles that never carry one.
@@ -499,6 +552,7 @@ export class ProcessTransport implements AgentTransportAdapter {
       ...(processHandle.nativeExit ? { nativeExit: processHandle.nativeExit } : {}),
       ...(processHandle.treeClosed ? { treeClosed: processHandle.treeClosed } : {}),
       stop: processHandle.stop,
+      ...(stderrFile ? { readStderr: () => readWorkerStderrTail(stderrFile) } : {}),
     };
   }
 }

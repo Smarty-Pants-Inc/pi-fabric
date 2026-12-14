@@ -14,8 +14,8 @@ import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { MeshStore, type MeshEvent, type MeshIdentity } from "../src/mesh/store.js";
 
-// Synthetic envelopes shaped like queued items from fleet run records.
-// Every value except the fields the filter reads is synthetic; never regenerate from recorded data.
+// Synthetic queued-item envelopes in the shape of queued actor items: the JSON is the output of
+// tests/fixtures/activation-filter-envelopes.gen.mjs; edit that spec, not the JSON.
 const fixture = JSON.parse(fs.readFileSync(path.resolve("tests/fixtures/activation-filter-envelopes.json"), "utf8")) as {
   holdLabel: Record<string, unknown>;
   envelopes: Record<string, { source: string; payload: Record<string, any> }>;
@@ -40,7 +40,7 @@ const skip = (filter: FabricActorActivationFilter, item: { source: string; paylo
 
 const BOTH: FabricActorActivationFilter = ["hold", "never-message-events"];
 
-describe("activation filter rules on recorded-shape envelopes", () => {
+describe("activation filter rules on synthetic envelopes", () => {
   it("keeps absent filter telemetry absent after a current-host reload for rollback", async () => {
     const first = setup();
     const actor = await first.actors.create({ name: "untouched", instructions: "x", topics: ["github.demo"] });
@@ -156,7 +156,7 @@ describe("activation filter rules on recorded-shape envelopes", () => {
     const filter: FabricActorActivationFilter = [{
       id: "bot-edit", topic: ["github.*"], where: [
         { path: "data.payload.action", in: ["edited", "typed"] },
-        { path: "data.payload.sender.login", equals: "smarty-fleet-write[bot]" },
+        { path: "data.payload.sender.login", equals: "bot.one[bot]" },
       ],
     }];
     expect(skip(filter, envelope("issues.typed"))).toBe("bot-edit");
@@ -166,7 +166,7 @@ describe("activation filter rules on recorded-shape envelopes", () => {
     expect(skip(exists, envelope("issue_comment.created"))).toBeUndefined();
   });
 
-  // smarty-dev#2004: the factory projection carries label names, the author and the Owner line.
+  // The ingress projection carries label names, the author and the Owner line.
   it("hold reads projected label names; owned set and bots off the allow list", () => {
     const projected = (payload: Record<string, unknown>) => {
       const item = envelope("issue_comment.created");
@@ -176,17 +176,17 @@ describe("activation filter rules on recorded-shape envelopes", () => {
     expect(skip(["hold"], projected({ labels: ["bug", "hold"] }))).toBe("hold");
     expect(skip(["hold"], projected({ labels: ["bug"] }))).toBeUndefined();
     expect(skip(["hold"], projected({ labels: [] }))).toBeUndefined();
-    const owned: FabricActorActivationFilter = [{ id: "not-owned", topic: ["github.*"], unless: [{ path: "data.payload.owners", in: ["fabric-v2"] }] }];
-    expect(skip(owned, projected({ owners: ["dev-lead"] }))).toBe("not-owned");
-    expect(skip(owned, projected({ owners: ["other", "fabric-v2"] }))).toBeUndefined();
+    const owned: FabricActorActivationFilter = [{ id: "not-owned", topic: ["github.*"], unless: [{ path: "data.payload.owners", in: ["owner.one"] }] }];
+    expect(skip(owned, projected({ owners: ["owner.two"] }))).toBe("not-owned");
+    expect(skip(owned, projected({ owners: ["other", "owner.one"] }))).toBeUndefined();
     expect(skip(owned, projected({}))).toBeUndefined();                               // no Owner line: unsure
     const bots: FabricActorActivationFilter = [{
       id: "bot-not-allowed", topic: ["github.*"], where: [{ path: "data.payload.author.type", equals: "Bot" }],
-      unless: [{ path: "data.payload.author.login", in: ["smarty-fleet-write[bot]"] }],
+      unless: [{ path: "data.payload.author.login", in: ["bot.one[bot]"] }],
     }];
-    expect(skip(bots, projected({ author: { login: "mergify[bot]", type: "Bot" } }))).toBe("bot-not-allowed");
-    expect(skip(bots, projected({ author: { login: "smarty-fleet-write[bot]", type: "Bot" } }))).toBeUndefined();
-    expect(skip(bots, projected({ author: { login: "paul", type: "User" } }))).toBeUndefined();
+    expect(skip(bots, projected({ author: { login: "bot.two[bot]", type: "Bot" } }))).toBe("bot-not-allowed");
+    expect(skip(bots, projected({ author: { login: "bot.one[bot]", type: "Bot" } }))).toBeUndefined();
+    expect(skip(bots, projected({ author: { login: "user.one", type: "User" } }))).toBeUndefined();
     expect(skip(bots, projected({ author: { type: "Bot" } }))).toBeUndefined();        // login missing: unsure
   });
 });
@@ -267,7 +267,7 @@ const WAIT_FILTER: FabricActorActivationFilter = [{ id: "wait", topic: ["filter-
 const queuedEvent = (mesh: MeshStore, index: number, waiting: boolean) =>
   mesh.publish({ topic: "filter-queued.work", kind: waiting ? "wait" : "work", from, data: { key: `event-${index}`, marker: `event-${index}` } });
 
-// smarty-dev#10630: use the real manager, mesh store, registry and queue checkpoint; no mocks.
+// Use the real manager, mesh store, registry and queue checkpoint; no mocks.
 const holdWorker = async (actors: ActorManager, root: string, id: string) => {
   const release = path.join(root, "release-worker");
   closers.unshift(async () => { fs.writeFileSync(release, "release"); });
@@ -275,7 +275,7 @@ const holdWorker = async (actors: ActorManager, root: string, id: string) => {
   await waitFor(() => actors.status(id).status === "running");
   return () => fs.writeFileSync(release, "release");
 };
-// smarty-dev#16416: the set-time prune of accepted work needs dropQueued, which moves the
+// The set-time prune of accepted work needs dropQueued, which moves the
 // skipped items to the dead-letter queue (held while the filter skips them), never drops them.
 const DROP_QUEUED = { dropQueued: true } as const;
 const deadLetterLines = (root: string, id: string) => {
@@ -441,7 +441,7 @@ describe("actor activation filter in ActorManager", () => {
     expect(filtered(actors, actor.id)).toHaveLength(2);
   }, 40_000);
 
-  // smarty-dev#2004: a skipped event must not replace a queued one by coalescing and take it along.
+  // A skipped event must not replace a queued one by coalescing and take it along.
   it("filters on arrival: an edit never replaces the queued comment it would skip", async () => {
     const { root, mesh, actors } = setup();
     const actor = await actors.create({

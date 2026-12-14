@@ -48,16 +48,17 @@ let runtimePromise: Promise<Runtime> | undefined;
 async function runtime(): Promise<Runtime> {
   return runtimePromise ??= Promise.resolve().then(() => {
     const require = createRequire(import.meta.url);
+    const expected = require("../package.json").peerDependencies["@earendil-works/pi-durable"];
     for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
       const metadata = require(`${name}/package.json`) as { version?: string };
-      if (metadata.version !== "1.1.0") throw new Error(`Unsupported ${name} version ${metadata.version ?? "unknown"}; expected 1.1.0`);
+      if (metadata.version !== expected) throw new Error(`Unsupported ${name} version ${metadata.version ?? "unknown"}; expected ${expected}`);
     }
     return Promise.all([import("@earendil-works/pi-durable"), import("@earendil-works/chord/context")]);
   })
     .then(([durable, context]) => ({ durable, context }))
     .catch((cause: unknown) => {
       runtimePromise = undefined;
-      throw new Error(`Pi durable runner requires pinned dependencies @earendil-works/pi-durable@1.1.0 and @earendil-works/chord@1.1.0: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+      throw new Error(`Pi durable runner requires the matching @earendil-works/pi-durable and @earendil-works/chord peers: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     });
 }
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -193,7 +194,7 @@ export function createPiDurableRunner(options: PiDurableRunnerOptions): PiDurabl
     if (!getSupportedThinkingLevels(options.models.getModel(selected.model.provider, selected.model.modelId)!).includes(context.thinking ?? "off")) throw new Error(`Unsupported thinking level: ${context.thinking ?? "off"}`);
     const ctx = rt.context.BACKGROUND_CONTEXT;
     const run = await open(loc.runId, selected);
-    const Manifest = rt.durable.defineDoc<{ fingerprint: string }>({ kind: "fabric.durable.request", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ fingerprint: selected.fingerprint }) });
+    const Manifest = rt.durable.defineDoc<{ fingerprint: string }>({ kind: "fabric.durable.request", version: 1, scope: "conversation", history: "latest", fork: "initial", checkpointWhen: () => true, initial: () => ({ fingerprint: selected.fingerprint }) });
     let conversation = await run.harness.conversation(rt.durable.ROOT_CONVERSATION_ID, ctx);
     if (!conversation && admit) conversation = await run.harness.root(ctx, { agent: { model: selected.model, tools: selected.tools, thinkingLevel: context.thinking ?? "off", cwd: context.cwd, instructions: selected.input.instructions }, init: async (tx, id) => { await tx.doc(Manifest, id); } });
     if (!conversation) throw new Error("Pi durable attach found no existing conversation; outcome indeterminate (not resubmitted)");
@@ -211,8 +212,13 @@ export function createPiDurableRunner(options: PiDurableRunnerOptions): PiDurabl
     }
     run.reporters.add(reporter);
     if (!run.watch) {
-      run.watch = await conversation.watch(ctx);
-      run.watch.start(async view => { for (const target of run.reporters) report(view, target); });
+      const watch = run.watch = await conversation.watch(ctx);
+      // Chord now wraps updates in a WatchCall. Failed calls retain the last
+      // good value and may recover, so never report them as new progress.
+      watch.start(async update => {
+        if ("kind" in update && update.kind === "failed") return;
+        for (const target of run.reporters) report(watch.value, target);
+      });
     }
     report(run.watch.value, reporter);
     if (!run.observing) {

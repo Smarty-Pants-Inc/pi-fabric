@@ -3,7 +3,7 @@
 import type { ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Spacer, Text, truncateToWidth, type MarkdownTheme } from "@earendil-works/pi-tui";
 import { createHash } from "node:crypto";
-import { SessionEntryCursor, type SessionEntryCursorManager } from "../core/preview.js";
+import { walkActiveSessionBranch, type SessionEntryCursorManager } from "../core/preview.js";
 import type { FabricIncomingMessageMode } from "../config.js";
 import { safeText } from "./format.js";
 import { highlightCode } from "./highlight.js";
@@ -77,12 +77,13 @@ type ReceiptMembership = Pick<ReadonlySet<string>, "has">;
 
 /** Display-only delivery receipts are updated at lifecycle/message boundaries, never at render time. */
 class DeliveredDisplayIndex {
-  #cursor = new SessionEntryCursor();
   #receipts = new Set<string>();
 
   reset(session: SessionSource): void {
     this.#receipts.clear();
-    for (const entry of this.#cursor.reset(session).entries) this.#remember(entry);
+    // Appends arrive via message_end. A persistent cursor only retains path IDs
+    // (and, for V8 slices, the full messages that backed them) between resets.
+    for (const entry of walkActiveSessionBranch(session)) this.#remember(entry);
   }
 
   addMessage(message: DisplayMessage | undefined): void {
@@ -117,7 +118,6 @@ class DeliveredDisplayIndex {
 
 /** Index prior inbox ids once on session_start/tree change and incrementally on message_end. */
 export class PriorInboxReceiptIndex {
-  #cursor = new SessionEntryCursor();
   #receiptPositions = new Map<string, number>();
   #nextPosition = 0;
   #byDetails = new WeakMap<object, number>();
@@ -137,7 +137,7 @@ export class PriorInboxReceiptIndex {
     this.#byMessageContentHash = new WeakMap();
     this.#byString.clear();
     this.#retainedContentKeyChars = 0;
-    for (const entry of this.#cursor.reset(session).entries) this.#remember(entry);
+    for (const entry of walkActiveSessionBranch(session)) this.#remember(entry);
   }
 
   addMessage(message: DisplayMessage | undefined): void {

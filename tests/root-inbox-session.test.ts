@@ -300,19 +300,32 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     const key = "topology/inbox/" + createHash("sha256").update(`session:${session.sessionManager.getSessionId()}`).digest("hex").slice(0, 32);
     const receipts = () => (mesh.get(key, { fresh: true })?.value as { delivered?: unknown[] } | undefined)?.delivered ?? [];
     const before = receipts();
+    const carrier = () => session.sendCustomMessage({
+      customType: "pi-fabric-agent-message", content: "native write failed", display: true,
+      details: { id: "failed-native", from: { id: "session:peer" }, data: { key: "retry unseen work", deliveryId: "delivery:retry-unseen-work" } },
+    }, { triggerTurn: false });
+    const carried = () => session.sessionManager.getEntries().some(entry => entry.type === "custom_message" &&
+      entry.customType === "pi-fabric-agent-message");
+    const entries = session.sessionManager.getEntries();
+    const leaf = session.sessionManager.getLeafId();
     fs.renameSync(file, backup);
-    fs.mkdirSync(file); // Real Pi indexes the entry before appendFileSync fails with EISDIR.
+    fs.mkdirSync(file); // The real append fails with EISDIR.
     try {
-      await expect(session.sendCustomMessage({
-        customType: "pi-fabric-agent-message", content: "native write failed", display: true,
-        details: { id: "failed-native", from: { id: "session:peer" }, data: { key: "retry unseen work", deliveryId: "delivery:retry-unseen-work" } },
-      }, { triggerTurn: false })).rejects.toThrow();
-      expect(session.sessionManager.getEntries().some(entry => entry.type === "custom_message" &&
-        entry.customType === "pi-fabric-agent-message")).toBe(true);
+      await expect(carrier()).rejects.toThrow();
+      // Pi 1.10 rolls the in-memory index back when the real append fails.
+      expect(session.sessionManager.getEntries()).toEqual(entries);
+      expect(session.sessionManager.getLeafId()).toBe(leaf);
     } finally {
       fs.rmSync(file, { recursive: true });
       fs.renameSync(backup, file);
     }
+    // Also exercise the older failure state: a carrier visible in memory but
+    // absent from the persisted session. Keep the divergent trace intact.
+    fs.copyFileSync(file, backup);
+    await carrier();
+    fs.renameSync(file, `${file}.unconfirmed`);
+    fs.renameSync(backup, file);
+    expect(carried()).toBe(true);
     // Drain at turn start before the shadow exists. In-memory failed entries are not receipts.
     faux.setResponses([fauxAssistantMessage("drained before shadow")]);
     await session.prompt("drain before shadow");

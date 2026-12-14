@@ -1,17 +1,16 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import module from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveRetrySdk } from "../worker/retry-profile.js";
 import { parseDurableWorkerOptions } from "./worker-options.js";
 
 try {
   // This process-only entry is never imported by extension registration.
   const options = parseDurableWorkerOptions(process.argv.slice(2));
   if (process.versions.bun) {
-    // Bun cannot install Node's peer-resolution hooks. Keep the pinned SDK in
-    // the package's required Node 24+ runtime; never inject ambient NODE_PATH.
+    // Bun cannot install Node's peer-resolution hooks. Never inject ambient NODE_PATH.
     const child = spawn("node", [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: "inherit" });
     const code = await new Promise<number>((resolve, reject) => {
       child.once("error", error => reject(new Error(`Bun-launched durable workers require Node.js 24+ on PATH: ${error.message}`, { cause: error })));
@@ -20,38 +19,41 @@ try {
     process.exitCode = code;
   } else {
     if (Number.parseInt(process.versions.node, 10) < 24) throw new Error("Durable Pi workers require Node.js 24+");
-    // Managed Pi installs omit host peers. A subprocess cannot use Main's virtual
-    // modules, so it owns a pinned SDK under a non-peer name. Resolve all Pi peers
-    // through that SDK's dependency tree (also with non-hoisting installers), not
-    // an ambient checkout or another extension's SDK. This hook is process-local
-    // and must be installed before importing any durable host/engine modules.
-    const sdkEntry = import.meta.resolve("pi-fabric-worker-sdk");
-    const sdkName = "@earendil-works/pi-coding-agent";
-    const peers = ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-tui", "typebox"];
+    // A child cannot inherit Main's virtual modules. Use the same physical SDK
+    // as native task workers, never a peer found relative to Fabric or the cwd.
+    const sdk = resolveRetrySdk(process.env.PI_FABRIC_PI_BINARY ?? "");
+    if (!sdk) throw new Error("Durable workers require the selected Pi runtime's native cli.js and SDK (PI_FABRIC_PI_BINARY)");
+    const sdkEntry = pathToFileURL(path.join(sdk, "index.js")).href;
+    process.env.PI_PACKAGE_DIR = path.dirname(sdk);
+    // Durable and Chord ship with the selected runtime. Never take either
+    // from Fabric's installation: it may belong to a different release.
+    const fromSdk = module.createRequire(sdkEntry);
+    const { version } = fromSdk("../package.json");
+    for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
+      let peer;
+      try {
+        peer = fromSdk(`${name}/package.json`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
+        throw new Error(`Cannot resolve ${name}/package.json from the selected Pi runtime. Install ${name}@${version} alongside its SDK.`, { cause: error });
+      }
+      if (peer.name !== name || peer.version !== version) {
+        throw new Error(`Durable workers require ${name}@${version} from the selected Pi runtime`);
+      }
+    }
+    const peers = ["@earendil-works/pi-coding-agent", "@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-tui",
+      "@earendil-works/pi-durable", "@earendil-works/chord", "typebox"];
+    // Install before loading the engine: even its transitive AI imports must
+    // resolve from this SDK. Package self-reference also covers SDK subpaths.
     module.registerHooks({
       resolve(specifier, context, nextResolve) {
-        if (specifier === sdkName || specifier.startsWith(`${sdkName}/`)) {
-          return nextResolve(`pi-fabric-worker-sdk${specifier.slice(sdkName.length)}`, { ...context, parentURL: import.meta.url });
-        }
+        if (specifier === "@earendil-works/pi-coding-agent") return { url: sdkEntry, shortCircuit: true };
         if (peers.some(name => specifier === name || specifier.startsWith(`${name}/`))) {
           return nextResolve(specifier, { ...context, parentURL: sdkEntry });
         }
         return nextResolve(specifier, context);
       },
     });
-    // Fabric's tool capture patches the ExtensionRunner class of the package named by
-    // PI_PACKAGE_DIR. Name the pinned SDK, or capture patches the host copy the durable
-    // runtime never instantiates and mutating pi.* tools stay fenced (no tool hooks).
-    for (let directory = path.dirname(fileURLToPath(sdkEntry)); directory !== path.dirname(directory); directory = path.dirname(directory)) {
-      const manifest = path.join(directory, "package.json");
-      if (!fs.existsSync(manifest)) continue;
-      try {
-        if ((JSON.parse(fs.readFileSync(manifest, "utf8")) as { name?: unknown }).name === sdkName) {
-          process.env.PI_PACKAGE_DIR = directory;
-          break;
-        }
-      } catch { /* unreadable manifest: keep searching */ }
-    }
     const { runDurableWorker } = await import("./worker-host.js");
     await runDurableWorker(options);
   }

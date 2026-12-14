@@ -13,7 +13,8 @@ import { acceptCompactionCut, acceptSummaryBounds } from "../verified/policy.js"
 import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, estimateTokens } from "../core/token-math.js";
 import { applyContextEdits, buildSessionContext, sessionEntryToContextMessages } from "../core/session-context.js";
 import { clipUtf8, MAX_SUMMARY_BYTES, utf8Bytes } from "./bounds.js";
-import { modelCompactionKey } from "./threshold.js";
+import { nativeCompactionClaimed } from "./native-owner.js";
+import { KEPT_TAIL_TOOL_RESULT_MAX_BYTES, modelCompactionKey, registerKeptTailClaim } from "./threshold.js";
 import { recordCompactionDecline } from "./cancellation.js";
 import { NO_BUILTIN_ENRICHERS, runEnrichers, type CompactionEnricher } from "./enrichers.js";
 import { compileFabricBranchSummary } from "./branch-summary.js";
@@ -58,6 +59,8 @@ export interface FabricCompactionBudget {
   targetContextRatio?: number;
   reserveTokens: number;
   keepRecentTokens: number;
+  /** A live continuation, unlike a handoff, still needs its pending tool exchange. */
+  protectLastToolGroup?: boolean;
   /** False for a new executor: source-model usage does not calibrate its context. */
   calibrateUsage?: boolean;
 }
@@ -250,6 +253,19 @@ const spanCrosses = (span: CallResultSpan, boundaryIndex: number): boolean =>
 const closureSafe = (spans: Map<string, CallResultSpan>, boundaryIndex: number): boolean =>
   [...spans.values()].every((span) => !spanCrosses(span, boundaryIndex));
 
+// Only an unanswered call at the tip of the edited projection needs replay.
+// Never search through a later reply or a new turn for a historical call.
+const activeToolGroup = (live: LiveEntry[]): number => {
+  let index = live.length - 1;
+  while (index >= 0 && live[index]!.message?.role === "toolResult") index--;
+  const message = live[index]?.message;
+  if (message?.role !== "assistant" || !toolCallIdsOf(message).length) return -1;
+  // Pi replays a contiguous suffix. Close backwards over overlapping groups.
+  const spans = callResultSpans(live.map(item => item.entry));
+  while (index > 0 && (!live[index]!.cutPoint || !closureSafe(spans, index))) index--;
+  return index;
+};
+
 const closeCut = (
   branchEntries: SessionEntry[],
   live: LiveEntry[],
@@ -350,6 +366,7 @@ const continuityCutPlan = (
   branchEntries: SessionEntry[],
   tokensBefore: number,
   budget: FabricCompactionBudget,
+  requiredTail: number,
 ): ContinuityCutPlan | undefined => {
   if (typeof budget.contextWindow !== "number" || !Number.isFinite(budget.contextWindow) || budget.contextWindow <= 0
     || typeof budget.targetContextRatio !== "number" || !Number.isFinite(budget.targetContextRatio)) return undefined;
@@ -362,7 +379,7 @@ const continuityCutPlan = (
     ? { tokenScale: 1, fixedOverheadTokens: 0 }
     : tokenCalibration(branchEntries, tokensBefore, rawTokensBefore);
   const continuityTargetTokens = Math.max(1, Math.ceil(
-    fixedOverheadTokens + (keepRecentTokens + SUMMARY_RAW_TOKEN_BUDGET) * tokenScale,
+    fixedOverheadTokens + (Math.max(keepRecentTokens, requiredTail) + SUMMARY_RAW_TOKEN_BUDGET) * tokenScale,
   ));
   const occupancyCeilingTokens = Math.max(1, Math.floor(contextWindow * targetContextRatio));
   const hardCeiling = Math.max(1, contextWindow - reserveTokens);
@@ -398,7 +415,9 @@ const continuityCutPlan = (
     occupancyCeilingTokens,
     safeCeilingTokens,
     reductionCeilingTokens,
-    rawTailTokenBudget: Math.max(0, rawPostBudget - SUMMARY_RAW_TOKEN_BUDGET),
+    // The mandatory group can borrow from the maximum summary reservation.
+    // The rendered summary plus tail must still pass every calibrated ceiling.
+    rawTailTokenBudget: Math.max(requiredTail, rawPostBudget - SUMMARY_RAW_TOKEN_BUDGET),
     bindingConstraint,
   };
 };
@@ -413,7 +432,7 @@ export type CutResult =
       lastTimestamp: string;
       budget?: Omit<FabricCompactionBudgetDetails, "projectedTokensAfter">;
     }
-  | { ok: false; reason: "empty" };
+  | { ok: false; reason: "empty" | "tool-group" };
 
 const boundary = (
   summarized: SessionEntry[],
@@ -487,14 +506,23 @@ const computeContinuityCut = (
 
 const proposeCut = (
   branchEntries: SessionEntry[],
+  live: LiveEntry[],
+  requiredTail: number | undefined,
   options?: { tokensBefore: number; budget: FabricCompactionBudget },
 ): CutResult => {
-  const live = collectLive(branchEntries);
   if (live.length === 0) return { ok: false, reason: "empty" };
 
   if (options) {
-    const plan = continuityCutPlan(branchEntries, options.tokensBefore, options.budget);
+    // Even a minimal hook registration must check a known window before
+    // retaining an over-budget group. Use Fabric's default occupancy in that case.
+    const budget = requiredTail !== undefined && options.budget.targetContextRatio === undefined
+      ? { ...options.budget, targetContextRatio: 0.65 } : options.budget;
+    const plan = continuityCutPlan(branchEntries, options.tokensBefore, budget, requiredTail ?? 0);
     if (plan) return computeContinuityCut(branchEntries, live, plan);
+    if (requiredTail !== undefined) {
+      const limit = Math.max(requiredTail, continuityTailLimit(options.budget.keepRecentTokens));
+      return computeContinuityCut(branchEntries, live, undefined, limit);
+    }
   }
 
   // Without a model window, retain legacy whole-turn continuity only when
@@ -525,16 +553,23 @@ export const computeCut = (
   options?: { tokensBefore: number; budget: FabricCompactionBudget },
 ): CutResult => {
   branchEntries = applyContextEdits(branchEntries);
-  const proposed = proposeCut(branchEntries, options);
-  if (!proposed.ok) return proposed;
   const live = collectLive(branchEntries);
+  const group = options?.budget.protectLastToolGroup ? activeToolGroup(live) : -1;
+  const requiredTail = group < 0 ? undefined : live.slice(group).reduce((sum, item) => sum + item.estimatedTokens, 0);
+  const proposed = proposeCut(branchEntries, live, requiredTail, options);
+  if (!proposed.ok) return proposed;
   const kept = proposed.firstKeptEntryId
     ? live.findIndex((item) => item.entry.id === proposed.firstKeptEntryId)
     : live.length;
   if (kept < 0) return { ok: false, reason: "empty" };
+  if (group >= 0 && kept > group) {
+    // No prefix means nothing to summarize, not an unsafe continuation.
+    return { ok: false, reason: group > 0 ? "tool-group" : "empty" };
+  }
   const boundaryIndex = live[kept]?.branchIndex ?? branchEntries.length;
   const retained = live.slice(kept).reduce((sum, item) => sum + item.estimatedTokens, 0);
-  const budget = proposed.budget?.rawTailTokenBudget ?? continuityTailLimit(options?.budget.keepRecentTokens);
+  const budget = proposed.budget?.rawTailTokenBudget
+    ?? Math.max(requiredTail ?? 0, continuityTailLimit(options?.budget.keepRecentTokens));
   if (!acceptCompactionCut({
     eligible: kept === live.length || live[kept]!.cutPoint,
     afterPrevious: boundaryIndex > (findLastCompaction(branchEntries)?.index ?? -1),
@@ -745,6 +780,7 @@ export const compileFabricSummary = (
   cancel: true;
   reason: string;
   instructionError?: CompactionInstructionDecodeError;
+  blockedByToolGroup?: boolean;
 } => {
   const instructions = decodeCompactionInstructions(customInstructions);
   if (!instructions.ok) {
@@ -761,7 +797,10 @@ export const compileFabricSummary = (
     branchEntries,
     budget ? { tokensBefore, budget } : undefined,
   );
-  if (!cut.ok) return { cancel: true, reason: "fabric: nothing to compact" };
+  if (!cut.ok) return {
+    cancel: true, reason: "fabric: nothing to compact",
+    ...(cut.reason === "tool-group" ? { blockedByToolGroup: true } : {}),
+  };
 
   const source = cumulativeSource(branchEntries, cut.firstKeptEntryId);
   if (source.events.length === 0) return { cancel: true, reason: "fabric: no raw cumulative source" };
@@ -785,25 +824,22 @@ export const compileFabricSummary = (
     ...(carryLines.length > 0 ? { carryLines } : {}),
   });
   const { summary } = rendered;
-  const projectedTokensAfter = cut.budget
-    ? Math.ceil(
-        cut.budget.fixedOverheadTokens
-        + (cut.budget.retainedRawTokens + Math.ceil(summary.length / 4))
-        * cut.budget.tokenScale,
-      )
+  const projectedTokens = (plan: NonNullable<typeof cut.budget>, tail: number): number =>
+    Math.ceil(plan.fixedOverheadTokens + (tail + Math.ceil(summary.length / 4)) * plan.tokenScale);
+  const budgetDetails = cut.budget
+    ? { ...cut.budget, projectedTokensAfter: projectedTokens(cut.budget, cut.budget.retainedRawTokens) }
     : undefined;
-  const budgetDetails = cut.budget && projectedTokensAfter !== undefined
-    ? { ...cut.budget, projectedTokensAfter }
-    : undefined;
-  // The maximum-summary reservation should make this unreachable unless fixed overhead alone
-  // makes the target infeasible. Never persist an expanding or nominally unsafe result.
-  if (!acceptSummaryBounds(
-    utf8Bytes(summary), MAX_SUMMARY_BYTES,
-    budgetDetails?.projectedTokensAfter ?? 0, budgetDetails?.targetContextTokens ?? 0,
-  )) {
+  // Only a mandatory group can borrow the summary reservation. A summary
+  // that fails even with no tail is an ordinary decline, not a tool veto.
+  const fits = (tokens: number) => acceptSummaryBounds(
+    utf8Bytes(summary), MAX_SUMMARY_BYTES, tokens, budgetDetails?.targetContextTokens ?? 0,
+  );
+  if (!fits(budgetDetails?.projectedTokensAfter ?? 0)) {
+    const blockedByToolGroup = budget?.protectLastToolGroup && budgetDetails && fits(projectedTokens(budgetDetails, 0));
     return {
       cancel: true,
       reason: "fabric: no deterministic summary fits the continuity context target",
+      ...(blockedByToolGroup ? { blockedByToolGroup: true } : {}),
     };
   }
   const versions = priorFabricVersions(branchEntries);
@@ -872,21 +908,50 @@ export const compileFabricSummary = (
 };
 
 /** Interim Fix A convention: serialized projected content, including JSON escaping. */
-export const KEPT_TAIL_TOOL_RESULT_MAX_BYTES = 50 * 1024;
+export { KEPT_TAIL_TOOL_RESULT_MAX_BYTES };
 
 interface OmittedToolReply {
   message: Extract<AgentMessage, { role: "toolResult" }>;
   notice: string;
 }
 
+// A guarded preview can exceed the serialized limit after escaping. Its raw
+// entry holds only the preview, not the complete result.
+const spillPath = (message: OmittedToolReply["message"]): string | undefined => {
+  const guard = isRecord(message.details) ? message.details.toolContextGuard : undefined;
+  return isRecord(guard) && !guard.saveError && typeof guard.spillPath === "string" && guard.spillPath
+    ? guard.spillPath : undefined;
+};
+
 const oversizedToolReply = (message: AgentMessage, entryId: string): OmittedToolReply | undefined => {
   if (message.role !== "toolResult") return;
   const bytes = utf8Bytes(JSON.stringify(message.content));
   if (bytes <= KEPT_TAIL_TOOL_RESULT_MAX_BYTES) return;
+  const path = spillPath(message);
+  const reference = path
+    ? `; tool call ${JSON.stringify(message.toolCallId)}; Full output saved to: ${JSON.stringify(path)}`
+    : "";
   return {
     message,
-    notice: `[tool reply of ${bytes} bytes from ${message.toolName} omitted; raw entry ${entryId} kept in the session file]`,
+    notice: `[tool reply of ${bytes} bytes from ${message.toolName} omitted; raw entry ${entryId} kept in the session file${reference}]`,
   };
+};
+
+const effectiveContextWindow = (event: SessionBeforeCompactEvent, context: ExtensionContext): number | undefined => {
+  const advertised = context?.model?.contextWindow;
+  const window = typeof advertised === "number" && Number.isFinite(advertised) && advertised > 0 ? advertised : undefined;
+  const before = event.preparation.tokensBefore;
+  if (event.reason !== "overflow" || !Number.isFinite(before) || before <= 0) return window;
+  return Math.min(window ?? Infinity, Math.max(1, Math.floor(before * OVERFLOW_WINDOW_EVIDENCE_RATIO)));
+};
+
+const stopForToolGroup = (context: ExtensionContext): SessionBeforeCompactResult => {
+  notifyDiagnostic(context, "src/compaction/hook.ts",
+    "Cannot fit the complete tool-call group with a summary. Compaction stopped; session input remains intact.",
+    "warning", { principalVisible: true });
+  // A threshold veto alone still lets Pi send the original oversized request.
+  context.abort?.();
+  return { cancel: true };
 };
 
 const keptTailFailure = (context: ExtensionContext, message: string): SessionBeforeCompactResult => {
@@ -897,15 +962,18 @@ const keptTailFailure = (context: ExtensionContext, message: string): SessionBef
 };
 
 /**
- * A synchronous no-op unless Pi's currently projected kept tail contains a giant
- * tool reply. Registration stays host-free; only that exceptional compaction
- * loads and calls Pi's public native summarizer through the session's registry.
+ * Guard oversized replies and native cuts that would consume the final group.
+ * Only exceptional cuts load Pi's public summarizer through the session registry.
  */
 export const handleKeptTailBeforeCompact = (
   event: SessionBeforeCompactEvent,
   context: ExtensionContext,
   pi?: ExtensionAPI,
+  engine: CompactionEngine = "pi",
 ): Promise<SessionBeforeCompactResult> | undefined => {
+  // Do not preempt an earlier pi-vcc result with a guard veto. The configured
+  // deterministic engine can still supply its own successful compaction.
+  if (event.customInstructions === "__pi_vcc__" || piVccOverriding(event)) return;
   const { preparation, branchEntries } = event;
   const start = preparation?.firstKeptEntryId
     ? branchEntries.findIndex((entry) => entry.id === preparation.firstKeptEntryId)
@@ -920,61 +988,72 @@ export const handleKeptTailBeforeCompact = (
       index, entryId: sourceEntry.id, messages: messages.filter((message) => message.role !== "system"),
     }];
   }).sort((a, b) => a.index - b.index);
-  const omitted = new Map<string, OmittedToolReply>();
-  let cut = start;
+  const edited = applyContextEdits(branchEntries);
+  const live = collectLive(edited);
+  const group = activeToolGroup(live);
+  const scanFrom = group < 0 ? start : Math.min(start, live[group]!.branchIndex);
+  let lastGiant = -1;
   for (const entry of projected) {
-    if (entry.index < start) continue;
-    for (const message of entry.messages) {
-      const reply = oversizedToolReply(message, entry.entryId);
-      if (!reply) continue;
-      omitted.set(reply.message.toolCallId, reply);
-      cut = Math.max(cut, entry.index + 1);
+    if (entry.index >= scanFrom && entry.messages.some(message => oversizedToolReply(message, entry.entryId))) {
+      lastGiant = entry.index;
     }
   }
-  if (omitted.size === 0) return;
-
-  // Close forward, not backward: every result of every call before the cut must
-  // move with its assistant, including normal siblings of an oversized reply.
-  const spans = new Map<string, { call: number; result: number }>();
-  for (const entry of projected) {
-    for (const message of entry.messages) {
-      if (message.role === "assistant") {
-        for (const id of toolCallIdsOf(message)) {
-          const span = spans.get(id) ?? { call: entry.index, result: -1 };
-          span.call = Math.min(span.call, entry.index);
-          spans.set(id, span);
-        }
-      } else if (message.role === "toolResult") {
-        const span = spans.get(message.toolCallId) ?? { call: Infinity, result: -1 };
-        span.result = Math.max(span.result, entry.index);
-        spans.set(message.toolCallId, span);
+  let cut: number;
+  let capacity = Infinity;
+  let available = Infinity;
+  const references: string[] = [];
+  if (group < 0) {
+    if (lastGiant < 0) return;
+    // A completed oversized reply still needs the ordinary omission guard.
+    // Advance through its siblings, not through the chat that follows them.
+    const spans = callResultSpans(edited);
+    cut = live.find(item => item.branchIndex > lastGiant && item.cutPoint
+      && closureSafe(spans, item.branchIndex))?.branchIndex ?? branchEntries.length;
+  } else {
+    cut = live[group]!.branchIndex;
+    const retained = live.slice(group).reduce((sum, item) => sum + item.estimatedTokens, 0);
+    const { reserveTokens } = preparation.settings ?? DEFAULT_COMPACTION_SETTINGS;
+    const limit = (effectiveContextWindow(event, context) ?? Infinity) - reserveTokens;
+    const { fixedOverheadTokens, tokenScale } = tokenCalibration(edited, preparation.tokensBefore, rawContextTokens(edited));
+    capacity = Math.floor((limit - fixedOverheadTokens) / tokenScale);
+    if (capacity <= 0) return Promise.resolve(keptTailFailure(context, "no space for a summary even without the raw tail"));
+    available = capacity - retained;
+    if (available <= 0) {
+      // A multi-megabyte unguarded result can itself cause overflow. Its raw
+      // entry is the full output. Move the whole group together and persist
+      // every sibling's address independently of what the summarizer returns.
+      const results = projected.filter(entry => entry.index >= cut).flatMap(entry =>
+        entry.messages.flatMap(message => message.role === "toolResult" ? [{ message, id: entry.entryId }] : []));
+      if (lastGiant < cut || results.some(({ message }) => spillPath(message))) {
+        return Promise.resolve(stopForToolGroup(context));
       }
+      for (const { message, id } of results) {
+        references.push(`[tool call ${JSON.stringify(message.toolCallId)}; raw entry ${id} kept in the session file]`);
+      }
+      cut = live.at(-1)!.branchIndex + 1;
+      available = capacity;
+    } else if (lastGiant < 0) {
+      if (engine === "fabric") return;
+      const extraKept = live.slice(0, group).reduce((sum, item) =>
+        item.branchIndex >= start ? sum + item.estimatedTokens : sum, 0);
+      // A split-turn preparation can generate both history and turn summaries.
+      const summaryReserve = reserveTokens * (preparation.isSplitTurn ? 2 : 1);
+      if (start <= cut && available >= extraKept + summaryReserve) return;
     }
   }
-  let previousCut: number;
-  do {
-    previousCut = cut;
-    for (const span of spans.values()) {
-      if (span.call < cut && span.result >= cut) cut = span.result + 1;
-    }
-    // A raw bookkeeping/omission entry is a valid retain boundary. A projected
-    // tool result is not, even in malformed history with no surviving call.
-    if (projected.some((entry) => entry.index === cut && entry.messages.some((message) => message.role === "toolResult"))) cut++;
-  } while (cut !== previousCut);
 
-  const boundaryId = branchEntries[cut]?.id;
-  const moved = projected.filter((entry) => entry.index >= start && entry.index < cut);
+  const boundaryId = branchEntries[cut]?.id ?? "";
+  const rewind = cut < start;
+  const moved = projected.filter(entry => (rewind || entry.index >= start) && entry.index < cut);
+  const omitted = new Map<string, OmittedToolReply>();
   return (async () => {
     try {
       event.signal.throwIfAborted();
       if (!context.model) throw new Error("no model selected for the native summary");
-      if (!boundaryId && (!pi?.appendEntry || !context.sessionManager.getLeafId || !context.sessionManager.getEntry)) {
-        throw new Error("no branch entry follows the final tool-call group; public appendEntry/getLeafId is required for a safe kept boundary");
-      }
       const fileOps = {
-        read: new Set(preparation.fileOps.read),
-        written: new Set(preparation.fileOps.written),
-        edited: new Set(preparation.fileOps.edited),
+        read: new Set(rewind ? [] : preparation.fileOps.read),
+        written: new Set(rewind ? [] : preparation.fileOps.written),
+        edited: new Set(rewind ? [] : preparation.fileOps.edited),
       };
       const movedMessages = moved.flatMap((entry) => entry.messages);
       // Extend, never mutate, the native file inventory as ordinary work moves
@@ -991,10 +1070,10 @@ export const handleKeptTailBeforeCompact = (
           else if (call.name === "edit") fileOps.edited.add(path);
         }
       }
-      // Native preparation already contains projected history/turn prefixes.
-      // Retain that work and previousSummary, but use one normal native history
-      // summary now that the cut has advanced. Do not resurrect raw edited data.
-      const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages, ...movedMessages];
+      // A later prepared cut already includes protected messages. Rebuild its
+      // prefix from the projection, never from unedited branch contents.
+      const messages = rewind ? movedMessages
+        : [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages, ...movedMessages];
       const sources = new Map(projected.flatMap((entry) => entry.messages.flatMap((message) =>
         message.role === "toolResult" ? [[message.toolCallId, entry.entryId] as const] : [])));
       const messagesToSummarize = messages.map((message): AgentMessage => {
@@ -1024,7 +1103,8 @@ export const handleKeptTailBeforeCompact = (
         return response;
       };
       const result = await compact({
-        ...preparation, firstKeptEntryId: boundaryId ?? preparation.firstKeptEntryId,
+        // Pi's summarizer requires an ID; the hook can return compact-all.
+        ...preparation, firstKeptEntryId: boundaryId || preparation.firstKeptEntryId,
         messagesToSummarize, turnPrefixMessages: [], isSplitTurn: false, fileOps,
       }, auth.baseUrl ? { ...context.model, baseUrl: auth.baseUrl } : context.model,
       // The legacy helper's header type predates null-as-removal. It only
@@ -1032,28 +1112,15 @@ export const handleKeptTailBeforeCompact = (
       auth.apiKey, auth.headers as Parameters<typeof compact>[3], event.customInstructions, event.signal,
       context.thinkingLevel ?? pi?.getThinkingLevel?.(), summaryStream, auth.env);
       event.signal.throwIfAborted();
-      let firstKeptEntryId = boundaryId;
-      if (!firstKeptEntryId) {
-        // The latest tool pair may be the entire suffix (manual/between-turn
-        // compaction). Reuse Pi's public append-only state-entry mechanism only
-        // after summary success, so auth/cancellation failures append nothing.
-        const before = context.sessionManager.getLeafId();
-        pi!.appendEntry("fabric.kept-tail-boundary");
-        const after = context.sessionManager.getLeafId();
-        const marker = after ? context.sessionManager.getEntry(after) : undefined;
-        if (!after || after === before || marker?.type !== "custom"
-          || marker.customType !== "fabric.kept-tail-boundary" || marker.parentId !== before) {
-          throw new Error("public appendEntry did not create a safe kept-tail boundary");
-        }
-        firstKeptEntryId = after;
-      }
       // Do not ask the model to remember the omission notice: persist its exact
       // byte count/address even when the native summary only describes the task.
-      const notices = [...omitted.values()].map(({ notice }) => notice).filter((notice) => !result.summary.includes(notice));
-      return { compaction: {
-        ...result, firstKeptEntryId,
-        summary: result.summary + (notices.length ? `\n\n${notices.join("\n")}` : ""),
-      } };
+      const notices = [...omitted.values()].map(({ notice }) => notice).concat(references)
+        .filter((notice) => !result.summary.includes(notice));
+      const summary = result.summary + (notices.length ? `\n\n${notices.join("\n")}` : "");
+      const summaryTokens = Math.ceil(summary.length / 4);
+      if (summaryTokens > capacity) return keptTailFailure(context, "the summary alone exceeds the input budget");
+      if (summaryTokens > available) return stopForToolGroup(context);
+      return { compaction: { ...result, firstKeptEntryId: boundaryId, summary } };
     } catch (error) {
       return keptTailFailure(context, error instanceof Error ? error.message : String(error));
     }
@@ -1080,6 +1147,9 @@ const notifyInstructionError = (
   notifyDiagnostic(context, "src/compaction/hook.ts", clipUtf8(`Fabric compaction rejected: ${error.code}: ${error.message}`, 512), "error");
 };
 
+const piVccOverriding = (event: SessionBeforeCompactEvent): boolean =>
+  Boolean((event as SessionBeforeCompactEvent & { _piVccOverriding?: unknown })._piVccOverriding);
+
 export const handleFabricBeforeCompact = (
   event: SessionBeforeCompactEvent,
   context: ExtensionContext,
@@ -1089,9 +1159,13 @@ export const handleFabricBeforeCompact = (
     // Both lazy and synchronous registration carry the same runtime identity. Pi stops
     // dispatch at a veto, so Main needs this operation signal to distinguish a benign
     // decline from an owner cancellation without eagerly importing this engine.
-    const decline = (event: SessionBeforeCompactEvent): { cancel: true } => {
+    // Only a premature threshold request is safe for Pi to treat as a deferral.
+    const decline = (
+      event: SessionBeforeCompactEvent,
+      marker?: "threshold",
+    ): SessionBeforeCompactResult & { decline?: "threshold" } => {
       if (pi) recordCompactionDecline(pi, event);
-      return { cancel: true };
+      return marker ? { cancel: true, decline: marker } : { cancel: true };
     };
     if (event.customInstructions === "__pi_vcc__") {
       options.onYield?.();
@@ -1117,7 +1191,7 @@ export const handleFabricBeforeCompact = (
       && typeof thresholdTokens === "number"
       && preparation.tokensBefore < thresholdTokens
     ) {
-      return decline(event);
+      return decline(event, "threshold");
     }
     const threshold = modelKey === undefined || typeof thresholdTokens === "number"
       ? undefined
@@ -1129,33 +1203,18 @@ export const handleFabricBeforeCompact = (
       && typeof contextWindow === "number"
       && preparation.tokensBefore / contextWindow < threshold
     ) {
-      return decline(event);
+      return decline(event, "threshold");
     }
     if (options.getEngine() !== "fabric") return;
     const targetContextRatio = options.getTargetContextRatio?.();
     const settings = preparation.settings ?? DEFAULT_COMPACTION_SETTINGS;
-    const tokensBefore = preparation.tokensBefore;
-    const evidenceWindow = event.reason === "overflow"
-      && typeof tokensBefore === "number"
-      && Number.isFinite(tokensBefore)
-      && tokensBefore > 0
-      ? Math.max(1, Math.floor(tokensBefore * OVERFLOW_WINDOW_EVIDENCE_RATIO))
-      : undefined;
-    const advertisedWindow = typeof contextWindow === "number"
-      && Number.isFinite(contextWindow)
-      && contextWindow > 0
-      ? contextWindow
-      : undefined;
-    const effectiveWindow = evidenceWindow === undefined
-      ? advertisedWindow
-      : advertisedWindow === undefined
-        ? evidenceWindow
-        : Math.min(advertisedWindow, evidenceWindow);
+    const effectiveWindow = effectiveContextWindow(event, context);
     const budget: FabricCompactionBudget = {
       ...(effectiveWindow !== undefined ? { contextWindow: effectiveWindow } : {}),
       ...(typeof targetContextRatio === "number" && Number.isFinite(targetContextRatio) ? { targetContextRatio } : {}),
       reserveTokens: settings.reserveTokens,
       keepRecentTokens: settings.keepRecentTokens,
+      protectLastToolGroup: true,
     };
     const result = compileFabricSummary(
       branchEntries ?? [],
@@ -1169,10 +1228,11 @@ export const handleFabricBeforeCompact = (
         notifyInstructionError(context, result.instructionError);
         return decline(event);
       }
-      if ((event as SessionBeforeCompactEvent & { _piVccOverriding?: unknown })._piVccOverriding) {
+      if (piVccOverriding(event)) {
         options.onYield?.();
         return;
       }
+      if (result.blockedByToolGroup) return stopForToolGroup(context);
       return decline(event);
     }
     (event as SessionBeforeCompactEvent & { _fabricCompaction?: boolean })._fabricCompaction = true;
@@ -1208,7 +1268,11 @@ export const handleFabricBeforeTree = (
 
 // Keep the synchronous entrypoint for callers that already use the compaction engine.
 export const registerCompactionHook = (pi: ExtensionAPI, options: CompactionHookOptions): void => {
-  pi.on("session_before_compact", (event, context) =>
-    handleKeptTailBeforeCompact(event, context, pi) ?? handleFabricBeforeCompact(event, context, options, pi));
+  registerKeptTailClaim(pi);
+  pi.on("session_before_compact", (event, context) => {
+    if (nativeCompactionClaimed(pi, event, context, options)) return;
+    return handleKeptTailBeforeCompact(event, context, pi, options.getEngine())
+      ?? handleFabricBeforeCompact(event, context, options, pi);
+  });
   pi.on("session_before_tree", (event, context) => handleFabricBeforeTree(event, context, options));
 };

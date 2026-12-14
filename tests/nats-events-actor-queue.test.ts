@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
 import { ActorManager, NATS_EVENT_RECEIPT_MEMORY, rememberNatsEventReceipt } from "../src/actors/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -24,9 +24,15 @@ vi.mock("../src/transport/nats/events-consume.js", () => ({
   },
 }));
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-nats-event-queue-"));
-const meshRoot = path.join(root, "mesh");
-const actorRoot = path.join(root, "actors");
+// Teardown keeps trace-bearing trees, including their durable actor registrations.
+let root: string;
+let meshRoot: string;
+let actorRoot: string;
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-nats-event-queue-"));
+  meshRoot = path.join(root, "mesh");
+  actorRoot = path.join(root, "actors");
+});
 const identity: MeshIdentity = { id: "session:nats-events-test", name: "nats-events-test", kind: "main", sessionId: "nats-events-test" };
 const waitFor = async (predicate: () => boolean): Promise<void> => {
   const deadline = Date.now() + 10_000;

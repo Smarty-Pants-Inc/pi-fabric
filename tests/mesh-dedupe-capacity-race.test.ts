@@ -25,7 +25,6 @@ type Ready = {
   reserve?: number; canonicalOwner?: string | null; lockTimeoutMs: number; variant: string;
 };
 const workers: Worker[] = [];
-const roots: string[] = [];
 const bounded = async <T>(work: Promise<T>, ms: number, label: string): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -154,10 +153,6 @@ afterEach(async () => {
     await bounded(Promise.all(owned.map(worker => worker.closed)), 8_000, "native worker forced cleanup");
   }
   assert(owned.every(worker => worker.terminal), "do not delete mesh roots while a native writer remains");
-  for (const base of roots.splice(0)) {
-    fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    assert(!fs.existsSync(base), "fresh test-owned root was not removed");
-  }
 }, 15_000);
 
 const cases = [
@@ -175,7 +170,6 @@ for (const scenario of cases) {
     process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-15T00:00:00Z")
   ))(`keeps receipt capacity after a stale off-lock observation: ${scenario.name}`, async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-dedupe-capacity-race-"));
-    roots.push(base);
     fs.chmodSync(base, 0o700);
     const root = path.join(base, "mesh");
     const control = path.join(base, "control");
@@ -287,5 +281,10 @@ for (const scenario of cases) {
     // then fail on the actual receipt overshoot without assuming a 32-event first hold.
     expect(after.keys.size, "final unique receipt keys exceeded capacity").toBeLessThanOrEqual(scenario.cap);
     expect(maximumReceiptKeys, `F1: ${scenario.name} exceeded the hard receipt cap after ${fillTotal} real intervening keys`).toBeLessThanOrEqual(scenario.cap);
+
+    // All native writers have exited. Pin the publication and prefix logs
+    // before retiring the receipt tree; failures keep the full fixture.
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    assert(!fs.existsSync(base), "fresh test-owned root was not removed");
   }, BUDGET_MS);
 }

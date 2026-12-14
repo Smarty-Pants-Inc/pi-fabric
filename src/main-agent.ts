@@ -532,8 +532,10 @@ export class MainAgentController implements FabricMainAgentTarget {
   readonly startedAt = Date.now();
   readonly #held: HeldAgentMessage[] = [];
   readonly #replayed = new Set<string>();
-  // Handed to Pi, not yet in the session's entries. Kept in the journal until they are.
+  // Direct handoffs and sent followUps awaiting a session receipt. A nextTurn
+  // assigned to the user-start hook stays unhanded on disk until that hook runs.
   readonly #sent: HeldAgentMessage[] = [];
+  #userTurnBound = false;
   // A live reload can inherit Pi's volatile queue. Only a boundary shows that queue;
   // a cold startup instead checks the previous process's persistent receipts.
   readonly #unverified: HeldAgentMessage[] = [];
@@ -967,9 +969,9 @@ export class MainAgentController implements FabricMainAgentTarget {
     } else if (deliveryId !== undefined || this.#journal) {
       // A sent message may wait in Pi's volatile queue (prompt preflight, a settle): it stays in
       // the journal until the session holds it, and a restart replays it (#confirm, #replay).
-      item.handed = true;
       item.deliverAs = request.delivery;
       item.triggerTurn = triggerTurn;
+      if (!this.#deferToUser(item)) item.handed = true;
       this.#sent.push(item);
       try {
         this.#save(deliveryId !== undefined ? { commandId: deliveryId, messageId: item.id } : undefined);
@@ -979,7 +981,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         throw new Error(`Main could not record the message: ${error instanceof Error ? error.message : String(error)}`);
       }
       try {
-        triggered = this.#send([item], request.delivery, triggerTurn, false, peerSteerWake);
+        if (item.handed) triggered = this.#send([item], request.delivery, triggerTurn, false, peerSteerWake);
       } catch (error) {
         this.#sent.splice(this.#sent.indexOf(item), 1);
         this.#trySave();
@@ -1006,7 +1008,8 @@ export class MainAgentController implements FabricMainAgentTarget {
 
   /**
    * D3 seat drain (smarty-dev#15310), read-only: what this controller holds in memory. held: not
-   * yet handed to Pi; handed: handed or replayed but not yet confirmed in the session. The journal
+   * yet released by the drain; handed: assigned to the user hook, handed to Pi, or replayed
+   * but not yet confirmed in the session. The journal
    * file is the durable record; the seam counts that file, and this is private evidence beside it.
    */
   drainSnapshot(): { held: number; handed: number; heldIds: string[]; handedIds: string[]; journalOpen: boolean; halted: boolean; reloading: boolean } {
@@ -1245,10 +1248,9 @@ export class MainAgentController implements FabricMainAgentTarget {
   /**
    * Index the session entries persisted since the last call, whatever branch they are on.
    *
-   * With a session file, only what the file holds counts: Pi inserts an entry in memory before it
-   * writes it, and does not roll it back when the write fails, so getEntries() is no receipt
-   * (security round 3 S1 on pi-fabric#160). Pi also defers a new session's first write until its
-   * first assistant message; until then nothing is confirmed and every item stays journalled.
+   * With a session file, only what the file holds counts. Older Pi versions can retain failed
+   * appends in memory and Pi may defer a new session's first write until conversation starts.
+   * Until then getEntries() is no receipt and every item stays journalled (pi-fabric#160).
    * Appends are indexed incrementally; a shorter file, replacement inode or another path starts over.
    *
    * An in-memory session has no durable store at all: its entry list is the only record, so it
@@ -1374,7 +1376,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         // A direct delivery goes again alone, with its own mode and triggerTurn; a failed send
         // waits for the next boundary.
         try {
-          this.#send([item], item.deliverAs, triggerTurn && (item.triggerTurn ?? true), false);
+          if (!this.#deferToUser(item)) this.#send([item], item.deliverAs, triggerTurn && (item.triggerTurn ?? true), false);
           this.#sent.push(item);
         } catch {
           continue; // Still journalled as unverified, including any handoff evidence.
@@ -1586,7 +1588,10 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#recordSuperseded(item);
       last.delete(chainOf(item));                          // a duplicate id goes once
       this.#replayed.add(item.id);
-      if (!item.handed) { this.#held.push(item); continue; }
+      if (!item.handed) {
+        (this.#deferToUser(item) ? this.#sent : this.#held).push(item);
+        continue;
+      }
       if (!startup) {
         (item.restartHold ? this.#sent : this.#unverified).push(item);
         continue;
@@ -1647,6 +1652,32 @@ export class MainAgentController implements FabricMainAgentTarget {
       const off = (this.pi.on as (name: string, fn: (event: any, ctx: ExtensionContext) => unknown) => unknown)(name, fn);
       if (typeof off === "function") this.#unsubscribe.push(off as () => void);
     };
+    // Pi 1.2+ drains its nextTurn queue on custom starts too. Only stage a
+    // direct handoff when the journal and hook identify the same live session.
+    if (this.#journal && sessionId && sessionId === this.sessionId && typeof this.pi.on === "function") {
+      this.#userTurnBound = true;
+      on("before_agent_start", (event: { messageType?: string; prompt?: string }, ctx) => {
+        // Before 1.2 this hook was user-only and supplied prompt but no tag.
+        if ("messageType" in event ? event.messageType !== "user" : typeof event.prompt !== "string") return;
+        if (!this.#bindingsLive || this.#reloading || ctx.sessionManager.getSessionId() !== sessionId) return;
+        for (const item of this.#sent) {
+          if (item.deliverAs !== "nextTurn" || item.handed || item.restartHold) continue;
+          if (this.#inboxFence && (!this.#inboxFence.active() || !this.#inboxFence.owns(item.id))) continue;
+          if (this.#nativeItem(item).status !== "none") continue;
+          // Write the handoff before Pi can consume it. The ordinary receipt
+          // path still owns confirmation; never create another copy for replay.
+          item.handed = true;
+          try {
+            this.#save();
+            this.#send([item], "nextTurn", false, false);
+          } catch (error) {
+            delete item.handed;
+            this.#trySave();
+            throw error;
+          }
+        }
+      });
+    }
     // Native replacement aborts/settles the old run BEFORE session_shutdown. Fence
     // that boundary now so undelivered followUps cannot be appended to the old root.
     // A later extension may cancel the switch; explicit owner input reopens that inbox.
@@ -1827,7 +1858,13 @@ export class MainAgentController implements FabricMainAgentTarget {
       // Unsuccessful boundaries never wake their queued replay, even for a benign rejection.
       // Later peer deliveries retain permission after a veto; errors await recovery,
       // but only a real owner stop survives reload.
-      if (event.reason === "manual" && ctx.isIdle()) this.#release(false);
+      if (event.reason === "manual" && ctx.isIdle()) {
+        // Pi dispatches cancellation notifications under revoked authority.
+        // A preceding hook can prevent us seeing the signal at all. Even a
+        // passive send then rejects after the void extension call returns.
+        if (cancelled || (event.aborted && !operation)) this.#retainCancelledWork();
+        else this.#release(false);
+      }
       // Terminal compaction failure cancels its deferred wake too; retiring an
       // operation alone must not cancel an unrelated preflight waiter.
       this.#stopWake();
@@ -1945,6 +1982,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#tools.clear();
     this.#interrupts.clear();
     this.#bindingsLive = false;
+    this.#userTurnBound = false;
     this.#stopWake();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#closed = true;
@@ -2100,16 +2138,28 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (different > 0) count = different;
     }
     const batch = this.#held.slice(0, count);
+    let deferred: boolean;
     try {
-      this.#send(batch, deliverAs, triggerTurn, flushed);
+      deferred = deliverAs === "nextTurn" && this.#deferToUser(batch[0]!);
+      if (!deferred) this.#send(batch, deliverAs, triggerTurn, flushed);
     } catch {
       return false;                                      // kept; the next boundary or release retries
     }
     this.#held.splice(0, count);
-    for (const item of batch) item.handed = true;
+    if (!deferred) for (const item of batch) item.handed = true;
     this.#sent.push(...batch);
     this.#trySave();
     return true;
+  }
+
+  /** Keep custody until a live boundary without granting a new wake on reload. */
+  #retainCancelledWork(): void {
+    if (!this.#held.length || this.#providerFailed) return;
+    for (const item of this.#held) {
+      item.deliverAs ??= "followUp";
+      item.triggerTurn = false;
+    }
+    this.#trySave();
   }
 
   #wakeWhenIdle(): void {
@@ -2129,7 +2179,11 @@ export class MainAgentController implements FabricMainAgentTarget {
       // Drain-off uses #closed to stop holding, not to end a manual operation. Close
       // itself cancels this timer; only the real idle boundary retires its signal.
       if (!this.#context || !operation?.signal || operation.signal.aborted) {
-        if (this.#operation === operation) this.#stopOperation();
+        if (this.#operation === operation) {
+          // Some hosts finish a late cancel without a failure notification.
+          if (operation?.kind === "compact" && isCompactionCancelled(operation.signal)) this.#retainCancelledWork();
+          this.#stopOperation();
+        }
         this.#stopWake();
       } else if (this.#context?.isIdle() && !promptPending(this.#context)) {
         if (this.#operation === operation) this.#stopOperation();
@@ -2726,6 +2780,15 @@ export class MainAgentController implements FabricMainAgentTarget {
       const attempt = singleWake && wake && deliverAs !== "nextTurn";
       if (!this.#handOver(count, deliverAs, wake, false) || attempt) return;
     }
+  }
+
+  #deferToUser(item: HeldAgentMessage): boolean {
+    if (!this.#userTurnBound || item.deliverAs !== "nextTurn") return false;
+    // A replay cannot erase earlier handoff evidence on a sealed native source.
+    if (item.handed) this.#assertNativeAdmission();
+    item.triggerTurn = false;
+    delete item.handed;
+    return true;
   }
 
   #provenance(item: HeldAgentMessage): FabricTurnProvenance | undefined {

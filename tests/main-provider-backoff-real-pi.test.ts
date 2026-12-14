@@ -86,11 +86,6 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
         turns.push(event.message.stopReason);
         if (event.message.stopReason === "error") failedAt = Date.now();
       });
-      pi.on("agent_settled", () => {
-        outcomes.push(turns.at(-1)!);
-        if (outcomes.length === 2) failedSettles.resolve();
-        if (observeRetry) settled.resolve();
-      });
       pi.on("session_compact_failed", event => { failures.push(event); });
       pi.on("session_start", (_event, context) => {
         ctx = context;
@@ -124,6 +119,14 @@ const setup = async (flushMs: number, nativeRetries?: number) => {
     sessionManager: manager, noTools: "all",
     settingsManager: SettingsManager.inMemory({ retry: { enabled: (nativeRetries ?? 0) > 0, maxRetries: nativeRetries ?? 0, baseDelayMs: 10 },
       compaction: { enabled: false, keepRecentTokens: 1 } }),
+  });
+  // Pi's isIdle can be true during settlement. Use the native event, dispatched
+  // after the extension handlers, before asserting admission or disposing.
+  session.subscribe(event => {
+    if (event.type !== "agent_settled") return;
+    outcomes.push(turns.at(-1)!);
+    if (outcomes.length === 2) failedSettles.resolve();
+    if (observeRetry) settled.resolve();
   });
   await session.bindExtensions({});
   let compacting: Promise<"completed" | "cancelled"> | undefined;
@@ -273,7 +276,6 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
             messageId = receipt.messageId;
           }
         });
-        pi.on("agent_settled", () => { if (lastTurn === "stop") recovered.resolve(); });
         pi.on("session_start", (_event, context) => {
           const send = pi.sendMessage.bind(pi);
           vi.spyOn(pi, "sendMessage").mockImplementation((message, options) => {
@@ -293,6 +295,7 @@ describe("connection recovery on a real Pi Main (#25134)", () => {
         retry: { enabled: false, provider: { maxRetries: rateLimit ? 1 : 0 } }, compaction: { enabled: false },
       }) });
     try {
+      session.subscribe(event => { if (event.type === "agent_settled" && lastTurn === "stop") recovered.resolve(); });
       await session.bindExtensions({});
       if (!useWallClock) vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       await bounded(session.prompt("start during the outage"), "first failed turn");
@@ -395,8 +398,9 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       const error = (errorMessage: string) => fauxAssistantMessage("", { stopReason: "error", errorMessage });
       let receivedWork = false;
       f.faux.setResponses([
-        error("Unstructured interruption"),
-        ...Array.from({ length: 1 + nativeRetries }, () => error("503 service unavailable")),
+        // Pi now classifies unstructured failures as retryable:false. Drive a
+        // retryable outage through both full native retry budgets instead.
+        ...Array.from({ length: 2 * (1 + nativeRetries) }, () => error("503 service unavailable")),
         context => {
           receivedWork = JSON.stringify(context.messages).includes("new actionable work");
           return deliveryOutcome === "error" ? error("Unstructured interruption") : fauxAssistantMessage("new delivery processed");
@@ -406,7 +410,7 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       await bounded(f.failedSettles.promise, "two failed settlements");
       await f.session.waitForIdle();
       expect(f.outcomes).toEqual(["error", "error"]);
-      expect(f.faux.state.callCount).toBe(2 + nativeRetries);
+      expect(f.faux.state.callCount).toBe(2 * (1 + nativeRetries));
       const blocked = () => f.session.messages.filter(message => message.role === "custom" &&
         message.customType === "pi-fabric-provider-blocked");
       expect(blocked()).toMatchObject([{ content: "BLOCKED: provider error: 503", display: true }]);
@@ -434,7 +438,7 @@ describe("new deliveries after the provider block notice in real Pi", () => {
       expect(f.outcomes).toEqual(["error", "error", deliveryOutcome]);
       expect(blocked()).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1_800_000);
-      expect(f.faux.state.callCount).toBe(3 + nativeRetries);
+      expect(f.faux.state.callCount).toBe(2 * (1 + nativeRetries) + 1);
     } finally { await f.close(); }
   });
 });

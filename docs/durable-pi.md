@@ -2,25 +2,36 @@
 
 In this fork `agents.runner` defaults to `pi`; set it to **`pi-durable`** for an isolated Pi SDK process with a real
 `AgentSession`, native RPC, and a `DurableAgent` backed by the published durable
-Harness. Pinned worker dependencies ship with Fabric; registration and idle hooks
-do not load the worker or engines.
-No manual setup is required. Main's outer Pi session is unchanged.
+Harness. Registration and idle hooks do not load the worker or engines.
 
-The subprocess owns a pinned SDK installed as `pi-fabric-worker-sdk` (an npm
-alias), because Pi-managed installs deliberately omit host-provided peers.
-Only the durable worker maps Pi imports to that SDK and its dependencies; the
-extension continues to use Main's host modules. If a partial/older installation
-reports a missing worker SDK, reinstall or update Fabric to restore its runtime
-dependencies. Installing Pi peers manually is not required. When Bun launches
-the parent worker, the durable SDK host runs through `node` on PATH and requires
-Node.js 24+, matching Fabric's declared engine. This keeps module resolution
-isolated without passing `NODE_PATH` to tools or borrowing Main's SDK.
+Fabric does not install a private Pi SDK. A subprocess cannot inherit Main's
+virtual modules, so it loads the SDK belonging to the selected native Pi
+`cli.js`. The worker resolves Pi imports, including the engine's AI imports,
+from that SDK before loading extensions. It never launches a fallback CLI.
+When Bun launches the parent worker, the SDK runs through `node` on PATH
+and requires Node.js 24+, matching Fabric's declared engine.
+
+For `pi-durable`, the selected Pi runtime must supply `@earendil-works/pi-durable`
+and `@earendil-works/chord` from the same release as its SDK. The worker binds
+both engines and their Pi AI imports to that runtime. It rejects a missing
+or mismatched engine. The default `pi` runner needs neither engine.
 
 Set `agents.runner: "pi"` (or `runner: "pi"` per request) for the previous Pi CLI
 worker. Existing explicit configurations and stored actor runners are not
-rewritten. Pi JSONL remains the history interchange format. Custom Pi CLI wrappers
-and `PI_FABRIC_PI_BINARY` apply only to the explicit legacy `pi` runner; the
-durable worker uses the SDK and inherited process environment directly.
+rewritten. Pi JSONL remains the history interchange format. Opaque custom launchers work only with `pi`. For `pi-durable`, select the
+runtime's native `cli.js` using `PI_FABRIC_PI_BINARY`.
+
+## Updating the development SDK
+
+After verifying the release artifact and publishing the same packages, run
+`bun run pin:pi /path/to/verified/pi-runtime` with the directory containing
+`node_modules`. This checks the six package identities, release versions and
+shared resolution before updating the development pins, both engine peer pins
+and the lockfile. Review the lockfile against the approved release before use.
+
+SDK tests read the coding-agent development pin. For a local compatibility
+build, set `FABRIC_TEST_PI_VERSION` to the expected version of the installed
+candidate. This checks the selected host; it does not switch packages.
 
 ## Full Pi/Fabric host
 
@@ -90,8 +101,7 @@ the separate ID explicitly.
 Exports include `PiDurableRunner`, `PiDurableRunnerOptions`,
 `PiDurableStorageOptions`, `PiDurableStorageLease`, `PiDurableLocator`, and
 `PiDurableMessageOptions`. Import/construction stays lazy and does not register a
-runner. First use checks pinned `@earendil-works/pi-durable@1.1.0` and
-`@earendil-works/chord@1.1.0`. Credentials remain in Models/environment, never in
+runner. First use checks both engines against Fabric's exact Durable peer pin. Credentials remain in Models/environment, never in
 a locator.
 
 ### Leaf host setup

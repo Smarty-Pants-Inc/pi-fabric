@@ -114,7 +114,7 @@ describe("NATS state backend (smarty-dev#7504 phase 1)", () => {
     expect(backend.diagnostics().nats?.casRetries).toBe(0);
   });
 
-  it("a CAS failure after a lost ack whose batch was NOT stored runs prepare again (another writer took the slot)", async () => {
+  it("a CAS failure after a lost ack is uncertain when another writer took the slot, never a fresh operation", async () => {
     const server = fakeJetStream();
     const backend = await open(server);
     await backend.put({ key: "d/count", value: 0, identity });
@@ -127,10 +127,11 @@ describe("NATS state backend (smarty-dev#7504 phase 1)", () => {
       throw Object.assign(new Error("timeout"), { transient: true });
     };
     let prepares = 0;
-    await backend.writeBatch({ identity, ops: [], prepare: view => { prepares++; return [{ kind: "put", key: "d/count", value: (view.get("d/count")?.value as number) + 1 }]; } });
-    expect(prepares).toBe(2);
-    expect(backend.get("d/count")?.value).toBe(1);
-    expect(server.messages.length).toBe(3);
+    await expect(backend.writeBatch({ identity, ops: [], prepare: view => { prepares++; return [{ kind: "put", key: "d/count", value: (view.get("d/count")?.value as number) + 1 }]; } }))
+      .rejects.toBeInstanceOf(MeshStateNatsOutcomeUnknownError);
+    expect(prepares).toBe(1);
+    expect(backend.get("d/count")?.value).toBe(0);
+    expect(server.messages.length).toBe(2);
   });
 
   it("a publish that never gets an answer is an unknown outcome, not a retryable busy error", async () => {

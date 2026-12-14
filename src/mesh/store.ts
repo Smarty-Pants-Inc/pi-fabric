@@ -15,7 +15,7 @@ import { bindPrefixObservation, PrefixObservationCache, unknownPrefixObservation
   type PrefixObservation, type PrefixWitness } from "./prefix-observation.js";
 export type { DeepReadonly, PrefixEntries, PrefixObservation, PrefixWitness } from "./prefix-observation.js";
 import { createStateBackend, isMeshStateWalCap, type MeshStateBackendKind, type StateBackend, type StateBackendBatchInput,
-  type StateBackendDiagnostics, type StateChangeExceptions } from "./state-backend.js";
+  type StateBackendDiagnostics, type StateBackendPutInput, type StateChangeExceptions } from "./state-backend.js";
 import { EventLog, type MeshEvent, type MeshIdentity, type MeshPublishInput, type MeshTailResult } from "./event-log.js";
 import type { RecoveryReader } from "./recovery-reader.js";
 import { closeResidentWakeRetryCursor, indexResidentDeliveries, type WakeSubscription } from "../residency/wake-index.js";
@@ -990,17 +990,24 @@ export class MeshStore {
       (handle) => observe.call(this.#state, prefix, handle));
   }
 
-  put(input: { key: string; value: unknown; identity: MeshIdentity; ifVersion?: number }): Promise<MeshStateEntry> {
-    return this.#alarmWalCap(this.#state.put(input), input.identity);
+  // A prepared NATS backend can be shared by stores with different cancellation lifetimes.
+  #writeInput<T extends { signal?: AbortSignal }>(input: T): T {
+    const signal = this.#lock.writeAbortSignal;
+    if (this.#state.kind !== "nats" || !signal) return input;
+    return { ...input, signal: input.signal ? AbortSignal.any([signal, input.signal]) : signal };
   }
 
-  delete(input: { key: string; ifVersion?: number }): Promise<{ deleted: boolean; version?: number }> {
-    return this.#alarmWalCap(this.#state.delete(input));
+  put(input: StateBackendPutInput): Promise<MeshStateEntry> {
+    return this.#alarmWalCap(this.#state.put(this.#writeInput(input)), input.identity);
+  }
+
+  delete(input: { key: string; ifVersion?: number; signal?: AbortSignal }): Promise<{ deleted: boolean; version?: number }> {
+    return this.#alarmWalCap(this.#state.delete(this.#writeInput(input)));
   }
 
   /** Transaction and callback semantics: StateBackendBatchInput (state-backend.ts). */
   writeBatch(input: StateBackendBatchInput): Promise<MeshBatchResult[]> {
-    return this.#alarmWalCap(this.#state.writeBatch(input), input.identity);
+    return this.#alarmWalCap(this.#state.writeBatch(this.#writeInput(input)), input.identity);
   }
 
   // smarty-dev#7451 item 6: a write the SQLite WAL cap refused (a reader pins the WAL) raises one log line and one

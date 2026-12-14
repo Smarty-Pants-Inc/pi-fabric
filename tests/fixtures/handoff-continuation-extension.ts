@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import fs from "node:fs";
+import { getPackageDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 
 // Deterministic offline model: delegate once, then implement only when the
@@ -27,6 +28,11 @@ export default function (pi: ExtensionAPI) {
       const text = JSON.stringify(context.messages);
       let code: string | undefined;
       if (calls === 1) {
+        fs.writeFileSync("executor-runtime.json", JSON.stringify({
+          piBinary: process.env.PI_FABRIC_PI_BINARY,
+          packageDir: fs.realpathSync(getPackageDir()),
+          entry: fs.realpathSync(process.argv[1]!),
+        }));
         code = 'await agents.handoff({ model: "handoff-probe/executor", task: "Nested delegation" }); return "scheduled";';
       } else if (calls === 2 && text.includes("Continue your original assigned task directly")) {
         code = [

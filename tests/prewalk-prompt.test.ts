@@ -84,6 +84,7 @@ describe("prewalk prompt isolation", () => {
     expect(end).toBeGreaterThan(start);
     const handler = source.slice(start, end);
     expect(handler).toContain("restoreBorrowedInPlaceMain");
+    expect(handler).toMatch(/await state\.ensure\(context(?:,|\))/);
     // Recovery must precede the eager activation that may auto-arm: a restarted
     // process otherwise arms on the executor before Main can snap back.
     const eagerActivation = handler.indexOf("state.ensure(context");

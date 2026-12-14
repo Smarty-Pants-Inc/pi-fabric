@@ -80,7 +80,7 @@ describe("lazy compaction registration", () => {
 
   it("preserves threshold cancellation even when Pi is the selected engine", async () => {
     const h = await harness({ getEngine: () => "pi", getThresholdTokens: () => 2000 });
-    expect(await h.emit("session_before_compact", compactEvent({ reason: "threshold" }))).toEqual({ cancel: true });
+    expect(await h.emit("session_before_compact", compactEvent({ reason: "threshold" }))).toEqual({ cancel: true, decline: "threshold" });
     expect(await h.emit("session_before_compact", compactEvent({ reason: "manual" }))).toBeUndefined();
     expect(loaded).toHaveBeenCalledTimes(1);
   });
@@ -91,7 +91,7 @@ describe("lazy compaction registration", () => {
     const operation = new AbortController();
     if (aborted) operation.abort();
     const event = compactEvent({ reason: "threshold", signal: operation.signal });
-    expect(await h.emit("session_before_compact", event)).toEqual({ cancel: true });
+    expect(await h.emit("session_before_compact", event)).toEqual({ cancel: true, decline: "threshold" });
     const other = await harness();
     expect(takeCompactionDecline(other.pi)).toBeUndefined();
     expect(takeCompactionDecline(h.pi)).toEqual({ reason: "threshold", signal: operation.signal });

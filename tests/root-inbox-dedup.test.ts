@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -8,16 +7,15 @@ import { MainAgentController } from "../src/main-agent.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { RootInbox } from "../src/topology/root-inbox.js";
 import { confirmedRootInboxSession, rootInboxMessage, rootInboxSession } from "./root-inbox-issued-fixture.js";
+import { createGuardedTraceDirectory } from "./helpers/crash-evidence.js";
 
-const roots: string[] = [];
 const me: MeshIdentity = { id: "session:recipient", name: "recipient", kind: "main" };
 const peer: MeshIdentity = { id: "session:sender", name: "sender", kind: "main" };
 const HOUR = 60 * 60_000;
 const TOPIC = "fleet.work.pi-fabric.3036";
 const withTopic = (data: unknown) => data && typeof data === "object" ? { topic: TOPIC, ...data } : data;
 const setup = (maxEventBytes = 64 * 1024) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-inbox-dedup-"));
-  roots.push(root);
+  const root = createGuardedTraceDirectory("fabric-inbox-dedup");
   const mesh = new MeshStore(path.join(root, "mesh"), maxEventBytes, 500);
   const entries: unknown[] = [];
   let now = Date.now();
@@ -34,7 +32,6 @@ const setup = (maxEventBytes = 64 * 1024) => {
 };
 afterEach(() => {
   vi.unstubAllEnvs();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
 describe("recipient-scoped shadow dedup (smarty-dev#3036)", () => {
@@ -205,11 +202,25 @@ describe("confirmed persisted Main/inbox receipts (review F5)", () => {
     const file = h.manager().getSessionFile()!;
     const backup = `${file}.backup`;
     try {
+      const before = h.manager().getEntries();
+      const leaf = h.manager().getLeafId();
       fs.renameSync(file, backup); fs.mkdirSync(file);
-      // Injection is below the native in-memory index, at the real session append boundary.
-      expect(() => h.followUp()).toThrow();
+      try {
+        // Pi 1.10 rolls the in-memory index back when the real append fails.
+        expect(() => h.followUp()).toThrow();
+        expect(h.manager().getEntries()).toEqual(before);
+        expect(h.manager().getLeafId()).toBe(leaf);
+      } finally {
+        fs.rmdirSync(file); fs.renameSync(backup, file);
+      }
+      await inbox.next(h.session());
+      expect(h.receipts(inbox)).toEqual([]);
+      // Also exercise the older failure state: a carrier visible in memory but
+      // absent from the persisted session. Keep the divergent trace intact.
+      fs.copyFileSync(file, backup);
+      h.followUp();
+      fs.renameSync(file, `${file}.unconfirmed`); fs.renameSync(backup, file);
       expect(h.manager().getEntries().filter(entry => entry.type === "custom_message")).toHaveLength(1);
-      fs.rmSync(file, { recursive: true }); fs.renameSync(backup, file);
       await inbox.next(h.session()); // Drain BEFORE there is a shadow to recover.
       expect(h.receipts(inbox)).toEqual([]);
       h.main.closeFollowUpDrain(); h.reload();

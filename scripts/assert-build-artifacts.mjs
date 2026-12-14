@@ -189,6 +189,18 @@ const targets = (value) => typeof value === "string" ? [value]
 // Pi packages Fabric bundles load through their node_modules resource paths
 // (Pi's packages.md); they are not part of Fabric's compiled graph.
 const hostPackages = ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"];
+// A clean tar listing alone misses SDK aliases and engines that install Pi transitively.
+const runtimePackages = { ...manifest.dependencies, ...manifest.optionalDependencies };
+for (const [name, spec] of Object.entries(runtimePackages)) {
+  if (name.startsWith("@earendil-works/") || spec.startsWith("npm:@earendil-works/")) {
+    throw new Error(`Pi package ${name} must not be a Fabric runtime dependency`);
+  }
+}
+for (const name of [...hostPackages, "@earendil-works/pi-durable", "@earendil-works/chord"]) {
+  if (!manifest.peerDependencies?.[name] || !manifest.peerDependenciesMeta?.[name]?.optional) {
+    throw new Error(`Runtime-supplied ${name} must be an optional peer`);
+  }
+}
 const bundled = manifest.bundledDependencies ?? [];
 const bundledEntry = (target) => /^\.\/node_modules\/((?:@[^/]+\/)?[^/]+)\/(.+)$/.exec(target);
 const ownExtensions = (manifest.pi?.extensions ?? []).filter((target) => !bundledEntry(target));
@@ -298,7 +310,7 @@ const STARTUP_BUDGET_FILES = 53;
 if (startupBytes > STARTUP_BUDGET_BYTES || startupFiles.size > STARTUP_BUDGET_FILES) {
   throw new Error(`Startup static graph grew beyond its budget: ${startupBytes} bytes in ${startupFiles.size} files`);
 }
-const optionalPackages = ["yaml", "@lezer/python", "shiki", "@shikijs/langs", "@shikijs/themes", "typescript", "mcporter", "jev-fabric", "@earendil-works/pi-durable", "@earendil-works/chord", "pi-fabric-worker-sdk"];
+const optionalPackages = ["yaml", "@lezer/python", "shiki", "@shikijs/langs", "@shikijs/themes", "typescript", "mcporter", "jev-fabric", "@earendil-works/pi-durable", "@earendil-works/chord"];
 for (const file of startupFiles) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (optionalPackages.some(name => match[1] === name || match[1]?.startsWith(`${name}/`))) {

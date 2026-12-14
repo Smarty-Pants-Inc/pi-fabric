@@ -569,6 +569,7 @@ describe.skipIf(!binary || process.platform !== "linux")("Path B cross-process a
         senderSnapshotPaths: Object.keys(before).sort(), senderSnapshotUnchanged: true }));
     } finally {
       await cleanupPathB(root, sender, owner, inspector, broker);
+      expect(fs.existsSync(root)).toBe(false);
       expect(owner?.forced ?? []).toEqual([]); // Normal shutdown is still natural code 0, never a force-pass.
     }
   }, 90_000);

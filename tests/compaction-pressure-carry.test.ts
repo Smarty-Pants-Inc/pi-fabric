@@ -240,7 +240,7 @@ describe("headroom trigger", () => {
     });
     const context = { model: { provider: "anthropic", id: "sonnet", contextWindow: 100_000 } } as unknown as ExtensionContext;
     const event = { reason: "threshold", preparation: { tokensBefore: 80_000 }, branchEntries: [] } as unknown as SessionBeforeCompactEvent;
-    expect(handler?.(event, context)).toEqual({ cancel: true });
+    expect(handler?.(event, context)).toEqual({ cancel: true, decline: "threshold" });
     reserve = 30_000;
     expect(handler?.(event, context)).toBeUndefined();
   });

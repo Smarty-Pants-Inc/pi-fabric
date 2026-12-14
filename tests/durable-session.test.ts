@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { MemoryStorage } from "@earendil-works/pi-durable";
+import { createSession, MemoryStorage } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   AgentSession, createExtensionRuntime, createSyntheticSourceInfo, ModelRuntime, SessionManager, SettingsManager,
@@ -162,6 +162,11 @@ describe("durable public SDK host", () => {
     await entered; expect(acknowledged).toBe(false);
     release(); await control; await host.agent.awaitControls();
     expect(host.agent.hasQueuedMessages()).toBe(true);
+    // Recover the accepted control before disposal; a live queue must not be discarded.
+    const pending = host.session.clearQueue();
+    await host.agent.awaitControls();
+    expect(method === "steer" ? pending.steering : pending.followUp).toEqual(["durable control"]);
+    expect(host.agent.hasQueuedMessages()).toBe(false);
   });
 
   it("keeps SDK ownership, scoped tool guards/results, source metadata, and session history", async () => {
@@ -285,7 +290,10 @@ describe("durable public SDK host", () => {
     await expect(closing).rejects.toThrow("shutdown failed");
     expect(dispose).toHaveBeenCalledOnce();
     expect(storageClose).not.toHaveBeenCalled();
-    await f.storage.commit([{ type: "conversation", value: { id: await f.storage.mintId() } }], BACKGROUND_CONTEXT);
+    // Exercise a real write through the session API, which owns storage batching.
+    const next = createSession(f.storage);
+    try { await next.commit(tx => tx.createConversation({ ownership: { kind: "ownerless" } }), BACKGROUND_CONTEXT); }
+    finally { await next.close(BACKGROUND_CONTEXT); }
     // A rejected close remains idempotent; don't make afterEach rethrow it.
     cleanup.pop();
   });

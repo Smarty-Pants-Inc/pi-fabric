@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { keepTraceTree } from "./test-traces.ts";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const caller = fs.realpathSync(process.env.TMPDIR ?? "");
@@ -177,7 +178,9 @@ try {
   // Archive evidence first; remove caller-owned case roots ONLY after all native writers are terminal.
   if (summary && runs.every(run => run.terminal && activeGroup(run.child.pid).length === 0 && activeGroup(run.pgid).length === 0)) {
     fs.writeFileSync(join(evidence, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
-    for (const root of caseRoots) fs.rmSync(root, { recursive: true, force: true });
+    for (const root of caseRoots) {
+      if (!keepTraceTree(root)) fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 console.log(JSON.stringify(summary));

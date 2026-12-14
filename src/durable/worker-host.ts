@@ -42,7 +42,7 @@ export async function resolveDurableProjectTrust(options: {
   return store.get(options.cwd) ?? options.defaultProjectTrust === "always";
 }
 
-// The pinned worker SDK has its own ExtensionRunner identity. Use the fork's
+// The selected runtime SDK owns the ExtensionRunner identity. Use the fork's
 // existing, strictly validated task-entry registration before extensions load.
 // Keep the symbol inline: the extension's startup graph must not gain a chunk
 // shared with this worker-only module.
@@ -139,8 +139,10 @@ export async function createDurableWorkerRuntime(options: DurableWorkerOptions):
   };
   const initial = await factory({ cwd, agentDir, sessionManager: manager });
   class DurableRuntime extends AgentSessionRuntime {
-    override async dispose(): Promise<void> {
-      try { await super.dispose(); } finally { await closeCurrent(); }
+    // Some RPC hosts cancel first, then pass terminal cleanup and input rejection
+    // callbacks. Ordinary disposal cannot close an already cancelled session.
+    override async dispose(...args: Parameters<AgentSessionRuntime["dispose"]>): Promise<void> {
+      try { await super.dispose(...args); } finally { await closeCurrent(); }
     }
   }
   return new DurableRuntime(initial.session, initial.services, factory, initial.diagnostics);

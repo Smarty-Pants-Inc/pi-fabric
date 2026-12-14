@@ -294,6 +294,7 @@ describe.skipIf(process.platform !== "linux")("Path B probe owned native cleanup
     const failure = await runFileCounterprobe({ n: 1, loadShape: "synchronized-burst", deadlineMs: 10_000 }).then(() => undefined, error => error);
     expect(String(failure)).toContain("seeded real counterprobe shutdown timeout");
     expect(deleted).toHaveLength(1); expect(deleted[0]!.owned.length).toBeGreaterThanOrEqual(2);
+    expect(fs.existsSync(deleted[0]!.dir)).toBe(false);
     console.log("PROBE_REAL_FILE_FINALLY", JSON.stringify({ failure: String(failure), deleted }));
   }, 45_000);
 });

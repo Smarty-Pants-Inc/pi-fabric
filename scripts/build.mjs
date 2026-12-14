@@ -270,13 +270,12 @@ const result = await build({
 const { WORKER_PROTOCOL_VERSION } = await import("../dist/agents/worker-protocol.js");
 writeFileSync("dist/worker-protocol.json", `${JSON.stringify({ version: WORKER_PROTOCOL_VERSION })}\n`);
 
-// Pi supplies these packages to extensions through its module aliases, so
-// they are peers and must never be bundled into code that Pi loads.
-const hostProvided = /^(?:typebox|@sinclair\/typebox|@(?:earendil-works|mariozechner)\/pi-[a-z-]+)(?:\/|$)/;
+// Only the schema validator is safe to inline. Never embed a Pi SDK in a worker.
+const schemaValidator = /^(?:typebox|@sinclair\/typebox)(?:\/|$)/;
 
 // Fabric starts these as their own Node process or worker thread. Pi's aliases
 // do not reach them, and Pi installs packages without peers, so each one is a
-// self-contained file that carries its own copy of the host packages it uses.
+// self-contained file that carries its own copy of the schema validator.
 // ponytail: typebox (agent-result schema checks) is their only host import
 // today; scripts/smoke-package-install.mjs fails if one gains another.
 // fabric-mesh-backend (smarty-dev#6477 W1) is here too: its writer census shares host-leases.ts with
@@ -299,10 +298,10 @@ const standalone = await build({
   logLevel: "info",
   banner: { js: "// Bundles TypeBox (MIT, Copyright (c) 2017-2026 Haydn Paterson); see THIRD_PARTY_NOTICES.md." },
   plugins: [{
-    name: "external-except-host-provided",
+    name: "external-except-schema-validator",
     setup(pluginBuild) {
       pluginBuild.onResolve({ filter: /^[^./]/ }, (args) =>
-        args.kind === "entry-point" || hostProvided.test(args.path)
+        args.kind === "entry-point" || schemaValidator.test(args.path)
           ? undefined
           : { path: args.path, external: true });
     },

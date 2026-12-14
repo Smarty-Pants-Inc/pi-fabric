@@ -85,8 +85,9 @@ describe.runIf(process.env.FABRIC_754_REAL_CLI === "1")("compiled Fabric public 
         ? [{ type: "image", mimeType: "image/png", data: null } as never] : undefined);
       void prompt.catch(() => undefined); // Cleanup owns an unfinished RPC prompt on assertion failure.
       await wait(() => exists("receiver", "preflight-entered"));
+      // Pi counts live input admissions as busy, even before agent_start.
       expect(JSON.parse(fs.readFileSync(path.join(root, "receiver", "preflight-state"), "utf8")))
-        .toEqual({ idle: true, pending: true });
+        .toEqual({ idle: false, pending: true });
       const send = async (message: string) => {
         const events = await sender.promptAndWait(`SEND ${JSON.stringify({ id: ready.id, message })}`, undefined, 15_000);
         const result = events.find(event => event.type === "tool_execution_end" && event.toolName === "fabric_exec");
@@ -105,7 +106,9 @@ describe.runIf(process.env.FABRIC_754_REAL_CLI === "1")("compiled Fabric public 
         await send("checksum correction");
         release("tool");
       }
-      await prompt; // RpcClient.prompt discards the RPC success/error envelope; verify admission below.
+      // The fork's RPC client rejects a validation error instead of dropping the envelope.
+      if (mode === "validation") await expect(prompt).rejects.toThrow(/first argument|image/i);
+      else await prompt;
       // Handled/invalid input has NO turn_end/settle to rescue admission. With no extra input or
       // deliveries, the acknowledged HANDOFF must cause its own receiving run.
       await wait(() => records.receiver!.some(event => event.type === "agent_settled"));
@@ -128,8 +131,11 @@ describe.runIf(process.env.FABRIC_754_REAL_CLI === "1")("compiled Fabric public 
       const receipts = records.sender!.filter(event => event.type === "tool_execution_end" && event.toolName === "fabric_exec");
       // Exact identity and FIFO against the actual public followUp ACKs, not inferred text.
       const acknowledged = receipts.map(event => {
-        const details = (event as { result: { details: { audits: Array<{ result: { messageId: string } }> } } }).result.details;
-        return details.audits[0]!.result.messageId;
+        const details = (event as { result: { details: { audits: Array<{ ref: string; result: { messageId: string } }> } } }).result.details;
+        // A native.load audit may precede the actual public acknowledgment.
+        const calls = details.audits.filter(audit => audit.ref === "agents.followUp");
+        expect(calls).toHaveLength(1);
+        return calls[0]!.result.messageId;
       });
       expect(items.map(item => item.id)).toEqual(acknowledged);
       // Persisted native receiving-session evidence, not just controller handoff to Pi.

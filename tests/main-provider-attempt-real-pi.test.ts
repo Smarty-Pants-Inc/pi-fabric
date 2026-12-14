@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
@@ -9,7 +8,14 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { MainAgentController } from "../src/main-agent.js";
 import { registerMainProviderRecovery } from "../src/main-provider-recovery.js";
-import { createKeptTraceDirectory } from "./helpers/crash-evidence.js";
+import { keptMainRoot } from "./kept-main-setup.js";
+
+const mainFixture = (prefix: string) => {
+  const root = fs.mkdtempSync(path.join(keptMainRoot, `${prefix}-`));
+  const agentDir = path.join(root, "agent");
+  fs.mkdirSync(agentDir);
+  return { root, agentDir, journal: path.join(root, "followups.json"), traces: path.join(root, "sessions") };
+};
 
 const from = { id: "session:peer", name: "peer", kind: "main" as const };
 const gate = () => {
@@ -22,9 +28,8 @@ const gate = () => {
 // Only the provider is scripted: the extension runtime, queue and settlement are Pi's.
 describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flushMs => {
   it("delivers the first peer request once when two followUps overlap final settlement", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-overlap-"));
-    const agentDir = path.join(root, "agent");
-    const manager = SessionManager.create(root, createKeptTraceDirectory("main-provider-overlap"));
+    const { root, agentDir, journal, traces } = mainFixture("main-provider-overlap");
+    const manager = SessionManager.create(root, traces);
     const faux = fauxProvider();
     const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
     modelRuntime.registerNativeProvider(faux.provider);
@@ -46,7 +51,7 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         pi.on("session_start", (_event, context) => {
           ctx = context;
           main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, manager.getSessionId());
-          main.attachFollowUpDrain(ctx, flushMs, path.join(root, "followups.json"));
+          main.attachFollowUpDrain(ctx, flushMs, journal);
           // Run after Main has recorded the failure, but before Pi runs deferred sends.
           pi.on("agent_settled", async () => { settling.resolve(); await release.promise; });
         });
@@ -97,16 +102,84 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
       main?.closeFollowUpDrain();
       await session.abort();
       session.dispose();
-      fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("keeps direct nextTurn messages out of peer runs across a cold reopen, then delivers them once in order", async () => {
+    const { root, agentDir, journal, traces } = mainFixture("main-next-turn");
+    const errors: string[] = [];
+    const run = async (manager: SessionManager, reopened: boolean) => {
+      const faux = fauxProvider();
+      const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
+      modelRuntime.registerNativeProvider(faux.provider);
+      let main!: MainAgentController;
+      const loader = new DefaultResourceLoader({
+        cwd: root, agentDir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        extensionFactories: [{ name: "next-user-turn", factory: pi => {
+          pi.on("session_start", (_event, ctx) => {
+            main = new MainAgentController(pi, `session:${manager.getSessionId()}`, true, root, manager.getSessionId());
+            main.attachFollowUpDrain(ctx, flushMs, journal, 600, undefined, undefined, reopened);
+          });
+        } }],
+      });
+      await loader.reload();
+      const { session } = await createAgentSession({
+        cwd: root, agentDir, modelRuntime, model: faux.getModel(), resourceLoader: loader, sessionManager: manager,
+        noTools: "all", settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+      });
+      const received: string[][] = [];
+      faux.setResponses(Array.from({ length: 3 }, () => context => {
+        received.push(JSON.stringify(context.messages).match(/deferred-[AB]/g) ?? []);
+        return fauxAssistantMessage("handled");
+      }));
+      const queue = (label: string) => main.deliverAgent({ from, message: `deferred-${label}`, deliveryId: label,
+        delivery: "nextTurn", triggerTurn: false });
+      try {
+        await session.bindExtensions({ onError: error => errors.push(error.event) });
+        if (!reopened) await session.prompt("warm session");
+        for (const label of ["A", "B"]) {
+          const result = queue(label);
+          expect(result.triggered).toBe(false);
+          if (reopened) expect(result.duplicate).toBe(true);
+        }
+        const peer = main.deliverAgent({ from, message: "peer wake", delivery: "followUp", deliveryId: `peer-${reopened}` });
+        expect(peer.triggered).toBe(true);
+        await session.waitForIdle();
+        expect(received).toEqual(reopened ? [[]] : [[], []]);
+        const rows = JSON.parse(fs.readFileSync(journal, "utf8")).items;
+        expect(rows).toMatchObject(["A", "B"].map(deliveryId => ({ deliveryId, deliverAs: "nextTurn", triggerTurn: false })));
+        for (const row of rows) expect(row).not.toHaveProperty("handed");
+        if (reopened) {
+          await session.prompt("first user turn");
+          await session.prompt("second user turn");
+          expect(received).toEqual([[], ["deferred-A", "deferred-B"], ["deferred-A", "deferred-B"]]);
+          expect(queue("A")).toMatchObject({ duplicate: true, triggered: false });
+          expect(main.drainSnapshot()).toMatchObject({ held: 0, handed: 0 });
+        }
+        expect(errors).toEqual([]);
+      } finally {
+        main?.closeFollowUpDrain();
+        await session.abort();
+        session.dispose();
+      }
+    };
+    const manager = SessionManager.create(root, traces);
+    await run(manager, false);
+    // Main retires the live journal on confirmation. Preserve the exact cold-reopen input.
+    const before = path.join(root, "before-reopen");
+    fs.mkdirSync(before);
+    fs.copyFileSync(journal, path.join(before, "followups.json"), fs.constants.COPYFILE_EXCL);
+    const file = manager.getSessionFile()!;
+    await run(SessionManager.open(file, traces), true);
+    const entries = SessionManager.open(file, traces).getEntries();
+    expect(entries.flatMap(entry => entry.type === "custom_message" && entry.customType === "pi-fabric-agent-message"
+      ? [(entry.details as { deliveryId: string }).deliveryId] : [])).toEqual(["peer-false", "peer-true", "A", "B"]);
   });
 
   it.each(["success", "abort", "refusal", "retryable:false", "pre-start rejection", "pre-start rejection with queued context"] as const)(
     "accepts the next followUp exactly once after %s", async ending => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "main-attempt-"));
-      const agentDir = path.join(root, "agent");
-      const journal = path.join(root, "followups.json");
-      const manager = SessionManager.create(root, createKeptTraceDirectory("main-provider-attempt"));
+      const { root, agentDir, journal, traces } = mainFixture("main-provider-attempt");
+      const manager = SessionManager.create(root, traces);
       const faux = fauxProvider();
       const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false, authPath: path.join(root, "auth.json") });
       modelRuntime.registerNativeProvider(faux.provider);
@@ -156,7 +229,10 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
       await loader.reload();
       const { session } = await createAgentSession({
         cwd: root, agentDir, modelRuntime, model: faux.getModel(), resourceLoader: loader, sessionManager: manager,
-        noTools: "all", settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+        // On Pi 1.2+ a custom turn checks compaction during guarded preparation.
+        // Without that check the first branch read is selection recording, after
+        // preparation has already consumed nextTurn and outside its error unwind.
+        noTools: "all", settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: preStart } }),
       });
       try {
         await session.bindExtensions({ onError: error => {
@@ -170,20 +246,20 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         if (preStart) {
           if (ending === "pre-start rejection with queued context") {
             // A direct retry at the deadline, beside an unrelated handed message
-            // in Pi's queue. Only a user prompt may consume that nextTurn.
+            // in the journal. Only a user prompt may consume that nextTurn.
             queued = main.deliverAgent({ from, delivery: "nextTurn", triggerTurn: false,
               message: "queued for next prompt", deliveryId: "queued" });
             vi.setSystemTime(Date.now() + 30_000);
           }
           // Native admission fences reject sendCustomMessage, not the void pi.sendMessage
           // call. gateInputs keeps existing queued input; fenceInputs requires an empty queue.
-          // Pi 1.1.0 has no fence: fail its branch read before it acquires the run.
+          // On unfenced hosts, fail the first branch read before agent_start.
           const host = session as typeof session & { fenceInputs?: () => Promise<() => void>; gateInputs?: () => () => void };
           if (queued && host.gateInputs) reopen = host.gateInputs();
           else if (host.fenceInputs) reopen = await host.fenceInputs();
           else {
             // Only the SDK host observes this error. To the extension it looks just
-            // like a deferred handoff, so the original must stay journalled on 1.1.
+            // like a deferred handoff, so the original must stay journalled.
             unconfirmed = true;
             vi.spyOn(manager, "getBranch").mockImplementationOnce(() => { throw new Error("branch read failed"); });
           }
@@ -200,6 +276,7 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         expect(retry.triggered).toBe(true);
         if (preStart) {
           await rejected.promise;
+          expect(ctx.isIdle()).toBe(true);
           expect(errors).toEqual([reopen ? expect.stringMatching(/^send_message: INPUT_ADMISSION_FENCED/) : "send_message: branch read failed"]);
           reopen?.();
           reopen = undefined;
@@ -301,7 +378,6 @@ describe.each([0, 120_000])("Main provider attempt in real Pi (flushMs=%s)", flu
         vi.useRealTimers();
         await session.abort();
         session.dispose();
-        fs.rmSync(root, { recursive: true, force: true });
       }
     },
   );

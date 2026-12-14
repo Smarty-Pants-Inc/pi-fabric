@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-// The published artifact: pack the checkout (dist is built by CI before tests),
-// unpack it, and load it in the real Pi 1.1.0 host offline, as Pi installs it.
+import { expectedPiVersion } from "./helpers/pi-version.js";
+
+// Pack the built checkout, unpack it and load it in the selected Pi host offline.
 const repo = path.resolve(import.meta.dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")) as {
   dependencies: Record<string, string>;
@@ -16,19 +17,17 @@ const manifest = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "ut
 const PROVIDER = "pi-coralbricks-provider";
 const PROVIDER_ENTRY = `./node_modules/${PROVIDER}/index.ts`;
 const hostPackages = ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"];
-const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 
 let temp: string;
 let packed: string;
 let files: string[];
 beforeAll(() => {
   temp = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-bundled-provider-"));
-  const json = execFileSync(npm, ["pack", "--ignore-scripts", "--json", "--pack-destination", temp], {
-    cwd: repo, encoding: "utf8", shell: process.platform === "win32", maxBuffer: 64 * 1024 * 1024,
-  });
-  const [result] = JSON.parse(json) as Array<{ filename: string; files: Array<{ path: string }> }>;
-  files = result!.files.map((file) => file.path);
-  execFileSync("tar", ["-xzf", path.join(temp, path.basename(result!.filename)), "-C", temp]);
+  const archive = path.join(temp, "fabric.tgz");
+  execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--quiet", "--filename", archive], { cwd: repo });
+  files = execFileSync("tar", ["-tzf", archive], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+    .trim().split(/\r?\n/).map(file => file.replace(/^package\//, ""));
+  execFileSync("tar", ["-xzf", archive, "-C", temp]);
   packed = path.join(temp, "package");
   // Pi installs production dependencies next to the package; host peers stay absent.
   for (const name of Object.keys(manifest.dependencies)) {
@@ -74,7 +73,7 @@ describe("bundled Coral Bricks provider package", () => {
     vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
     vi.stubEnv("CORALBRICKS_API_KEY", "");
     const sdk = await import("@earendil-works/pi-coding-agent");
-    expect(sdk.VERSION).toBe("1.1.0");
+    expect(sdk.VERSION).toBe(expectedPiVersion);
     const settingsManager = sdk.SettingsManager.inMemory({ packages, compaction: { enabled: false }, retry: { enabled: false } } as never);
     const loader = new sdk.DefaultResourceLoader({
       cwd: agentDir, agentDir, settingsManager,
@@ -84,7 +83,7 @@ describe("bundled Coral Bricks provider package", () => {
     return { sdk, agentDir, loaded: loader.getExtensions() };
   }
 
-  it("loads the packed provider offline in a real Pi 1.1.0 host, beside Fabric", async () => {
+  it("loads the packed provider offline in a real Pi host, beside Fabric", async () => {
     const requests: string[] = [];
     vi.stubGlobal("fetch", async (url: unknown) => { requests.push(String(url)); return new Response("", { status: 503 }); });
     const { sdk, agentDir, loaded } = await loadPacked([packed]);

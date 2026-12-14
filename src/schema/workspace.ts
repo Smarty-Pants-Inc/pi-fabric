@@ -71,6 +71,9 @@ const entryDigest = (absolute: string): { marker: string; bytes: number } => {
   return { marker: `file:${stat.mode & 0o777}:${digest(fs.readFileSync(absolute))}`, bytes: stat.size };
 };
 
+/** Existence, type, mode and content of one path, independent of snapshot inclusion rules. */
+export const workspaceEntryMarker = (absolute: string): string => entryDigest(absolute).marker;
+
 const buildSnapshot = (
   cwd: string,
   paths: string[],

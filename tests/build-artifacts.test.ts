@@ -33,14 +33,32 @@ const rejected = (dir: string, reason: string, env?: NodeJS.ProcessEnv): void =>
 describe("published build artifact guards", () => {
   it("uses host-only wildcard peers and exact Pi development dependencies", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    expect(manifest.dependencies["pi-fabric-worker-sdk"]).toBe(`npm:@earendil-works/pi-coding-agent@${manifest.devDependencies["@earendil-works/pi-coding-agent"]}`);
+    const pin = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+    expect(pin).toMatch(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
+    expect(manifest.dependencies["pi-fabric-worker-sdk"]).toBeUndefined();
+    for (const name of ["@earendil-works/pi-durable", "@earendil-works/chord"]) {
+      expect(manifest.devDependencies[name]).toBe(pin);
+      expect(manifest.peerDependencies[name]).toBe(pin);
+    }
+    for (const name of Object.keys(manifest.peerDependencies)) {
+      expect(manifest.peerDependenciesMeta[name]?.optional).toBe(true);
+      expect(manifest.dependencies[name]).toBeUndefined();
+    }
     for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
       expect(manifest.dependencies[name]).toBeUndefined();
       expect(manifest.peerDependencies[name]).toBe("*");
-      expect(manifest.devDependencies[name]).toBe(name === "typebox" ? "1.3.27" : "1.1.0");
+      expect(manifest.devDependencies[name]).toBe(name === "typebox" ? "1.3.27" : pin);
       expect(manifest.overrides?.[name]).toBeUndefined();
       expect(manifest.resolutions?.[name]).toBeUndefined();
     }
+  });
+  it.each(["@earendil-works/pi-durable", "@earendil-works/chord", "worker-sdk-alias"])("rejects installing a private Pi through %s", name => {
+    const dir = fixture();
+    const file = path.join(dir, "package.json");
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    manifest.dependencies[name] = name === "worker-sdk-alias" ? "npm:@earendil-works/pi-coding-agent@1.1.0" : "1.1.0";
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    rejected(dir, `Pi package ${name} must not be a Fabric runtime dependency`);
   });
   it("rejects a public export omitted from the compiled tree", () => {
     const dir = fixture();
@@ -55,7 +73,7 @@ describe("published build artifact guards", () => {
     fs.rmSync(path.join(dir, "dist/residency/launcher-owner.js"));
     rejected(dir, "residency/launcher-owner.js");
   });
-  it.each(["yaml", "pi-fabric-worker-sdk"])("rejects eager %s in the actual extension entry", (dependency) => {
+  it.each(["yaml", "@earendil-works/pi-durable"])("rejects eager %s in the actual extension entry", (dependency) => {
     const dir = fixture();
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
     // pi-fabric#864 revert: Pi loads dist/index.js, the same entry children pass with -e.

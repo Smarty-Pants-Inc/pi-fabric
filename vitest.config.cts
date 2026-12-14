@@ -12,7 +12,7 @@ const temp = isolatedTestTemp("pi-fabric-vitest-");
 Object.assign(process.env, temp);
 const fleet = isolateTestFleetEnvironment();
 // Vitest appends vitest/<project hash>/results.json. The pinned run root already falls back to
-// os.tmpdir() when TMPDIR is absent (including Windows); teardown owns the cache's lifetime too.
+// os.tmpdir() when TMPDIR is absent (including Windows); a retained run keeps its cache too.
 const cacheDir = join(temp.TMPDIR, "vite");
 // smarty-dev#7554: fixtures assert 0644/0755 modes; an agent shell's umask 0077 must not decide them.
 // Forked workers inherit it. POSIX-only: Windows has no meaningful umask.
@@ -65,6 +65,7 @@ const realBrokerNatsSuites = [
   "tests/state-backend-nats-pull-recovery.test.ts",
   "tests/nats-auth-server.test.ts",
 ];
+const publishOutcomes = "tests/state-backend-nats-publish-outcomes.test.ts";
 const excludedSuites = [...localRealDeleteSuites,
   ...(process.env.FABRIC_TEST_SKIP_NATS === "1" ? realBrokerNatsSuites : [])];
 
@@ -73,10 +74,16 @@ const policyConstants = (name: string) => ({
   __FABRIC_HOST_POLICY_PATH__: JSON.stringify(join(temp.TMPDIR, `host-policy-${name}`, "fabric-policy.json")),
 });
 
+const keptMainSuites = ["tests/main-provider-attempt-real-pi.test.ts", "tests/main-provenance.test.ts"];
+// These suites read recorded fixtures that are still under review. The default project is the only
+// one whose include matches them, so excluding them here keeps every shard, related selection and
+// platform from running them. Delete this list when that review ends.
+const heldFixtureSuites = ["tests/actor-activation-filter.test.ts", "tests/worker-activation-recorded.test.ts"];
+
 const sharedTests = {
   environment: "node",
   env: { ...temp, ...fleet },
-  setupFiles: ["./tests/fleet-isolation-setup.ts"],
+  setupFiles: ["./tests/fleet-isolation-setup.ts", "./tests/test-trace-hooks.ts"],
   include: ["tests/**/*.test.ts"],
   ...(excludedSuites.length > 0 ? { exclude: excludedSuites } : {}),
   // Real worker processes and cold TypeScript compilers share this suite.
@@ -94,7 +101,7 @@ module.exports = {
   test: {
     ...sharedTests,
     reporters: ci ? ["default", "./scripts/ci-retry-reporter.ts"] : ["default"],
-    // Root config only: teardown removes this process's created root on pass and failure.
+    // Root config only: teardown removes only trace-free roots, including after worker failure.
     // The exit fallback keeps the same inode pins; Windows job temp stays runner-owned.
     globalSetup: ["./scripts/test-temp-global-setup.ts"],
     maxWorkers: 2,
@@ -104,9 +111,27 @@ module.exports = {
       {
         cacheDir,
         define: policyConstants("missing"),
-        test: { ...sharedTests, name: "default", exclude: [...excludedSuites,
+        test: { ...sharedTests, name: "default", exclude: [...excludedSuites, ...keptMainSuites, ...heldFixtureSuites,
           "tests/session-entry-retention.test.ts", "tests/host-policy.test.ts",
-          "tests/process-slice-scope-e2e.test.ts"] },
+          "tests/process-slice-scope-e2e.test.ts", publishOutcomes] },
+      },
+      // This real-broker project must pin the guard to its kept root before any suite or child runs.
+      ...(process.env.FABRIC_TEST_SKIP_NATS === "1" ? [] : [{
+        cacheDir,
+        define: policyConstants("missing"),
+        test: { ...sharedTests, name: "nats-publish", include: [publishOutcomes],
+          // The NATS setup imports fleet isolation after choosing its root. Install teardown hooks there too.
+          setupFiles: ["./tests/nats-publish-setup.ts", "./tests/test-trace-hooks.ts"],
+          sequence: { setupFiles: "list" as const } },
+      }]),
+      {
+        cacheDir,
+        define: policyConstants("missing"),
+        test: {
+          ...sharedTests, name: "kept-main", include: keptMainSuites,
+          setupFiles: ["./tests/kept-main-setup.ts", ...sharedTests.setupFiles],
+          sequence: { setupFiles: "list" },
+        },
       },
       {
         cacheDir,

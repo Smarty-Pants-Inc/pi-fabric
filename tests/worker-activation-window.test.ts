@@ -291,7 +291,8 @@ describe("activation projection", () => {
     const child = path.join(dir, "startup-options.mjs");
     fs.writeFileSync(child, `
       import fs from 'node:fs';
-      import { Type, fauxProvider, fauxAssistantMessage, getCurrentSystemMessage } from '@earendil-works/pi-ai';
+      import { Type } from 'typebox';
+      import { fauxProvider, fauxAssistantMessage, getCurrentSystemMessage } from '@earendil-works/pi-ai';
       import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager } from ${JSON.stringify(selectedNativeBinary
         ? pathToFileURL(path.join(path.dirname(selectedNativeBinary), "index.js")).href
         : "@earendil-works/pi-coding-agent")};
@@ -351,8 +352,8 @@ describe("activation projection", () => {
     `);
     const result = spawnSync(process.execPath, [child], { encoding: "utf8", timeout: HANG_GUARD_MS });
     const refuses = !["unchanged", "reordered", "prepare-loadout", "journaled-sections"].includes(mode);
-    expect(fs.readFileSync(mutated, "utf8"), result.stderr).toBe(mode);
     expect(result.status, result.stderr).toBe(refuses ? 78 : 0);
+    expect(fs.readFileSync(mutated, "utf8"), result.stderr).toBe(mode);
     if (refuses) {
       expect(result.stderr).toContain("Fabric activation window failed: Error: Activation window lost native startup options");
       expect(fs.existsSync(evidence)).toBe(false);

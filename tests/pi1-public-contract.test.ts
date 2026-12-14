@@ -5,12 +5,13 @@ import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessa
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION, type ExtensionAPI, type ToolCallEvent, type ToolLoadout } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { expect, it } from "vitest";
+import { expectedPiVersion } from "./helpers/pi-version.js";
 import { fabricToolLoadout } from "../src/core/tool-ownership.js";
 
 // No compiled Fabric, capture patch, or context_with_system fallback: this
 // witnesses the public 1.1 prepareLoadout/exposure/executeTool contract itself.
 it("uses native prepareLoadout to hide historical and late declarations without removing callable tools", async () => {
-  expect(VERSION).toBe("1.1.0");
+  expect(VERSION).toBe(expectedPiVersion);
   const cwd = await mkdtemp(path.join(os.tmpdir(), "fabric-pi1-public-"));
   const settingsManager = SettingsManager.inMemory({ defaultProjectTrust: "never", compaction: { enabled: false }, retry: { enabled: false } });
   let api!: ExtensionAPI;

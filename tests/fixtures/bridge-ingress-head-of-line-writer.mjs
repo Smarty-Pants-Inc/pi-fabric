@@ -15,6 +15,12 @@ const spoke = new MeshStore(path.join(dir, "spoke"), 262_144, 500, { stateBacken
 const ttl = 15_000;
 const key = (kind, id) => `topology/${kind}/${createHash("sha256").update(id).digest("hex")}`;
 const startedAt = Date.now();
+function participant(id, name, identity, version, status, updatedAt = startedAt) {
+  return { key: key("participants", id), version, updatedAt, updatedBy: identity,
+    value: { format: 1, id, kind: "root", rootId: id, ownerHostId: id, ownerIdentityId: id, name, label: name,
+      status, runner: "pi", transport: "host", capabilities: ["steer"],
+      startedAt, updatedAt, controlProtocol: "v1" } };
+}
 async function seed(store, name) {
   const id = `session:${name}`;
   const identity = { id, name, kind: "main", sessionId: name };
@@ -23,10 +29,7 @@ async function seed(store, name) {
   seedStep(`put-host:${name}`);
   await store.put({ key: key("hosts", id), identity, value: { ...owner, format: 1, updatedAt: startedAt, expiresAt: startedAt } });
   seedStep(`write-participant:${name}`);
-  writeParticipantFile(store.root, { key: key("participants", id), version: 1, updatedAt: startedAt, updatedBy: identity,
-    value: { format: 1, id, kind: "root", rootId: id, ownerHostId: id, ownerIdentityId: id, name, label: name,
-      status: "idle", runner: "pi", transport: "host", capabilities: ["steer"],
-      startedAt, updatedAt: startedAt, controlProtocol: "v1" } });
+  writeParticipantFile(store.root, participant(id, name, identity, 1, "idle"));
   return owner;
 }
 const hubOwner = await seed(hub, "ingress-hub");
@@ -43,7 +46,7 @@ async function renew(store, records, updatedAt, traceSeed) {
 }
 async function beat(traceSeed = false) {
   const at = Date.now();
-  await renew(spoke, owners, at, traceSeed);
+  await renew(spoke, [...owners, ...late], at, traceSeed);
   await renew(hub, [hubOwner], at, traceSeed);
   if (traceSeed) seedStep("write-first-beat");
   fs.appendFileSync(path.join(dir, "writer.jsonl"), `${JSON.stringify({ at, writtenAt: Date.now(), owners: owners.length })}\n`);
@@ -56,6 +59,10 @@ async function publish(store, from, to, text) {
   await store.publish({ topic: "fabric.control.command", kind: "steer", from, to: to.id, text,
     data: { version: 1, commandId: text, replyTo: from.id, targetId: to.id, operation: "steer" } });
 }
+// A root that joins the spoke while its outbound ACK is held: the hub's lease-only sample sees new membership.
+const late = [];
+// Hub membership churn (one root's status flips each second), as Mains change state on a busy hub.
+let churnAt, churnVersion = 1;
 await beat(true);
 let next;
 seedStep("write-ready");
@@ -67,6 +74,23 @@ const timer = setInterval(async () => {
   try {
     if (take("start-beats")) next = Date.now();
     if (next !== undefined && Date.now() >= next) { await beat(); next += 5_000; }
+    if (take("start-churn")) {
+      churnAt = Date.now();
+      late.push(await seed(spoke, "ingress-spoke-late"));
+      await renew(spoke, late, Date.now());
+      seedStep("late-root");
+    }
+    if (churnAt !== undefined && Date.now() >= churnAt) {
+      churnVersion += 1;
+      writeParticipantFile(hub.root, participant(hubOwner.id, "ingress-hub", hubOwner.identity, churnVersion,
+        churnVersion % 2 ? "idle" : "busy", Date.now()));
+      churnAt += 1_000;
+    }
+    // A malformed hub participant row: every later hub pass is partial (it reconciles no omission).
+    if (take("make-partial")) {
+      await hub.put({ key: key("participants", "malformed"), identity: hubOwner.identity, value: { format: 1, id: "malformed" } });
+      seedStep("partial-row");
+    }
     if (take("publish-out")) await publish(hub, hubOwner.identity, owners[0].identity, "fixture-out");
     if (take("publish-in")) await publish(spoke, owners[0].identity, hubOwner.identity, "fixture-in");
   } catch (error) { clearInterval(timer); console.error(error); process.exitCode = 1; }

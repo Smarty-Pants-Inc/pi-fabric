@@ -506,6 +506,24 @@ jobs:
         shell: bash
         run: |
           node --input-type=module -e 'const jobs = JSON.parse(process.env.RESULTS); if (Object.values(jobs).some(job => job.result !== "success")) { console.error(jobs); process.exit(1); }'
+  test-ratchet:
+    # No new test file without a recorded reason; no new mock of the unit under test or fixed sleep as a wait
+    # (scripts/check-test-ratchet.mjs, AGENTS.md). Git diff only: no install, build or test run.
+    name: Test ratchet
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: package.json
+      - name: Ratchet tests against the pull request base
+        env:
+          PI_TEST_BASE: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/check-test-ratchet.mjs --base "$PI_TEST_BASE"
   nats-state-conformance:
     # StateBackend and authenticated real-broker suites share one clean large sandbox.
     runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}

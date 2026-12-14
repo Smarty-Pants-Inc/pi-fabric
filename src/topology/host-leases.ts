@@ -304,14 +304,18 @@ export const withHostLeaseDirectoryCustody = <T>(mesh: HostLeaseMesh,
       }
     }
     const files = names.filter(name => relevant === undefined || relevant.has(name)).map(name => path.join(directory, name));
-    // Each acquisition is synchronous lock-directory work (5 namespace operations). On a slow disk the
-    // whole sweep would run without an event-loop turn; `yieldTurns` (the bridge's long-running link and
-    // agent processes) yields by elapsed time between acquisitions. Other callers keep one run.
+    // Each acquisition is synchronous lock-directory work (5 namespace operations), and so is each release
+    // (2), which unwinds gate by gate in promise continuations. On a slow disk the whole sweep would run
+    // without an event-loop turn; `yieldTurns` (the bridge's long-running link and agent processes) yields by
+    // elapsed time between acquisitions and between releases. Other callers keep one run.
     const turns = options.yieldTurns ? createTurnBudget() : undefined;
     const acquire = (index: number): Promise<T> => index === files.length
       ? Promise.resolve().then(operation)
-      : mesh.leaseCustody(files[index]!, turns ? async () => { await turns.yield(); return acquire(index + 1); }
-        : () => acquire(index + 1));
+      : mesh.leaseCustody(files[index]!, turns ? async () => {
+        await turns.yield();
+        // The inner gate is released when acquire(index + 1) settles; yield before this one's release.
+        try { return await acquire(index + 1); } finally { await turns.yield(); }
+      } : () => acquire(index + 1));
     return acquire(0);
   });
 

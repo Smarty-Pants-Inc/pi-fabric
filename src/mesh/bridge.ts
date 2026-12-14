@@ -773,8 +773,8 @@ const mirrorLeaseDeadline = (lease: { expiresAt: number; mirror?: FabricMirrorLe
  *   deadline by less than RENEW_MIN_GAIN_MS without moving any source clock backwards.
  * A skip writes nothing: the older, earlier-expiring sample stays whole. It never makes a lease fresher.
  */
-export const renewalSkip = (lease: BridgeLease, onDisk: FabricHostLease | undefined, now: number, elide: boolean):
-  "expired" | "elide" | undefined => {
+export const renewalSkip = (lease: BridgeLease, onDisk: FabricHostLease | undefined, now: number, elide: boolean,
+  extraHistory: readonly BridgeSupersededHistory[] = []): "expired" | "elide" | undefined => {
   const sample = lease.mirror;
   const held = onDisk?.mirror;
   if (!onDisk || !sample || !held || onDisk.writer !== undefined || onDisk.session !== undefined ||
@@ -782,6 +782,13 @@ export const renewalSkip = (lease: BridgeLease, onDisk: FabricHostLease | undefi
     onDisk.id !== lease.id || onDisk.rootId !== lease.rootId || onDisk.identityId !== lease.identityId ||
     onDisk.startedAt !== lease.startedAt || onDisk.incarnationToken !== lease.incarnationToken ||
     held.remoteHost !== sample.remoteHost) return undefined;
+  // Never skip a history repair (#7397), expired or not: the write would merge exactly this. Under the gate,
+  // #applyLease also merges the held row's history (`extraHistory`).
+  const history = mergeBridgeSupersededHistory([...extraHistory,
+    { tokens: lease.bridgeSupersededTokens, seen: lease.bridgeSupersededTokenSeen }, { seen: lease.historySeenFloor },
+    { tokens: onDisk.bridgeSupersededTokens, seen: onDisk.bridgeSupersededTokenSeen }]);
+  if (JSON.stringify(history.tokens) !== JSON.stringify(bridgeSupersededTokensOf(onDisk.bridgeSupersededTokens)) ||
+    JSON.stringify(history.seen) !== JSON.stringify(bridgeSupersededSeenOf(onDisk.bridgeSupersededTokenSeen))) return undefined;
   const diskStatus = mirroredOwnerRoutingStatus({ remoteHost: held.remoteHost, expiresAt: onDisk.expiresAt, mirror: held }, now);
   const next = mirrorLeaseDeadline(lease);
   if (next <= now) return diskStatus === "live" ? undefined : "expired";
@@ -791,24 +798,19 @@ export const renewalSkip = (lease: BridgeLease, onDisk: FabricHostLease | undefi
   if (sample.observedAt < held.observedAt || sample.sourceObservedAt < held.sourceObservedAt ||
     sample.sourceUpdatedAt < held.sourceUpdatedAt || sample.sourceExpiresAt < held.sourceExpiresAt ||
     lease.updatedAt < onDisk.updatedAt || JSON.stringify(sample.bridgeProcess) !== JSON.stringify(held.bridgeProcess)) return undefined;
-  // Never skip a history repair (#7397): the write would merge exactly this.
-  const history = mergeBridgeSupersededHistory([
-    { tokens: lease.bridgeSupersededTokens, seen: lease.bridgeSupersededTokenSeen }, { seen: lease.historySeenFloor },
-    { tokens: onDisk.bridgeSupersededTokens, seen: onDisk.bridgeSupersededTokenSeen }]);
-  return JSON.stringify(history.tokens) === JSON.stringify(bridgeSupersededTokensOf(onDisk.bridgeSupersededTokens)) &&
-    JSON.stringify(history.seen) === JSON.stringify(bridgeSupersededSeenOf(onDisk.bridgeSupersededTokenSeen)) ? "elide" : undefined;
+  return "elide";
 };
 
-/** Urgent first: missing files, then the earliest translated deadline on disk. Order only, never a skip. */
-const byDiskDeadline = (root: string, renewals: readonly BridgeLease[]): BridgeLease[] => {
-  if (renewals.length < 2) return [...renewals];
-  const disk = readHostLeases(root);
-  const deadline = (lease: BridgeLease): number => {
-    const held = disk.get(lease.id);
-    return held ? mirrorLeaseDeadline(held) : Number.NEGATIVE_INFINITY;
-  };
-  return renewals.map(lease => ({ lease, at: deadline(lease) })).sort((a, b) => a.at - b.at).map(({ lease }) => lease);
-};
+/** Each lease file's translated deadline, by host id: the ordering input of byDiskDeadline. One directory
+ * scan, so callers read it outside any state transaction (whose prepare must not do I/O). */
+const diskLeaseDeadlines = (root: string): ReadonlyMap<string, number> =>
+  new Map([...readHostLeases(root)].map(([id, lease]) => [id, mirrorLeaseDeadline(lease)]));
+
+/** Urgent first: missing files, then the earliest translated deadline on disk. Order only, never a skip:
+ * deadlines read a little earlier than the effects run order them as well. */
+const byDiskDeadline = (deadlines: ReadonlyMap<string, number>, renewals: readonly BridgeLease[]): BridgeLease[] =>
+  renewals.length < 2 ? [...renewals] : renewals.map(lease => ({ lease, at: deadlines.get(lease.id) ?? Number.NEGATIVE_INFINITY }))
+    .sort((a, b) => a.at - b.at).map(({ lease }) => lease);
 
 /** What one mirror pass did with its lease effects. `retained`: a lease was elided (see renewalSkip). */
 export interface BridgeMirrorOutcome { retained: boolean; renewed: number; elided: number; skippedExpired: number }
@@ -1003,6 +1005,8 @@ export class StoreBridgeSide implements BridgeSide {
   #outcome: BridgeMirrorOutcome = { retained: false, renewed: 0, elided: 0, skippedExpired: 0 };
   /** Elapsed-time yield between lease effects, after each gate is released (never inside one). */
   readonly #effectTurns = createTurnBudget();
+  /** The last elided renewal per host id, until a write or removal of that lease (see #asElided). */
+  readonly #elidedSamples = new Map<string, BridgeLease>();
   #leaseProcess: Promise<BridgeLeaseProcess | undefined> | undefined;
   readonly #reportedUnreadable = new Set<string>();
   #recoveryReader: RecoveryReader | undefined;
@@ -1044,6 +1048,7 @@ export class StoreBridgeSide implements BridgeSide {
         // host gate remains held, so native claim/renew and another mirror cannot cross this fence.
         if (this.store.get(gone.key, { fresh: true })) return;
         removeHostLeaseIf(this.store.root, gone.id, lease => sameHostLeaseVersion(lease, onDisk));
+        this.#elidedSamples.delete(gone.id);
       },
     }, {
       withEffectCustody: async (kind, payload, operation) => {
@@ -1063,12 +1068,29 @@ export class StoreBridgeSide implements BridgeSide {
   }
 
   /** A staged lease-only renewal this pass may skip without its gate (renewalSkip); counts the outcome. */
-  #skipRenewal(lease: BridgeLease): boolean {
-    if (!this.#renewalOnly?.has(lease) || this.#skippedRoots?.has(lease.rootId)) return false;
+  #skipRenewal(staged: BridgeLease): boolean {
+    if (!this.#renewalOnly?.has(staged) || this.#skippedRoots?.has(staged.rootId)) return false;
+    const lease = this.#asElided(staged);
     const skip = renewalSkip(lease, readHostLeaseCurrent(this.store.root, lease.id), this.now(), this.#elide);
-    if (skip === "elide") this.#outcome.elided += 1;
-    else if (skip === "expired") this.#outcome.skippedExpired += 1;
+    if (skip === "elide") {
+      this.#outcome.elided += 1;
+      if (lease.mirror) this.#elidedSamples.set(lease.id, lease);
+    } else if (skip === "expired") this.#outcome.skippedExpired += 1;
     return skip !== undefined;
+  }
+
+  /** The base revision wrote every renewal, so a later sample with the same source clocks (a replay) found
+   * that sample on disk and kept its earlier observation and deadline. An elided renewal is not on disk:
+   * judge such a duplicate as the elided sample, never as a newly observed one. */
+  #asElided(lease: BridgeLease): BridgeLease {
+    const elided = this.#elidedSamples.get(lease.id);
+    const prior = elided?.mirror;
+    const sample = lease.mirror;
+    if (!elided || !prior || !sample || elided.incarnationToken !== lease.incarnationToken || elided.startedAt !== lease.startedAt ||
+      prior.remoteHost !== sample.remoteHost || prior.sourceObservedAt !== sample.sourceObservedAt ||
+      prior.sourceUpdatedAt !== sample.sourceUpdatedAt || prior.sourceExpiresAt !== sample.sourceExpiresAt ||
+      prior.observedAt >= sample.observedAt) return lease;
+    return { ...lease, expiresAt: Math.min(lease.expiresAt, elided.expiresAt), mirror: { ...sample, observedAt: prior.observedAt } };
   }
 
   // Each mirror put supplies its checked owner identity; this default is unused for deletes.
@@ -2077,6 +2099,9 @@ export class StoreBridgeSide implements BridgeSide {
     // same pass proceed. The set spans plan retries so one root produces one warning per pass.
     const skippedRoots = new Set<string>();
     const preservedRoots = new Set<string>();
+    // Hosts whose tokenless direct input took the held row's incarnation: their renewals always write, as
+    // the token is the row's, not the input's (renewalSkip compares tokens). Only grows within a pass.
+    const tokenlessInput = new Set<string>();
     // Participant records this host's directory would refuse; reported once per id (bounded), not per pass.
     const unreadableParticipants = new Set<string>();
     const reportUnreadable = (): void => {
@@ -2280,6 +2305,7 @@ export class StoreBridgeSide implements BridgeSide {
               continue;
             }
             retained = held;
+            tokenlessInput.add(record.id);
           }
           if ((relayed && tokenlessAuthority) || olderBridgeIncarnation(record, knownHistory.tokens)) {
             // Explicit stale direct-link tokens remain a hard refusal/fence. Only a
@@ -2505,11 +2531,13 @@ export class StoreBridgeSide implements BridgeSide {
       }
       if (probed && probed.ops.length === 0 && probed.removed.length === 0 && !halted()) {
         const renewals = this.#outbox.plan();
-        leases = byDiskDeadline(this.store.root, capSampled(probed).leases);
+        const sampled = capSampled(probed).leases;
+        leases = sampled.length < 2 ? sampled : byDiskDeadline(diskLeaseDeadlines(this.store.root), sampled);
         renewals.stage([], leaseEffects(leases));
         this.#skippedRoots = skippedRoots;
         // Every effect of this plan is a non-durable renewal of an unchanged row, and no recovery ran.
-        this.#renewalOnly = renewalSkips && recoveredEffects === 0 ? new Set(leases) : undefined;
+        this.#renewalOnly = renewalSkips && recoveredEffects === 0
+          ? new Set(leases.filter(lease => !tokenlessInput.has(lease.id))) : undefined;
         this.#leaseAuthorityAhead = false;
         try {
           this.#outbox.pruneDone();
@@ -2565,6 +2593,8 @@ export class StoreBridgeSide implements BridgeSide {
     let retiredRecovery = false;
     // The exact payloads staged as non-durable renewals of unchanged rows in committed batches.
     const renewalOnly = new Set<object>();
+    // Renewal ordering input, read once per pass before its first state transaction, never inside a prepare.
+    let orderingDeadlines: ReadonlyMap<string, number> | undefined;
     const custodyAuthorityIds = new Set(incomingAuthorityIds);
     for (const entry of lockFreeView ? lockFreeView.listAll(BRIDGE_HANDOFF_PREFIX) : this.store.listAll(BRIDGE_HANDOFF_PREFIX)) {
       const handoff = bridgeHandoffOf(entry);
@@ -2684,6 +2714,7 @@ export class StoreBridgeSide implements BridgeSide {
               return stamp !== undefined && (stamp === planned.leaseStamp ||
                 hostLeaseAuthorityStamp(this.store.root, planned.leaseAuthorityIds, planned.leaseJudgedAt) === planned.leaseAuthorityStamp);
             };
+            const deadlines = orderingDeadlines ??= diskLeaseDeadlines(this.store.root);
             await this.store.writeBatch({
               identity: this.#identity(),
               lockClass: "bridge",
@@ -2729,13 +2760,13 @@ export class StoreBridgeSide implements BridgeSide {
                 // staged together and non-durably (main's lease-only semantics; nothing to COMMIT).
                 // New and changed rows' lease effects stay durable in their rows' commit above.
                 const durableBatch = recoveredEffects > 0 && !retiredRecovery;
-                if (stateOps.length === 0) batchLeases = byDiskDeadline(this.store.root, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`)));
+                if (stateOps.length === 0) batchLeases = byDiskDeadline(deadlines, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`)));
                 // The LAST state batch also stages those renewals, on a second (non-durable) plan in this
                 // same transaction, rather than opening one more empty transaction (.lock on file) for
                 // them: a pass that fits one batch takes one write lock, as main did.
                 const batchLeaseKeys = new Set(batchLeases.map(lease => `lease:${lease.id}`));
                 const tailRenewals = stateOps.length > 0 && fullOps.length <= stateOps.length
-                  ? byDiskDeadline(this.store.root, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`) &&
+                  ? byDiskDeadline(deadlines, leases.filter(lease => !stagedEffects.has(`lease:${lease.id}`) &&
                     !batchLeaseKeys.has(`lease:${lease.id}`))) : [];
                 // Only effects staged without a durable row: the tail plan, and a no-row batch outside recovery.
                 stagedRenewals = [...(stateOps.length === 0 && !durableBatch ? batchLeases : []), ...tailRenewals];
@@ -2809,7 +2840,7 @@ export class StoreBridgeSide implements BridgeSide {
       if (committedView && renewalPlan) pendingEffects.push({ plan: renewalPlan, view: committedView });
       if (halted()) break;
       for (const key of stagedKeys) stagedEffects.add(key);
-      if (committedView) for (const lease of stagedRenewals) renewalOnly.add(lease);
+      if (committedView) for (const lease of stagedRenewals) if (!tokenlessInput.has(lease.id)) renewalOnly.add(lease);
       if (!more) break;
       // P2-b: a real event-loop turn after each FULL state batch of a large pass. A pass that fits one
       // batch stages its remaining renewals at once, as main did, with no timer turn in between.
@@ -2851,6 +2882,7 @@ export class StoreBridgeSide implements BridgeSide {
     // The target lease gate is held by CommitOutbox. This fresh row/version and the staged row
     // stamp are checked after custody, never on the pre-commit snapshot.
     const renewalOnly = markAuthorityAhead && !replay && this.#renewalOnly?.has(lease) === true;
+    lease = this.#asElided(lease);
     const key = keyFor(HOST_PREFIX, lease.id);
     const entry = this.store.get(key, { fresh: true });
     const held = entry && mirrorLinkOf(entry.value) === this.peer ? hostOf(entry.key, entry.value) : undefined;
@@ -2884,8 +2916,10 @@ export class StoreBridgeSide implements BridgeSide {
       return;
     }
     // A renewal-only effect whose sample expired while it waited (a saturated pass) writes nothing over a
-    // same-incarnation file that already reads stale, as renewMirroredLeases skips one. Row changes still write.
-    if (renewalOnly && renewalSkip(lease, onDisk, this.now(), false) === "expired") {
+    // same-incarnation file that already reads stale and already holds the merged supersession history (the
+    // held row's included), as renewMirroredLeases skips one. Row changes and history repairs still write.
+    if (renewalOnly && renewalSkip(lease, onDisk, this.now(), false,
+      [{ tokens: held.bridgeSupersededTokens, seen: held.bridgeSupersededTokenSeen }]) === "expired") {
       this.#outcome.skippedExpired += 1;
       return;
     }
@@ -2943,7 +2977,10 @@ export class StoreBridgeSide implements BridgeSide {
         currentHost.startedAt !== lease.startedAt || currentHost.incarnationToken !== lease.incarnationToken) return;
     // Exact file-version CAS under the same per-host gate; a superseding renewal cannot be
     // overwritten between the current-owner/version check and the atomic replacement.
-    if (writeHostLeaseVersionIf(this.store.root, onDisk, repaired) && markAuthorityAhead) this.#outcome.renewed += 1;
+    if (writeHostLeaseVersionIf(this.store.root, onDisk, repaired)) {
+      this.#elidedSamples.delete(lease.id);
+      if (markAuthorityAhead) this.#outcome.renewed += 1;
+    }
   }
 
   async bridgedIds(after: number): Promise<BridgedIds> {
@@ -3992,8 +4029,8 @@ const ingressSchedule = (sample: IngressProjection, observedAt: number, presence
 };
 
 interface PresencePassStats {
-  minute: number; passes: number; failed: number; ackMs: number[]; installMaxMs: number; ingressRenewals: number;
-  renewed: number; elided: number; skippedExpired: number; retained: number;
+  minute: number; passes: number; failed: number; ackMs: number[]; installMaxMs: number; ingressOffered: number;
+  renewed: number; skippedExpired: number; retained: number;
 }
 
 export class MeshBridge {
@@ -4254,8 +4291,8 @@ export class MeshBridge {
     const minute = Math.floor(now / 60_000) * 60_000;
     if (this.#passStats && this.#passStats.minute !== minute) this.#flushPresencePass();
     if (!this.#passStats) {
-      this.#passStats = { minute, passes: 0, failed: 0, ackMs: [], installMaxMs: 0, ingressRenewals: 0,
-        renewed: 0, elided: 0, skippedExpired: 0, retained: 0 };
+      this.#passStats = { minute, passes: 0, failed: 0, ackMs: [], installMaxMs: 0, ingressOffered: 0,
+        renewed: 0, skippedExpired: 0, retained: 0 };
       // Diagnostics only: on the load-captured timer, as the watchdog, so caller fake timers never see it.
       this.#passStatsTimer = setWatchdogTimeout(() => { this.#passStatsTimer = undefined; this.#flushPresencePass(); },
         Math.max(0, minute + 60_000 - now));
@@ -4270,13 +4307,13 @@ export class MeshBridge {
     this.#passStatsTimer = undefined;
     const stats = this.#passStats;
     this.#passStats = undefined;
-    if (!stats || (stats.passes === 0 && stats.ingressRenewals === 0)) return;
+    if (!stats || (stats.passes === 0 && stats.ingressOffered === 0)) return;
     const ackMax = stats.ackMs.reduce((max, value) => Math.max(max, value), Number.NEGATIVE_INFINITY);
     try {
       this.#log(`bridge presence-pass v1 peer=${this.options.remoteName} minute=${new Date(stats.minute).toISOString()} ` +
         `passes=${stats.passes} ackP50Ms=${percentile50(stats.ackMs) ?? "none"} ackMaxMs=${stats.ackMs.length ? ackMax : "none"} ` +
-        `installMaxMs=${stats.installMaxMs} ingressRenewals=${stats.ingressRenewals} renewed=${stats.renewed} ` +
-        `elided=${stats.elided} skippedExpired=${stats.skippedExpired} retained=${stats.retained} failed=${stats.failed}`);
+        `installMaxMs=${stats.installMaxMs} ingressOffered=${stats.ingressOffered} renewed=${stats.renewed} ` +
+        `skippedExpired=${stats.skippedExpired} retained=${stats.retained} failed=${stats.failed}`);
     } catch { /* Diagnostics only. */ }
   }
 
@@ -4872,7 +4909,7 @@ export class MeshBridge {
         });
         if (advancing.length) {
           await local.renewMirroredLeases(advancing, observedAt, stillCurrent);
-          this.#notePresencePass(stats => { stats.ingressRenewals += advancing.length; });
+          this.#notePresencePass(stats => { stats.ingressOffered += advancing.length; });
         }
         this.options.debug?.(`presence stage op=ingress-install elapsedMs=${Date.now() - observedAt}`);
         if (stillCurrent()) {
@@ -5002,8 +5039,10 @@ export class MeshBridge {
     // Both settle before a failure is reported, so no local topology write outlives
     // this pass. Once inbound installation completes, its witness can schedule a
     // separate lease-only read without waiting for the outbound ACK.
-    // Only the steady notification loop, which runs a retained pass's recheck (#retainedRecheckAt), lets a
-    // side elide low-gain renewals. Manual step(), legacy polling and the pass after a failure never do.
+    // Only the steady notification loop, which runs a retained pass's recheck (#retainedRecheckAt), lets the
+    // remote agent elide low-gain renewals. Manual step(), legacy polling and the pass after a failure never do.
+    // The hub's own install never elides: its ingress schedule and membership deadlines below are taken from
+    // this pass's sample, so the hub's lease files must hold that sample.
     const retain = this.#notificationMode && !this.#legacyPolling && !this.#retainForced && !partial;
     // Latch at the retained ACK itself, never after the slower leg: a failure there must not drop it. The
     // recheck counts from this pass's start and never moves an earlier pending one later.
@@ -5027,16 +5066,17 @@ export class MeshBridge {
       this.#notePresencePass(stats => { stats.ackMs.push(elapsedMs); if (retained) stats.retained += 1; });
       this.options.debug?.(`presence stage op=mirror-ack elapsedMs=${elapsedMs}${retained ? " retained=true" : ""}`);
     });
-    const installing = (localSide instanceof StoreBridgeSide ? localSide.mirror(inboundPresence, inboundObservedAt, false, { retain, report: true })
+    const installAt = Date.now();
+    const installing = (localSide instanceof StoreBridgeSide ? localSide.mirror(inboundPresence, inboundObservedAt, false, { report: true })
       : localSide.mirror(inboundPresence, inboundObservedAt)).then(outcome => {
       const elapsedMs = Date.now() - inboundObservedAt;
       if (isObject(outcome)) installOutcome = outcome as BridgeMirrorOutcome;
-      if (installOutcome?.retained) latchRetained();
+      // The local install alone: from its call, after the remote presence read and this pass's planning.
+      const installMs = Date.now() - installAt;
       this.#notePresencePass(stats => {
-        stats.installMaxMs = Math.max(stats.installMaxMs, elapsedMs);
+        stats.installMaxMs = Math.max(stats.installMaxMs, installMs);
         if (installOutcome) {
           stats.renewed += installOutcome.renewed;
-          stats.elided += installOutcome.elided;
           stats.skippedExpired += installOutcome.skippedExpired;
         }
       });
@@ -5057,8 +5097,11 @@ export class MeshBridge {
     this.#notePresencePass(stats => { stats.passes += 1; if (failures.length) stats.failed += 1; });
     // An unknown outcome (a timed-out, late or failed leg) forces the next pass to write every renewal.
     this.#retainForced = failures.length > 0;
-    // A complete pass that retained nothing wrote every renewal it judged: earlier retentions are served.
-    if (!failures.length && !partial && !ackRetained && !installOutcome?.retained) this.#retainedRecheckAt = Infinity;
+    // A successful pass that retained nothing wrote every renewal it carried: earlier retentions are served. A
+    // partial pass never elides, so it clears the recheck too; otherwise an overdue recheck that only partial
+    // passes follow would start one pass after another with no delay. A host such a pass omits gets no renewal,
+    // as it would get none without elision.
+    if (!failures.length && !ackRetained) this.#retainedRecheckAt = Infinity;
     const stale = failures.find(result => result.reason instanceof BridgeStaleIncarnationError);
     if (stale) {
       this.#staleAdmission = stale.reason as BridgeStaleIncarnationError;

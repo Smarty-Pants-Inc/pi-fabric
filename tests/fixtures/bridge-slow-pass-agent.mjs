@@ -2,7 +2,9 @@
 // turns of its own, which would hide the starvation). One agent-side StoreBridgeSide behind the worker's own
 // MessagePort transport (serveBridgeAgentOnPort), so each request arrives as an event-loop message as in production:
 // a renewal pass of N leases with every rename under the mesh delayed synchronously by DELAY ms, and the
-// hub's read-only lease sample sent once the pass is inside that work. Prints one JSON line.
+// hub's read-only lease sample sent once the pass is inside that work. With MODE `release`, the unlink and
+// rmdir of a lock release are delayed as well: a custody sweep unwinds 2 such operations per gate. Prints
+// one JSON line.
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel } from "node:worker_threads";
@@ -10,7 +12,7 @@ import { serveBridgeAgentOnPort } from "../../src/mesh/bridge-agent.ts";
 import { StoreBridgeSide } from "../../src/mesh/bridge.ts";
 import { MeshStore } from "../../src/mesh/store.ts";
 
-const [dir, backend, countArg, delayArg] = process.argv.slice(2);
+const [dir, backend, countArg, delayArg, mode = "rename"] = process.argv.slice(2);
 const count = Number(countArg), delayMs = Number(delayArg);
 const store = new MeshStore(path.join(dir, "mesh"), 4 * 1024 * 1024, 2000, { stateBackend: backend });
 // As the agent worker constructs it (bridge-agent-worker.ts): a long-running CLI process.
@@ -37,9 +39,9 @@ port2.on("message", line => {
   const reply = JSON.parse(line);
   if (typeof reply.id === "number") replies.set(reply.id, { at: performance.now(), ok: reply.ok });
 });
-const realRename = fs.renameSync;
+const realRename = fs.renameSync, realUnlink = fs.unlinkSync, realRmdir = fs.rmdirSync;
 const blocker = new Int32Array(new SharedArrayBuffer(4));
-let renames = 0, sampledAt;
+let renames = 0, releaseOps = 0, sampledAt;
 fs.renameSync = (from, to) => {
   realRename(from, to);
   if (!String(to).startsWith(dir)) return;
@@ -49,6 +51,14 @@ fs.renameSync = (from, to) => {
     send({ id: 2, op: "ingressLeases" });
   }
 };
+if (mode === "release") {
+  const slow = real => (target, ...rest) => {
+    try { return real(target, ...rest); }
+    finally { if (String(target).startsWith(dir)) { releaseOps += 1; Atomics.wait(blocker, 0, 0, delayMs); } }
+  };
+  fs.unlinkSync = slow(realUnlink);
+  fs.rmdirSync = slow(realRmdir);
+}
 let turns = 0, running = true, last = performance.now(), maxNoTurnMs = 0;
 const tick = () => {
   if (!running) return;
@@ -64,10 +74,12 @@ send({ id: 1, op: "mirror", args: presence(Date.now()) });
 while (!(replies.has(1) && replies.has(2)) && performance.now() - sentAt < 60_000) await new Promise(resolve => setTimeout(resolve, 10));
 running = false;
 fs.renameSync = realRename;
+fs.unlinkSync = realUnlink;
+fs.rmdirSync = realRmdir;
 port2.postMessage({ end: true });
 await serving; // closes the store and the port
 port2.close();
 const mirror = replies.get(1), sample = replies.get(2);
-process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
+process.stdout.write(`${JSON.stringify({ backend, count, delayMs, mode, releaseOps, mirrorOk: mirror?.ok, sampleOk: sample?.ok,
   mirrorMs: mirror && Math.round(mirror.at - sentAt), sampleMs: sample && sampledAt !== undefined ? Math.round(sample.at - sampledAt) : null,
   sampleBeforeMirrorMs: mirror && sample ? Math.round(mirror.at - sample.at) : null, turns, maxNoTurnMs: Math.round(maxNoTurnMs) })}\n`);

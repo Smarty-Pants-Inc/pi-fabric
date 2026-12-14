@@ -77,6 +77,9 @@ const fixture = (backend: Backend, count: number) => {
 };
 
 describe.each(backends)("lease-only renewal skips (%s)", backend => {
+  // The rename counts here are the optimization's contract. Its failing case is the same driver on the base
+  // revision, which has no `retain` option: there every complete pass 1.25 s apart renames every lease
+  // (300 of 300 per pass on both backends, versus 0 and 300 alternately with this change).
   it("elides a low-gain renewal only when asked, keeps the disk sample whole and writes once the gain reaches 2.5 s", async () => {
     const f = fixture(backend, 12);
     expect(await f.leaseRenames(() => f.pass({ retain: true }))).toBe(12); // first install never elides
@@ -151,6 +154,89 @@ describe.each(backends)("lease-only renewal skips (%s)", backend => {
     expect(await f.leaseRenames(() => f.pass())).toBe(5);
     expect(f.ids.every(id => f.status(id) === "live")).toBe(true);
   });
+
+  it("never skips an expired renewal whose write would repair the file's supersession history", async () => {
+    const f = fixture(backend, 2);
+    await f.pass();
+    f.advance(1_000);
+    f.tokens.set(f.ids[0]!, "token-2");
+    await f.pass();
+    const id = f.ids[0]!;
+    const repairedHistory = readHostLeaseCurrent(f.dir, id)?.bridgeSupersededTokens;
+    expect(repairedHistory).toEqual(["token-1"]);
+    // A stale same-token file that lost its history: only the state row and the plan still refuse token-1.
+    const { bridgeSupersededTokens: _tokens, bridgeSupersededTokenSeen: _seen, ...stripped } = readHostLeaseCurrent(f.dir, id)!;
+    writeHostLease(f.dir, stripped);
+    f.advance(20_000);
+    expect(f.status(id)).toBe("bridge-stale");
+    let outcome: BridgeMirrorOutcome | undefined;
+    // An expired sample (a saturated pass): main writes it, and that write merges the history back.
+    await f.pass({ observedAt: f.now() - 16_000 }).then(result => { outcome = result; });
+    expect(readHostLeaseCurrent(f.dir, id)?.bridgeSupersededTokens).toEqual(repairedHistory);
+    expect(f.status(id)).toBe("bridge-stale");
+    expect(outcome).toMatchObject({ skippedExpired: 1 });
+  });
+
+  it("judges a replayed sample of an elided renewal by its first observation, as if it had been written", async () => {
+    const f = fixture(backend, 3);
+    await f.pass();
+    const installedAt = f.now();
+    f.advance(1_000);
+    const sampled = f.presence();
+    const sampledAt = f.now();
+    let outcome = await f.side.mirror(sampled, sampledAt, true, { retain: true, report: true }) as BridgeMirrorOutcome;
+    expect(outcome).toMatchObject({ elided: 3 });
+    // The same source sample again 5 s later. Had it been written at 1 s, that file would keep its 1 s
+    // observation (same source clocks), so the lease would lapse 16 s after the install, not 21 s.
+    f.advance(5_000);
+    outcome = await f.side.mirror(sampled, f.now(), true, { report: true }) as BridgeMirrorOutcome;
+    for (const id of f.ids) {
+      const lease = readHostLeaseCurrent(f.dir, id)!;
+      expect(lease.mirror!.observedAt).toBe(sampledAt);
+      expect(lease.expiresAt).toBe(installedAt + 16_000);
+      expect(f.status(id, installedAt + 15_999)).toBe("live");
+      expect(f.status(id, installedAt + 16_000)).toBe("bridge-stale");
+    }
+  });
+
+  it("never elides a renewal whose token came from the held row, not from the input", async () => {
+    const f = fixture(backend, 3);
+    await f.pass();
+    f.advance(1_000);
+    // Tokenless direct input for held roots: the plan keeps the held incarnation, never the input's.
+    for (const id of f.ids) f.tokens.set(id, undefined as unknown as string);
+    let outcome: BridgeMirrorOutcome | undefined;
+    expect(await f.leaseRenames(async () => { outcome = await f.pass({ retain: true }); })).toBe(3);
+    expect(outcome).toMatchObject({ retained: false, elided: 0 });
+    expect(f.ids.map(id => readHostLeaseCurrent(f.dir, id)?.incarnationToken)).toEqual(["token-1", "token-1", "token-1"]);
+  });
+
+  it("reads no lease file inside the state transaction's prepare (ordering data is read before it)", async () => {
+    const f = fixture(backend, 6);
+    await f.pass();
+    f.advance(1_000);
+    // One changed row and five unchanged ones: the row commits, the five renew as the batch's tail.
+    f.tokens.set(f.ids[0]!, "token-2");
+    const leaseDir = path.join(f.dir, "host-leases");
+    let inPrepare = false;
+    const reads: string[] = [];
+    const writeBatch = f.store.writeBatch.bind(f.store);
+    vi.spyOn(f.store, "writeBatch").mockImplementation(input => writeBatch({ ...input, ...(input.prepare ? {
+      prepare: (...args: Parameters<NonNullable<typeof input.prepare>>) => {
+        inPrepare = true;
+        try { return input.prepare!(...args); } finally { inPrepare = false; }
+      } } : {}) }));
+    const realStat = fs.statSync.bind(fs);
+    vi.spyOn(fs, "statSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (inPrepare && path.dirname(String(target)) === leaseDir && String(target).endsWith(".json")) reads.push(String(target));
+      return realStat(target, options);
+    }) as typeof fs.statSync);
+    expect(await f.leaseRenames(() => f.pass())).toBe(6);
+    expect(f.store.writeBatch).toHaveBeenCalled();
+    // The file backend plans inside its prepare (no revision view) and that plan reads each lease once, as
+    // on the base revision (6 there too). Renewal ordering adds no read: it had added one scan (12 in all).
+    expect(reads).toHaveLength(backend === "sqlite" ? 0 : f.ids.length);
+  });
 });
 
 describe("slow mirror pass on the agent's one thread", () => {
@@ -164,10 +250,12 @@ describe("slow mirror pass on the agent's one thread", () => {
   }, 30_000);
   afterAll(() => { if (bundle) fs.rmSync(bundle, { recursive: true, force: true }); });
 
-  it.each(backends)("serves the read-only lease sample while a slow %s mirror pass is still writing", async backend => {
+  // `release` also delays each lock release's unlink and rmdir: a custody sweep's gates unwind one by one.
+  it.each(backends.flatMap(backend => [[backend, "rename"], [backend, "release"]] as const))(
+    "serves the read-only lease sample while a slow %s mirror pass is still writing (slow %s)", async (backend, mode) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `bridge-slow-pass-agent-${backend}-`));
     closers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const { stdout } = await run(process.execPath, [path.join(bundle, "agent.js"), dir, backend, "48", "25"], { timeout: 80_000 });
+    const { stdout } = await run(process.execPath, [path.join(bundle, "agent.js"), dir, backend, "48", "25", mode], { timeout: 80_000 });
     const result = JSON.parse(stdout.trim().split("\n").at(-1)!) as { mirrorOk: boolean; sampleOk: boolean; mirrorMs: number;
       sampleMs: number; sampleBeforeMirrorMs: number; turns: number; maxNoTurnMs: number };
     console.log("slow-pass ingress", JSON.stringify(result));
@@ -194,8 +282,11 @@ describe("the hub's recheck after a retained renewal", () => {
     await store.put({ key: key("topology/hosts/"), identity, value: { format: 1, id, rootId: id, identity, startedAt: now,
       incarnationToken: `tok-${name}`, updatedAt: now, expiresAt: now + 60_000 } });
   };
+  const rootId = (name: string) => `session:${name}-00000000`;
+  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-  it("runs the next pass within 5 s of a pass whose ACK retained a lease, with nothing else due", async () => {
+  /** A hub (in-process run loop, notification mode) and an agent over a real RemoteBridgeSide stream. */
+  const link = async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-retained-recheck-"));
     const hub = new MeshStore(path.join(dir, "hub"), 64 * 1024, 100);
     const spoke = new MeshStore(path.join(dir, "spoke"), 64 * 1024, 100);
@@ -206,14 +297,21 @@ describe("the hub's recheck after a retained renewal", () => {
     const serving = serveBridgeAgent(new StoreBridgeSide(spoke, "hub"), input, output);
     const remote = new RemoteBridgeSide(output, input);
     const lines: Array<{ at: number; message: string }> = [];
+    const logs: string[] = [];
     const bridge = new MeshBridge({ localName: "hub", remoteName: "spoke", local: new StoreBridgeSide(hub, "spoke"), remote,
-      cursorPath: path.join(dir, "cursor.json"), debug: message => lines.push({ at: Date.now(), message }) });
+      cursorPath: path.join(dir, "cursor.json"), debug: message => lines.push({ at: Date.now(), message }), log: message => logs.push(message) });
     let failure: unknown;
     const running = bridge.run().catch(error => { failure = error; });
-    closers.push(async () => {
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
       await bridge.stop();
       await running;
       remote.close(); input.end(); await serving; output.end();
+    };
+    closers.push(async () => {
+      await stop();
       hub.closeState(); spoke.closeState();
       fs.rmSync(dir, { recursive: true, force: true });
     });
@@ -221,27 +319,77 @@ describe("the hub's recheck after a retained renewal", () => {
       for (const deadline = Date.now() + ms; !probe();) {
         if (failure) throw failure;
         if (Date.now() > deadline) throw new Error(`Timed out awaiting ${what}`);
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await sleep(20);
       }
     };
     const starts = () => lines.filter(line => line.message.startsWith("presence stage op=full-start")).map(line => line.at);
+    const acks = () => lines.filter(line => line.message.includes(" op=mirror-ack "));
     await waitFor("the installing pass", () => lines.some(line => line.message.startsWith("presence sync: settled")));
-    await new Promise(resolve => setTimeout(resolve, 1_000));
-    // A membership change ~1 s later: the hub's other roots renew by ~1 s each, so the agent elides them.
-    await native(hub, "hub-d");
-    await waitFor("a retained ACK", () => lines.some(line => / op=mirror-ack .*retained=true/.test(line.message)));
-    const retainedAt = lines.find(line => / op=mirror-ack .*retained=true/.test(line.message))!.at;
-    const retainedPassStart = starts().filter(at => at <= retainedAt).at(-1)!;
-    await waitFor("the recheck pass", () => starts().some(at => at > retainedAt && at - retainedPassStart > 1_000), 9_000);
-    const recheck = starts().find(at => at > retainedAt && at - retainedPassStart > 1_000)!;
-    console.log("retained recheck", JSON.stringify({ afterRetainedPassStartMs: recheck - retainedPassStart }));
-    // By the request's start + 5 s (timer slack only), never the ~14 s the 60 s leases alone would give.
-    expect(recheck - retainedPassStart).toBeLessThanOrEqual(5_500);
-    // The recheck renewed the elided leases: every hub root is still live on the spoke.
-    for (const name of ["hub-a", "hub-b", "hub-c"]) {
-      const lease = readHostLeaseCurrent(spoke.root, `session:${name}-00000000`)!;
+    return { hub, spoke, lines, logs, starts, acks, waitFor, stop, failure: () => failure };
+  };
+  /** A link whose agent has just retained (elided) the hub's roots: the hub changed ~1 s after the install. */
+  const retainedLink = async () => {
+    const l = await link();
+    await sleep(1_000);
+    await native(l.hub, "hub-d");
+    await l.waitFor("a retained ACK", () => l.acks().some(line => line.message.includes("retained=true")));
+    const retainedAt = l.acks().find(line => line.message.includes("retained=true"))!.at;
+    const retainedPassStart = l.starts().filter(at => at <= retainedAt).at(-1)!;
+    return { ...l, retainedAt, retainedPassStart };
+  };
+
+  it("renews the elided leases within 5 s of the first retained pass, and a second retained pass never delays it", async () => {
+    const l = await retainedLink();
+    // A second early trigger, while the first recheck is pending: that pass also retains (the hub roots were
+    // last written at the install, under 2.5 s earlier), and must not move the recheck later.
+    await native(l.hub, "hub-e");
+    await l.waitFor("a second retained ACK", () => l.acks().filter(line => line.message.includes("retained=true")).length >= 2);
+    expect(l.acks().filter(line => line.message.includes("retained=true"))[1]!.at - l.retainedPassStart).toBeLessThan(2_500);
+    const elided = ["hub-a", "hub-b", "hub-c"].map(name => readHostLeaseCurrent(l.spoke.root, rootId(name))!.mirror!.observedAt);
+    const recheckStart = () => l.starts().find(at => at - l.retainedPassStart >= 4_000);
+    await l.waitFor("the recheck pass", () => recheckStart() !== undefined, 9_000);
+    const recheck = recheckStart()!;
+    // Await the recheck's own ACK: the renewal must be on the spoke's disk, not merely still live.
+    await l.waitFor("the recheck ACK", () => l.acks().some(line => line.at >= recheck));
+    console.log("retained recheck", JSON.stringify({ afterRetainedPassStartMs: recheck - l.retainedPassStart }));
+    // By the first retained request's start + 5 s (timer slack only), never the ~14 s the 60 s leases alone would give.
+    expect(recheck - l.retainedPassStart).toBeLessThanOrEqual(5_500);
+    for (const [index, name] of ["hub-a", "hub-b", "hub-c"].entries()) {
+      const lease = readHostLeaseCurrent(l.spoke.root, rootId(name))!;
+      expect(lease.mirror!.observedAt).toBeGreaterThan(elided[index]!);
+      expect(lease.mirror!.observedAt).toBeGreaterThanOrEqual(recheck);
       expect(mirroredOwnerRoutingStatus({ ...lease, remoteHost: "hub" })).toBe("live");
     }
-    expect(failure).toBeUndefined();
+    expect(l.failure()).toBeUndefined();
+  }, 30_000);
+
+  it("never elides the hub's own inbound renewals: each pass writes the sample its membership deadlines use", async () => {
+    const l = await retainedLink();
+    // The retained pass also installed the spoke's roots on the hub, about 1 s after the install pass.
+    for (const name of ["spoke-a", "spoke-b"]) {
+      expect(readHostLeaseCurrent(l.hub.root, rootId(name))!.mirror!.observedAt).toBeGreaterThanOrEqual(l.retainedPassStart);
+    }
+    expect(l.failure()).toBeUndefined();
+    await l.stop();
+    // The hub's line counts no elision of its own; the remote's elisions show as retained ACKs.
+    expect(l.logs.find(line => line.startsWith("bridge presence-pass v1"))).toMatch(
+      / installMaxMs=\d+ ingressOffered=\d+ renewed=\d+ skippedExpired=\d+ retained=[1-9]\d* failed=0$/);
+  }, 30_000);
+
+  it("does not spin when only partial passes follow a retained ACK", async () => {
+    const l = await retainedLink();
+    // A malformed participant row on the hub: every later pass is partial (it can neither elide nor retain).
+    const identity = { id: rootId("hub-a"), name: "main", kind: "main" as const, sessionId: "hub-a" };
+    await l.hub.put({ key: `topology/participants/${createHash("sha256").update("malformed").digest("hex")}`, identity,
+      value: { format: 1, id: "malformed" } });
+    await l.waitFor("a partial pass", () => l.lines.some(line => line.message.includes("partial=true")));
+    // Past the retained recheck: count the passes started over the next 2 s.
+    await sleep(Math.max(0, l.retainedPassStart + 6_000 - Date.now()));
+    const from = Date.now();
+    await sleep(2_000);
+    const passes = l.starts().filter(at => at >= from).length;
+    console.log("partial passes after an overdue recheck", JSON.stringify({ passesIn2s: passes }));
+    expect(passes).toBeLessThanOrEqual(2);
+    expect(l.failure()).toBeUndefined();
   }, 30_000);
 });

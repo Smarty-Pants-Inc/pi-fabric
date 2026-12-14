@@ -338,12 +338,15 @@ const participantFileDirectoryCustody = <T>(mesh: ParticipantFileMesh,
       }
     }
     const files = names.filter(name => relevantFiles === undefined || relevantFiles.has(name)).map(name => path.join(directory, name));
-    // As the lease sweep: synchronous lock-directory work per file; `yieldTurns` yields by elapsed time.
+    // As the lease sweep: synchronous lock-directory work per file, on acquisition and on release;
+    // `yieldTurns` yields by elapsed time between acquisitions and between releases.
     const turns = options.yieldTurns ? createTurnBudget() : undefined;
     const acquire = (index: number): Promise<T> => index === files.length
       ? Promise.resolve().then(operation)
-      : withKeyLock(mesh, files[index]!, turns ? async () => { await turns.yield(); return acquire(index + 1); }
-        : () => acquire(index + 1));
+      : withKeyLock(mesh, files[index]!, turns ? async () => {
+        await turns.yield();
+        try { return await acquire(index + 1); } finally { await turns.yield(); }
+      } : () => acquire(index + 1));
     return acquire(0);
   });
 

@@ -14,7 +14,8 @@ import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { MeshStore, type MeshEvent, type MeshIdentity } from "../src/mesh/store.js";
 
-// Real queued-item envelopes from fleet run records (smarty-dev#1579 item 4).
+// Synthetic envelopes shaped like queued items from fleet run records.
+// Every value except the fields the filter reads is synthetic; never regenerate from recorded data.
 const fixture = JSON.parse(fs.readFileSync(path.resolve("tests/fixtures/activation-filter-envelopes.json"), "utf8")) as {
   holdLabel: Record<string, unknown>;
   envelopes: Record<string, { source: string; payload: Record<string, any> }>;
@@ -39,7 +40,7 @@ const skip = (filter: FabricActorActivationFilter, item: { source: string; paylo
 
 const BOTH: FabricActorActivationFilter = ["hold", "never-message-events"];
 
-describe("activation filter rules on real envelopes", () => {
+describe("activation filter rules on recorded-shape envelopes", () => {
   it("keeps absent filter telemetry absent after a current-host reload for rollback", async () => {
     const first = setup();
     const actor = await first.actors.create({ name: "untouched", instructions: "x", topics: ["github.demo"] });
@@ -248,7 +249,7 @@ const runTasks = (root: string, actorId: string) =>
     .filter((file) => fs.existsSync(file))
     .map((file) => ({ file, mtime: fs.statSync(file).mtimeMs, text: fs.readFileSync(file, "utf8") }))
     .sort((a, b) => a.mtime - b.mtime).map((task) => task.text);
-// Publish a real envelope's event on a test topic (a real run record's topic is per repository).
+// Publish an envelope's event on a test topic (a run record's topic is per repository).
 const publish = (mesh: MeshStore, item: { payload: Record<string, any> }, topic = item.payload.topic) =>
   mesh.publish({ topic, kind: item.payload.kind, from, ...(item.payload.text ? { text: item.payload.text } : {}), data: item.payload.data });
 const filtered = (actors: ActorManager, id: string) =>

@@ -47,7 +47,10 @@ type Stamp = { at: number; stage: string };
 const evidenceDir = process.env.FABRIC_INGRESS_EVIDENCE;
 const count = (stages: Stamp[], pattern: RegExp, after = 0, before = Infinity) =>
   stages.filter(({ stage, at }) => at >= after && at <= before && pattern.test(stage)).length;
-const measureArm = async (arm: "control" | "mirror" | "traffic") => {
+// `churn` and `partial` hold the outbound mirror ACK as `mirror` does. Under `churn` the hub's own membership changes
+// every second and a root joins the spoke; under `partial` every hub pass is partial. Neither may stop ingress renewal.
+type Arm = "control" | "mirror" | "traffic" | "churn" | "partial";
+const measureArm = async (arm: Arm) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ingress-${arm}-`));
   const hub = path.join(dir, "hub"), spoke = path.join(dir, "spoke");
   const children: Array<{ child: ChildProcess; done: Promise<void> }> = [];
@@ -127,6 +130,13 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
     const idleSamples = count(stages, /^hub:send:(presence|ingressLeases):/, idleAt);
     evidence({ idleSamples, idleMs: Date.now() - idleAt });
     expect(idleSamples).toBe(0);
+    if (arm === "partial") {
+      touch("make-partial");
+      const partialAt = (await until("partial hub row", () => found("writer-seed:partial-row"))).at;
+      // Let the pass that row starts finish unheld, so the gate below holds a later one.
+      await until("a partial pass's mirror ACK", () => stages.some(row => row.at >= partialAt &&
+        row.stage.startsWith("hub:send:mirror:") && found(`hub:reply:${row.stage.split(":").at(-1)}`)));
+    }
     touch(`arm-${gate}`);
     if (arm === "traffic") touch("publish-out");
     touch("start-beats");
@@ -137,6 +147,7 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
     });
     const heldAt = mark("driver:hold-start");
     expect(initial).toHaveLength(ownerIds.length);
+    if (arm === "churn") touch("start-churn");
     if (arm === "control") touch("release");
     // This inbound command should arrive once, even while either outbound RPC is parked.
     touch("publish-in");
@@ -160,6 +171,7 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
     }
     const endHold = mark("driver:hold-end");
     const atRelease = reads(hub);
+    const lateAtRelease = readHostLease(hub, "session:ingress-spoke-late");
     const native = reads(spoke);
     const beats = fs.readFileSync(path.join(dir, "writer.jsonl"), "utf8").trim().split("\n")
       .map(line => JSON.parse(line) as { at: number; writtenAt: number; owners: number });
@@ -201,7 +213,13 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
     expect(report.beforeDeadline).toBe(ownerIds.length);
     expect(report.freshAtEnd).toBe(ownerIds.length);
     expect(report.lapsed).toBe(0);
-    if (arm === "mirror") {
+    if (arm === "churn") {
+      // Installed during the hold from the ingress sample itself, and still live at its end.
+      expect(found("writer-seed:late-root")).toBeDefined();
+      expect(lateAtRelease?.mirror?.remoteHost).toBe("spoke");
+      expect(lateAtRelease!.expiresAt).toBeGreaterThan(endHold);
+    }
+    if (arm !== "control" && arm !== "traffic") {
       expect(report.fullSamples).toBe(0);
       expect(report.ingressSamples).toBeGreaterThan(0);
       expect(report.inboundEventsDuringHold).toBe(1);
@@ -226,6 +244,6 @@ const measureArm = async (arm: "control" | "mirror" | "traffic") => {
   }
 };
 
-it.concurrent.each(["control", "traffic", "mirror"] as const)(
+it.concurrent.each(["control", "traffic", "mirror", "churn", "partial"] as const)(
   "keeps all established ingress leases live through the %s arm", measureArm, 75_000,
 );

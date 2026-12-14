@@ -92,7 +92,7 @@ and `time["<version>"]` in the packument.
 
 `LAWS.bend`, `proofs/resource-spec.bend`, `proofs/state-spec.bend`,
 `proofs/provider-spec.bend`, `proofs/authority-spec.bend`, and
-`proofs/lifecycle-spec.bend` and `proofs/storage-spec.bend` require independent specification review; never weaken
+`proofs/lifecycle-spec.bend` and `proofs/storage-spec.bend` get an independent specification review after landing; never weaken
 a law to make an implementation pass. `PROOF.bend` proves the executable source of
 the registered kernel entry points. After changing these sources, the ABI, or the generation
 bridge, run `bun run proof:generate`, `bun run proof:check`, and the targeted

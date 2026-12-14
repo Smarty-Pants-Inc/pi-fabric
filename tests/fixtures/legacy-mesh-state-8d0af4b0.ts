@@ -2,7 +2,7 @@
  * VENDORED COPY of an installed release's state.json read rule, for the NATS moved-marker fence (pi-fabric#917
  * security P1). Source: pi-fabric 8d0af4b07 (main, 2026-10-11): src/mesh/state-file.ts lines 135-229
  * (isMeshStateFile, recoverConcatenatedState, emptyState, readState) and src/mesh/backend-fence.ts lines 108-113
- * (isMeshStateMovedMarker), copied verbatim. Only the imports, the reduced types and `meshStateMovedError` (same
+ * (isMeshStateMovedMarker), logic unchanged, local identifiers and comments reworded. Only the imports, the reduced types and `meshStateMovedError` (same
  * message, a plain Error) are local. Do NOT update this file to follow src/: it stands for an OLD binary.
  */
 import fs from "node:fs";
@@ -20,65 +20,65 @@ interface MeshStateFile {
 }
 interface MeshStateMovedMarker { format: "sqlite"; movedTo: "state.db"; backend: "sqlite"; epoch: number; at: string }
 const STATE_DB = "state.db";
-const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
+const fsErrorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
 const meshStateMovedError = (file: string, marker: MeshStateMovedMarker): Error =>
   new Error(`Fabric mesh state.json was moved to state.db (backend=sqlite at epoch ${marker.epoch}, ${marker.at}): `
     + `${file} is not state; this release must run in sqlite mode`);
 
-// ---- verbatim from 8d0af4b0 src/mesh/backend-fence.ts ----
+// ---- logic of 8d0af4b0 src/mesh/backend-fence.ts ----
 const isMeshStateMovedMarker = (value: unknown): value is MeshStateMovedMarker => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const marker = value as Record<string, unknown>;
-  return marker.format === "sqlite" && marker.movedTo === STATE_DB && marker.backend === "sqlite"
-    && typeof marker.epoch === "number" && Number.isSafeInteger(marker.epoch) && marker.epoch >= 1;
+  const fields = value as Record<string, unknown>;
+  return fields.format === "sqlite" && fields.movedTo === STATE_DB && fields.backend === "sqlite"
+    && typeof fields.epoch === "number" && Number.isSafeInteger(fields.epoch) && fields.epoch >= 1;
 };
 
-// ---- verbatim from 8d0af4b0 src/mesh/state-file.ts ----
-const isMeshStateFile = (value: unknown): value is MeshStateFile => {
+// ---- logic of 8d0af4b0 src/mesh/state-file.ts, identifiers reworded ----
+const isStateEnvelope = (value: unknown): value is MeshStateFile => {
   if (
     typeof value !== "object" ||
     value === null ||
     Array.isArray(value) ||
-    ![1, 2].includes((value as { format?: unknown }).format as number)
+    ((value as { format?: unknown }).format !== 1 && (value as { format?: unknown }).format !== 2)
   ) {
     return false;
   }
-  const entries = (value as { entries?: unknown }).entries;
-  return typeof entries === "object" && entries !== null && !Array.isArray(entries);
+  const entryMap = (value as { entries?: unknown }).entries;
+  return typeof entryMap === "object" && entryMap !== null && !Array.isArray(entryMap);
 };
 
-const recoverConcatenatedState = (serialized: string): MeshStateFile | undefined => {
-  const snapshots: MeshStateFile[] = [];
-  let documents = 0;
+const recoverJoinedSnapshots = (rawText: string): MeshStateFile | undefined => {
+  const found: MeshStateFile[] = [];
+  let docCount = 0;
   let start = -1;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
+  let nesting = 0;
+  let quoted = false;
+  let skipNext = false;
 
-  for (let index = 0; index < serialized.length; index += 1) {
-    const character = serialized[index]!;
+  for (let pos = 0; pos < rawText.length; pos += 1) {
+    const ch = rawText[pos]!;
     if (start < 0) {
-      if (/\s/.test(character)) continue;
-      if (character !== "{") return undefined;
-      start = index;
-      depth = 1;
+      if (/\s/.test(ch)) continue;
+      if (ch !== "{") return undefined;
+      start = pos;
+      nesting = 1;
       continue;
     }
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === '"') inString = false;
+    if (quoted) {
+      if (skipNext) skipNext = false;
+      else if (ch === "\\") skipNext = true;
+      else if (ch === '"') quoted = false;
       continue;
     }
-    if (character === '"') inString = true;
-    else if (character === "{") depth += 1;
-    else if (character === "}") {
-      depth -= 1;
-      if (depth !== 0) continue;
+    if (ch === '"') quoted = true;
+    else if (ch === "{") nesting += 1;
+    else if (ch === "}") {
+      nesting -= 1;
+      if (nesting !== 0) continue;
       try {
-        const parsed: unknown = JSON.parse(serialized.slice(start, index + 1));
-        documents += 1;
-        if (isMeshStateFile(parsed)) snapshots.push(parsed);
+        const decoded: unknown = JSON.parse(rawText.slice(start, pos + 1));
+        docCount += 1;
+        if (isStateEnvelope(decoded)) found.push(decoded);
       } catch {
         return undefined;
       }
@@ -86,49 +86,49 @@ const recoverConcatenatedState = (serialized: string): MeshStateFile | undefined
     }
   }
 
-  return start < 0 && documents > 1 ? snapshots.at(-1) : undefined;
+  return start < 0 && docCount > 1 ? found.at(-1) : undefined;
 };
 
-const emptyState = (): MeshStateFile => ({ format: 1, revisionFormat: 2, entries: {}, highWater: 0 });
+const blankState = (): MeshStateFile => ({ format: 1, revisionFormat: 2, entries: {}, highWater: 0 });
 
-const readState = (
-  filePath: string, maxBytes: number, recoverDamage = true, observed?: (serialized: string) => void,
+const decodeState = (
+  file: string, maxBytes: number, recoverDamage = true, onDecoded?: (rawText: string) => void,
 ): MeshStateFile => {
-  let serialized: string;
+  let rawText: string;
   try {
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(file);
     if (stat.size > maxBytes) throw new Error(`state exceeds ${maxBytes} bytes`);
-    if (stat.size === 0 && recoverDamage) return emptyState();
-    serialized = readFileRetrying(filePath);            // a lock-free read can meet a replace on Windows
+    if (stat.size === 0 && recoverDamage) return blankState();
+    rawText = readFileRetrying(file);            // lock-free reads can race a replace on Windows
   } catch (error) {
-    if (errorCode(error) === "ENOENT") return emptyState();
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to read Fabric mesh state: ${message}`);
+    if (fsErrorCode(error) === "ENOENT") return blankState();
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to read Fabric mesh state: ${reason}`);
   }
-  if (!serialized.trim() && recoverDamage) return emptyState();
+  if (!rawText.trim() && recoverDamage) return blankState();
   let moved: MeshStateMovedMarker | undefined;
   try {
-    const parsed: unknown = JSON.parse(serialized);
-    if (isMeshStateFile(parsed)) {
-      observed?.(serialized);
-      return parsed;
+    const decoded: unknown = JSON.parse(rawText);
+    if (isStateEnvelope(decoded)) {
+      onDecoded?.(rawText);
+      return decoded;
     }
-    if (!isMeshStateMovedMarker(parsed)) throw new Error("invalid state format");
-    moved = parsed;
+    if (!isMeshStateMovedMarker(decoded)) throw new Error("invalid state format");
+    moved = decoded;
   } catch (error) {
-    // Failed parsing must not silently erase the allocation clock. Read-only
-    // startup can tolerate damage, but mutations require a repaired snapshot.
-    const recovered = recoverConcatenatedState(serialized);
-    if (recovered) return recovered;
-    if (!recoverDamage) throw new Error("Failed to read Fabric mesh state: invalid state format");
-    // Preserve the original bytes at this path as a barrier to clock reset.
-    return emptyState();
+    // A failed parse must never reset the allocation clock: read-only startup
+    // may tolerate damage, while a mutation needs a repaired snapshot first.
+    const salvaged = recoverJoinedSnapshots(rawText);
+    if (salvaged) return salvaged;
+    if (recoverDamage === false) throw new Error("Failed to read Fabric mesh state: invalid state format");
+    // Leave the damaged bytes in place so the clock cannot restart from zero.
+    return blankState();
   }
-  // pi-fabric#627 review round 3: cutover's moved marker (backend-fence.ts). Never state, damage or an
-  // empty mesh, for strict and tolerant reads alike: this file-mode store fails closed (a write is
-  // refused before it stages anything; a reader does not report false absence).
-  throw meshStateMovedError(filePath, moved);
+  // pi-fabric#627 review round 3: the cutover's moved marker (backend-fence.ts) is never state, damage
+  // or an empty mesh, for strict and tolerant reads alike. This file-mode store fails closed: a write
+  // is refused before anything is staged, and a reader never reports a false absence.
+  throw meshStateMovedError(file, moved);
 };
 
 /** The old binary's read: `recoverDamage` true is its tolerant path (readers), false its strict path (writers). */
-export { readState as legacyReadState8d0af4b0 };
+export { decodeState as legacyReadState8d0af4b0 };

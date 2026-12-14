@@ -712,7 +712,7 @@ describe("file-mode writer fence on the real StateFile commit path (pi-fabric#62
 });
 
 // A LEGACY file-mode writer in a second process: the deployed release's decode/write rule
-// (tests/fixtures/legacy-mesh-state-04930dfd.ts, a verbatim copy at 04930dfd), no backend guard.
+// (tests/fixtures/legacy-mesh-state-04930dfd.ts, the same logic as at 04930dfd), no backend guard.
 const LEGACY_WRITER = `
 import { createJiti } from "jiti";
 import readline from "node:readline";

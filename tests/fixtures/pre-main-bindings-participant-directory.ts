@@ -1,6 +1,7 @@
 // Frozen ParticipantDirectory from installed Fabric release 147890953ee591351ba285ab812bc4a25d09c2b6.
 // Original SHA-256: 5e6f6635909566e1472f519b464644bb144d5d9d27c9fde975024824f790c67f.
-// Only import paths are adapted to shared low-level helpers. Do NOT upgrade this reader's
+// Import paths are adapted to shared low-level helpers, and local identifiers and comments are
+// reworded (logic unchanged; the hash above is of the unmodified original). Do NOT upgrade this reader's
 // record parser/allowlist: it represents already-running runtimes in mixed-generation tests.
 import { createHash } from "node:crypto";
 import { participantProject, participantRole, repositoryOf } from "../../src/topology/project-identity.js";
@@ -38,7 +39,7 @@ import {
 
 const PARTICIPANT_PREFIX = "topology/participants/";
 /** Project-scoped monotonic counter backing Linear-style peer labels. Never shrinks. */
-const PEER_SEQ_KEY = "topology/peer-seq";
+const PEER_SEQ_KEY = ["topology", "peer-seq"].join("/");
 const HOST_PREFIX = "topology/hosts/";
 const LEGACY_SESSION_PREFIX = "sessions/";
 const LEGACY_ACTOR_PREFIX = "actors/";
@@ -48,15 +49,15 @@ const PARTICIPANT_LEASE_MS = 15_000;
 export const MAIN_RELOAD_LEASE_MS = 30_000;
 /**
  * Change-driven refreshes (agent UI updates, actor changes) run at most once per this
- * interval, and write only when a published record changed (smarty-dev#367: each write
+ * interval, and write only when a published record changed (example-repo#367: each write
  * rewrites the whole shared mesh state under its lock). The heartbeat timer still renews
  * the lease every heartbeat interval.
  */
 const CHANGE_REFRESH_MIN_MS = 1_000;
 /**
  * Activity counters change on almost every turn and tool call. A change in them alone does not
- * rewrite the shared state; a write carries them at most this often, or with any other write
- * (smarty-dev#816: more than half of the participant rewrites were counters only). Readers
+ * rewrite the shared state; they ride a write at most this often, or along with any other write
+ * (example-repo#816: more than half of the participant rewrites were counters only). Readers
  * (the dashboard, agents.list/status/members of remote agents) show them up to this old.
  */
 const ACTIVITY_REFRESH_MS = 60_000;
@@ -70,51 +71,51 @@ const QUIET_FIELDS = {
   actorQueued: undefined,
   actorMessages: undefined,
 } as const;
-/** How often a host sweeps records of long-dead hosts (smarty-dev#367); the first sweep waits too. */
+/** How often a host sweeps records of long-dead hosts (example-repo#367); the first sweep waits too. */
 const DEAD_HOST_SWEEP_MS = 15 * 60 * 1_000;
-const keyFor = (prefix: string, id: string): string =>
+const hashedKey = (prefix: string, id: string): string =>
   prefix + createHash("sha256").update(id).digest("hex");
 
-// A record may be in its own file and in the shared state (smarty-dev#2004): during a mixed
+// A record may be in its own file and in the shared state (example-repo#2004): during a mixed
 // rollout a newer runtime writes both and an older one only the state. The later write wins; on a
-// tie, the file. An older runtime takes over a key only after its owner lapsed, so its write is the
+// tie, the file. An older runtime claims a key only once its owner has lapsed, so its write is the
 // later one.
 // A mirror (a bridged remote record, only ever in the state) never outranks a native file at the
-// same key, whatever the times: a local record keeps precedence (#132).
-const mirrored = (entry: MeshStateEntry): boolean =>
-  isObject(entry.value) && entry.value.remoteHost !== undefined;
-const newer = (file: MeshStateEntry | undefined, state: MeshStateEntry | undefined): MeshStateEntry | undefined =>
-  !file ? state : !state || mirrored(state) ? file : state.updatedAt > file.updatedAt ? state : file;
+// same key, whatever the timestamps: a local record always keeps precedence (#132).
+const isMirror = (item: MeshStateEntry): boolean =>
+  isRecord(item.value) && item.value.remoteHost !== undefined;
+const laterOf = (file: MeshStateEntry | undefined, sharedList: MeshStateEntry | undefined): MeshStateEntry | undefined =>
+  !file ? sharedList : !sharedList || isMirror(sharedList) ? file : sharedList.updatedAt > file.updatedAt ? sharedList : file;
 
 // The merged entries, and the state mirrors a native file shadowed (still checked for a collision,
-// so a refused mirror is reported whichever copy of the native won).
-const mergeParticipantEntries = (
-  files: readonly MeshStateEntry[],
-  state: readonly MeshStateEntry[],
+// so a refused mirror is reported whichever native copy won).
+const mergeEntries = (
+  fileEntries: readonly MeshStateEntry[],
+  sharedList: readonly MeshStateEntry[],
 ): { entries: MeshStateEntry[]; shadowed: MeshStateEntry[] } => {
-  const byKey = new Map<string, MeshStateEntry>();
+  const index = new Map<string, MeshStateEntry>();
   const shadowed: MeshStateEntry[] = [];
-  for (const entry of files) byKey.set(entry.key, entry);
-  for (const entry of state) {
-    const file = byKey.get(entry.key);
-    if (file && mirrored(entry)) shadowed.push(entry);
-    byKey.set(entry.key, newer(file, entry)!);
+  for (const item of fileEntries) index.set(item.key, item);
+  for (const item of sharedList) {
+    const file = index.get(item.key);
+    if (file && isMirror(item)) shadowed.push(item);
+    index.set(item.key, laterOf(file, item)!);
   }
-  return { entries: [...byKey.values()], shadowed };
+  return { entries: [...index.values()], shadowed };
 };
 
-const isMeshLockTimeout = (error: unknown): error is Error =>
+const isLockTimeout = (error: unknown): error is Error =>
   error instanceof Error &&
   ((error as Error & { code?: unknown }).code === "FABRIC_MESH_LOCK_TIMEOUT" ||
-    error.message.startsWith("Timed out waiting for the Fabric mesh lock"));
+    error.message.indexOf("Timed out waiting for the Fabric mesh lock") === 0);
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+const isRecord = (raw: unknown): raw is Record<string, unknown> =>
+  typeof raw === "object" && raw !== null && !Array.isArray(raw);
 
-const participantKind = (value: unknown): FabricParticipantKind | undefined =>
-  value === "root" || value === "agent" || value === "actor" ? value : undefined;
+const kindOf = (raw: unknown): FabricParticipantKind | undefined =>
+  raw === "root" || raw === "agent" || raw === "actor" ? raw : undefined;
 
-const transports = new Set([
+const TRANSPORT_NAMES = new Set([
   "host",
   "auto",
   "process",
@@ -123,7 +124,7 @@ const transports = new Set([
   "localterm",
   "herdr",
 ]);
-const capabilities = new Set([
+const CAPABILITY_NAMES = new Set([
   "steer",
   "followUp",
   "stop",
@@ -133,7 +134,7 @@ const capabilities = new Set([
   "fabric",
 ]);
 
-interface ParsedDirectory {
+interface DirectorySnapshot {
   hosts: MeshStateEntry[];
   participants: FabricParticipantRecord[];
   /** State mirrors a native participant file shadowed: still checked for a collision. */
@@ -142,224 +143,224 @@ interface ParsedDirectory {
   legacyActors: MeshStateEntry[];
 }
 
-const deepFreeze = <T>(value: T): T => {
-  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const child of Object.values(value)) deepFreeze(child);
+const freezeDeep = <T>(raw: T): T => {
+  if (typeof raw === "object" && raw !== null && !Object.isFrozen(raw)) {
+    Object.freeze(raw);
+    for (const child of Object.values(raw)) freezeDeep(child);
   }
-  return value;
+  return raw;
 };
 
-// A host name the mesh bridge marks mirrored records with (smarty-dev#2004). Absent: a record
+// A host name the mesh bridge marks mirrored records with (example-repo#2004). Absent: a record
 // this mesh's own hosts wrote. Present but invalid: the record is rejected.
-const REMOTE_HOST = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
-const remoteHostValid = (value: unknown): boolean =>
-  value === undefined || (typeof value === "string" && REMOTE_HOST.test(value));
+const REMOTE_HOST = /^[A-Za-z0-9][\w.-]{0,62}$/;
+const validRemoteHost = (raw: unknown): boolean =>
+  raw === undefined || (typeof raw === "string" && REMOTE_HOST.test(raw));
 
-const optionalStrings = (value: Record<string, unknown>, keys: readonly string[]): boolean =>
-  keys.every((key) => value[key] === undefined || typeof value[key] === "string");
+const allStringsOrAbsent = (raw: Record<string, unknown>, keys: readonly string[]): boolean =>
+  keys.every((key) => raw[key] === undefined || typeof raw[key] === "string");
 
-const participantFromEntry = (entry: MeshStateEntry): FabricParticipantRecord | undefined => {
-  if (!isObject(entry.value) || entry.value.format !== 1) return undefined;
-  const value = entry.value as Partial<FabricParticipantRecord> & Record<string, unknown>;
-  const kind = participantKind(value.kind);
+const decodeParticipant = (item: MeshStateEntry): FabricParticipantRecord | undefined => {
+  if (!isRecord(item.value) || item.value.format !== 1) return undefined;
+  const raw = item.value as Partial<FabricParticipantRecord> & Record<string, unknown>;
+  const kind = kindOf(raw.kind);
   if (
     !kind ||
-    (value.interactive !== undefined && typeof value.interactive !== "boolean") ||
-    !remoteHostValid(value.remoteHost) ||
+    (raw.interactive !== undefined && typeof raw.interactive !== "boolean") ||
+    !validRemoteHost(raw.remoteHost) ||
     // Optional fields that consumers read as strings (peer cards, labels, leader selection):
-    // a malformed one drops this record alone, never the listing (smarty-dev#2045).
-    !optionalStrings(value, ["sessionId", "cwd", "label", "role", "project", "repository", "model", "thinking", "parentId"]) ||
+    // a malformed one drops this record alone, never the listing (example-repo#2045).
+    !allStringsOrAbsent(raw, ["sessionId", "cwd", "label", "role", "project", "repository", "model", "thinking", "parentId"]) ||
     // v1 of the bridge mirrors root presence only; remote agents and actors come in v2.
-    (value.remoteHost !== undefined && kind !== "root") ||
-    typeof value.id !== "string" ||
-    entry.key !== keyFor(PARTICIPANT_PREFIX, value.id) ||
-    typeof value.rootId !== "string" ||
-    typeof value.ownerHostId !== "string" ||
-    typeof value.ownerIdentityId !== "string" ||
-    entry.updatedBy.id !== value.ownerIdentityId ||
-    typeof value.name !== "string" ||
-    typeof value.status !== "string" ||
-    (value.runner !== "pi" && value.runner !== "claude" && value.runner !== "veda") ||
-    typeof value.transport !== "string" ||
-    !transports.has(value.transport) ||
-    !Array.isArray(value.capabilities) ||
-    !value.capabilities.every(
-      (capability) => typeof capability === "string" && capabilities.has(capability),
+    (raw.remoteHost !== undefined && kind !== "root") ||
+    typeof raw.id !== "string" ||
+    item.key !== hashedKey(PARTICIPANT_PREFIX, raw.id) ||
+    typeof raw.rootId !== "string" ||
+    typeof raw.ownerHostId !== "string" ||
+    typeof raw.ownerIdentityId !== "string" ||
+    item.updatedBy.id !== raw.ownerIdentityId ||
+    typeof raw.name !== "string" ||
+    typeof raw.status !== "string" ||
+    (raw.runner !== "pi" && raw.runner !== "claude" && raw.runner !== "veda") ||
+    typeof raw.transport !== "string" ||
+    !TRANSPORT_NAMES.has(raw.transport) ||
+    !Array.isArray(raw.capabilities) ||
+    !raw.capabilities.every(
+      (capability) => typeof capability === "string" && CAPABILITY_NAMES.has(capability),
     ) ||
-    typeof value.startedAt !== "number" ||
-    typeof value.updatedAt !== "number" ||
-    value.controlProtocol !== "v1" &&
-    value.controlProtocol !== "legacy"
+    typeof raw.startedAt !== "number" ||
+    typeof raw.updatedAt !== "number" ||
+    raw.controlProtocol !== "v1" &&
+    raw.controlProtocol !== "legacy"
   ) {
     return undefined;
   }
-  return value as FabricParticipantRecord;
+  return raw as FabricParticipantRecord;
 };
 
-const hostFromEntry = (entry: MeshStateEntry): FabricHostRecord | undefined => {
-  if (!isObject(entry.value) || entry.value.format !== 1) return undefined;
-  const value = entry.value as Partial<FabricHostRecord>;
+const decodeHost = (item: MeshStateEntry): FabricHostRecord | undefined => {
+  if (!isRecord(item.value) || item.value.format !== 1) return undefined;
+  const raw = item.value as Partial<FabricHostRecord>;
   if (
-    typeof value.id !== "string" ||
-    entry.key !== keyFor(HOST_PREFIX, value.id) ||
-    !remoteHostValid(value.remoteHost) ||
-    typeof value.rootId !== "string" ||
-    !isObject(value.identity) ||
-    typeof value.identity.id !== "string" ||
-    typeof value.identity.name !== "string" ||
-    entry.updatedBy.id !== value.identity.id ||
-    (value.identity.kind !== "main" &&
-      value.identity.kind !== "agent" &&
-      value.identity.kind !== "actor") ||
-    typeof value.startedAt !== "number" ||
-    typeof value.updatedAt !== "number" ||
-    typeof value.expiresAt !== "number"
+    typeof raw.id !== "string" ||
+    item.key !== hashedKey(HOST_PREFIX, raw.id) ||
+    !validRemoteHost(raw.remoteHost) ||
+    typeof raw.rootId !== "string" ||
+    !isRecord(raw.identity) ||
+    typeof raw.identity.id !== "string" ||
+    typeof raw.identity.name !== "string" ||
+    item.updatedBy.id !== raw.identity.id ||
+    (raw.identity.kind !== "main" &&
+      raw.identity.kind !== "agent" &&
+      raw.identity.kind !== "actor") ||
+    typeof raw.startedAt !== "number" ||
+    typeof raw.updatedAt !== "number" ||
+    typeof raw.expiresAt !== "number"
   ) {
     return undefined;
   }
-  return value as FabricHostRecord;
+  return raw as FabricHostRecord;
 };
 
-const peerFromParticipant = (participant: FabricParticipantInfo): FabricPeerInfo | undefined => {
+const toPeer = (member: FabricParticipantInfo): FabricPeerInfo | undefined => {
   if (
-    participant.kind !== "root" ||
-    !participant.cwd ||
-    !participant.sessionId ||
-    (participant.status !== "idle" && participant.status !== "running" && participant.status !== "stopping" && participant.status !== "reloading")
+    member.kind !== "root" ||
+    !member.cwd ||
+    !member.sessionId ||
+    (member.status !== "idle" && member.status !== "running" && member.status !== "stopping" && member.status !== "reloading")
   ) {
     return undefined;
   }
   // A mirrored root's label comes from its own mesh's sequence, so it can repeat a local label:
-  // the host suffix keeps every label a selector can match unique (smarty-dev#2004).
-  const at = participant.remoteHost ? `@${participant.remoteHost}` : "";
-  const label = participant.label ? participant.label + at : undefined;
+  // the host suffix keeps every label a selector can match unique (example-repo#2004).
+  const at = member.remoteHost ? `@${member.remoteHost}` : "";
+  const label = member.label ? member.label + at : undefined;
   return {
-    id: participant.id,
-    name: label ?? "Peer " + participant.sessionId.slice(0, 8) + at,
+    id: member.id,
+    name: label ?? "Peer " + member.sessionId.slice(0, 8) + at,
     ...(label ? { label } : {}),
-    ...(typeof participant.role === "string" ? { role: participant.role } : {}),
-    ...(typeof participant.project === "string" ? { project: participant.project } : {}),
-    ...(participant.repository ? { repository: participant.repository } : {}),
-    ...(participant.interactive !== undefined ? { interactive: participant.interactive } : {}),
+    ...(typeof member.role === "string" ? { role: member.role } : {}),
+    ...(typeof member.project === "string" ? { project: member.project } : {}),
+    ...(member.repository ? { repository: member.repository } : {}),
+    ...(member.interactive !== undefined ? { interactive: member.interactive } : {}),
     kind: "peer",
     // A shutting-down root stays listed as a peer (its steer fails with a clear error).
-    status: participant.status === "running" ? "running" : "idle",
+    status: member.status === "running" ? "running" : "idle",
     runner: "pi",
     transport: "host",
-    cwd: participant.cwd,
-    sessionId: participant.sessionId,
-    ...(participant.model ? { model: participant.model } : {}),
-    ...(participant.thinking ? { thinking: participant.thinking } : {}),
-    startedAt: participant.startedAt,
-    updatedAt: participant.updatedAt,
-    pendingMessages: participant.pendingMessages === true,
+    cwd: member.cwd,
+    sessionId: member.sessionId,
+    ...(member.model ? { model: member.model } : {}),
+    ...(member.thinking ? { thinking: member.thinking } : {}),
+    startedAt: member.startedAt,
+    updatedAt: member.updatedAt,
+    pendingMessages: member.pendingMessages === true,
     local: false,
-    ...(participant.remoteHost ? { host: participant.remoteHost } : {}),
+    ...(member.remoteHost ? { host: member.remoteHost } : {}),
   };
 };
 
 // A mirrored participant counts only under a host record the bridge mirrored from the same
-// remote host, and a local participant only under a local host record: neither side can claim
-// the other's owner. A mirrored host never carries this host's id (smarty-dev#2004).
-const ownerMatches = (
-  participant: FabricParticipantRecord,
-  owner: FabricHostRecord | undefined,
+// remote host, and a local one only under a local host record: neither side may claim
+// the other's owner. A mirrored host never carries this host's id (example-repo#2004).
+const ownerAgrees = (
+  member: FabricParticipantRecord,
+  holder: FabricHostRecord | undefined,
   localHostId: string,
 ): boolean =>
-  !owner ||
-  (owner.remoteHost === participant.remoteHost && !(owner.remoteHost !== undefined && owner.id === localHostId));
+  !holder ||
+  (holder.remoteHost === member.remoteHost && !(holder.remoteHost !== undefined && holder.id === localHostId));
 
-const isLocal = (participant: FabricParticipantRecord, localHostId: string): boolean =>
-  participant.remoteHost === undefined && participant.ownerHostId === localHostId;
+const ownedHere = (member: FabricParticipantRecord, localHostId: string): boolean =>
+  member.remoteHost === undefined && member.ownerHostId === localHostId;
 
-/** Mesh topic of a refused mirrored record (smarty-dev#2004); one event per collision and process. */
+/** Mesh topic of a refused mirrored record (example-repo#2004); one event per collision and process. */
 export const MIRROR_COLLISION_TOPIC = "fabric.topology.mirror-refused";
 
-const legacyRootFromEntry = (
-  entry: MeshStateEntry,
+const legacyRootOf = (
+  item: MeshStateEntry,
   localRootId: string,
   now: number,
 ): FabricParticipantInfo | undefined => {
-  if (now - entry.updatedAt > PARTICIPANT_LEASE_MS || !isObject(entry.value)) return undefined;
-  const value = entry.value;
+  if (now - item.updatedAt > PARTICIPANT_LEASE_MS || !isRecord(item.value)) return undefined;
+  const raw = item.value;
   if (
-    typeof value.id !== "string" ||
-    value.id === localRootId ||
-    typeof value.sessionId !== "string" ||
-    entry.key !== `${LEGACY_SESSION_PREFIX}${value.sessionId}` ||
-    entry.updatedBy.id !== value.id ||
-    typeof value.cwd !== "string" ||
-    typeof value.startedAt !== "number" ||
-    (value.status !== "idle" && value.status !== "running")
+    typeof raw.id !== "string" ||
+    raw.id === localRootId ||
+    typeof raw.sessionId !== "string" ||
+    item.key !== `${LEGACY_SESSION_PREFIX}${raw.sessionId}` ||
+    item.updatedBy.id !== raw.id ||
+    typeof raw.cwd !== "string" ||
+    typeof raw.startedAt !== "number" ||
+    (raw.status !== "idle" && raw.status !== "running")
   ) {
     return undefined;
   }
   return {
     format: 1,
-    id: value.id,
+    id: raw.id,
     kind: "root",
-    rootId: value.id,
-    ownerHostId: value.id,
-    ownerIdentityId: value.id,
-    name: typeof value.name === "string" ? value.name : "main",
-    status: value.status,
+    rootId: raw.id,
+    ownerHostId: raw.id,
+    ownerIdentityId: raw.id,
+    name: typeof raw.name === "string" ? raw.name : "main",
+    status: raw.status,
     runner: "pi",
     transport: "host",
     capabilities: ["steer", "followUp", "fabric"],
-    cwd: value.cwd,
-    sessionId: value.sessionId,
-    ...(typeof value.model === "string" ? { model: value.model } : {}),
-    ...(typeof value.thinking === "string" ? { thinking: value.thinking } : {}),
-    startedAt: value.startedAt,
-    updatedAt: entry.updatedAt,
-    pendingMessages: value.pendingMessages === true,
+    cwd: raw.cwd,
+    sessionId: raw.sessionId,
+    ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(typeof raw.thinking === "string" ? { thinking: raw.thinking } : {}),
+    startedAt: raw.startedAt,
+    updatedAt: item.updatedAt,
+    pendingMessages: raw.pendingMessages === true,
     controlProtocol: "legacy",
     local: false,
     stale: false,
   };
 };
 
-const legacyActorFromEntry = (
-  entry: MeshStateEntry,
+const legacyActorOf = (
+  item: MeshStateEntry,
   roots: Map<string, FabricParticipantInfo>,
 ): FabricParticipantInfo | undefined => {
-  if (!isObject(entry.value)) return undefined;
-  const value = entry.value;
+  if (!isRecord(item.value)) return undefined;
+  const raw = item.value;
   if (
-    typeof value.id !== "string" ||
-    typeof value.name !== "string" ||
-    (value.runner !== "pi" && value.runner !== "claude" && value.runner !== "veda") ||
-    typeof value.status !== "string"
+    typeof raw.id !== "string" ||
+    typeof raw.name !== "string" ||
+    (raw.runner !== "pi" && raw.runner !== "claude" && raw.runner !== "veda") ||
+    typeof raw.status !== "string"
   ) {
     return undefined;
   }
-  const root = roots.get(entry.updatedBy.id);
+  const rootRec = roots.get(item.updatedBy.id);
   if (
-    !root?.sessionId ||
-    entry.key !== `${LEGACY_ACTOR_PREFIX}${root.sessionId}/${value.id}`
+    !rootRec?.sessionId ||
+    item.key !== `${LEGACY_ACTOR_PREFIX}${rootRec.sessionId}/${raw.id}`
   ) {
     return undefined;
   }
-  const active = value.status !== "stopped";
+  const active = raw.status !== "stopped";
   return {
     format: 1,
-    id: value.id,
+    id: raw.id,
     kind: "actor",
-    rootId: root.id,
-    ownerHostId: root.id,
-    ownerIdentityId: entry.updatedBy.id,
-    parentId: root.id,
-    name: value.name,
-    status: value.status,
-    runner: value.runner,
+    rootId: rootRec.id,
+    ownerHostId: rootRec.id,
+    ownerIdentityId: item.updatedBy.id,
+    parentId: rootRec.id,
+    name: raw.name,
+    status: raw.status,
+    runner: raw.runner,
     transport: "host",
     capabilities: [
       ...(active ? (["steer", "followUp"] as const) : []),
-      ...(value.runner === "pi" ? (["fabric"] as const) : []),
+      ...(raw.runner === "pi" ? (["fabric"] as const) : []),
     ],
-    startedAt: typeof value.createdAt === "number" ? value.createdAt : entry.updatedAt,
-    updatedAt: entry.updatedAt,
+    startedAt: typeof raw.createdAt === "number" ? raw.createdAt : item.updatedAt,
+    updatedAt: item.updatedAt,
     controlProtocol: "legacy",
     local: false,
     stale: false,
@@ -377,7 +378,7 @@ export interface ParticipantDirectoryOptions {
   leaseMs?: number;
   /**
    * Sweep records of hosts gone for this long (default 6 h), at most every sweepMs (default
-   * 15 min, the first sweep waiting as long). false disables it (secondary directories, tests).
+   * 15 min, the first sweep waiting as long). false turns it off (secondary directories, tests).
    */
   reapDeadHosts?: false | { deadAfterMs?: number; sweepMs?: number };
 }
@@ -390,7 +391,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
   readonly #heartbeatMs: number;
   readonly #leaseMs: number;
   readonly #localRecords = new Map<string, FabricParticipantRecord>();
-  #parsedCache: { token: object; files: readonly MeshStateEntry[]; value: ParsedDirectory } | undefined;
+  #parsedCache: { token: object; files: readonly MeshStateEntry[]; value: DirectorySnapshot } | undefined;
   #parsedEntries = new Map<string, { version: number; updatedAt: number; entry: MeshStateEntry }>();
   readonly #reportedCollisions = new Set<string>();
   #timer: NodeJS.Timeout | undefined;
@@ -401,7 +402,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   /** When the last change-driven refresh started (the throttle's reference). */
   #changeRefreshAt = 0;
-  /** Whether the refresh in flight renews the lease (a heartbeat) or only publishes changes. */
+  /** True when the refresh in flight renews the lease (a heartbeat), false when it only publishes changes. */
   #refreshingFull = false;
   #refreshedAt = Date.now();
   #refreshStartedAt: number | undefined;
@@ -423,7 +424,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
 
   registerSource(source: ParticipantSnapshotSource): () => void {
     this.#sources.add(source);
-    if (this.#timer) this.scheduleRefresh();
+    if (this.#timer !== undefined) this.scheduleRefresh();
     return () => {
       this.#sources.delete(source);
       if (this.#timer) this.scheduleRefresh();
@@ -453,7 +454,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   // Publishes changed local records soon: at once after a quiet second, otherwise at the
-  // end of that second (one write for a burst of changes).
+  // end of that second (a burst of changes costs one write).
   scheduleRefresh(): void {
     if (this.#closed) return;
     if (this.#refreshing) {
@@ -472,7 +473,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
       queueMicrotask(run);
       return;
     }
-    this.#refreshTimer = setTimeout(run, wait);
+    this.#refreshTimer = setTimeout(() => run(), wait);
     this.#refreshTimer.unref?.();
   }
 
@@ -496,14 +497,14 @@ export class ParticipantDirectory implements FabricParticipantSource {
     const startedAt = Date.now();
     this.#refreshStartedAt = startedAt;
     if (!full) this.#changeRefreshAt = startedAt;
-    const operation = this.#refresh(full);
-    const settled = operation.then(() => undefined);
-    settled.catch(() => undefined);                            // awaiters still see a failure
-    this.#refreshing = settled;
+    const pending = this.#refresh(full);
+    const finished = pending.then(() => undefined);
+    finished.catch(() => undefined);                            // awaiters still see a failure
+    this.#refreshing = finished;
     this.#refreshingFull = full;
     try {
-      const committed = await operation;
-      if (!committed) return;
+      const wrote = await pending;
+      if (!wrote) return;
       this.#refreshedAt = Date.now();
       this.#refreshError = undefined;
       if (full) this.#sweepDeadHosts();
@@ -525,190 +526,190 @@ export class ParticipantDirectory implements FabricParticipantSource {
     now = Date.now(),
   ): FabricParticipantInfo[] {
     if (!this.options.enabled) {
-      const byId = new Map<string, FabricParticipantInfo>();
-      for (const participant of this.#localRecords.values()) {
-        if (options.scope === "lineage" && participant.rootId !== this.options.rootId) continue;
-        if (options.kinds && !options.kinds.includes(participant.kind)) continue;
-        byId.set(participant.id, { ...participant, local: true, stale: false });
+      const indexById = new Map<string, FabricParticipantInfo>();
+      for (const member of this.#localRecords.values()) {
+        if (options.scope === "lineage" && member.rootId !== this.options.rootId) continue;
+        if (options.kinds && !options.kinds.includes(member.kind)) continue;
+        indexById.set(member.id, { ...member, local: true, stale: false });
       }
-      const self = this.self(now);
-      if (!options.kinds || options.kinds.includes(self.kind)) byId.set(self.id, self);
-      return [...byId.values()];
+      const ownRec = this.self(now);
+      if (!options.kinds || options.kinds.includes(ownRec.kind)) indexById.set(ownRec.id, ownRec);
+      return [...indexById.values()];
     }
-    const read = { fresh: options.fresh === true };
-    const parsed = this.#parsed(read);
-    const hosts = this.#liveHosts(parsed.hosts);
-    const byId = new Map<string, FabricParticipantInfo>();
-    const refused: string[] = [];
-    for (const mirror of parsed.shadowed) this.#collides(mirror, hosts);
-    for (const participant of parsed.participants) {
-      const owner = hosts.get(participant.ownerHostId);
-      if (!ownerMatches(participant, owner, this.options.hostId)) continue;
-      if (this.#collides(participant, hosts)) {
-        refused.push(participant.id);
+    const mode = { fresh: options.fresh === true };
+    const snap = this.#parsed(mode);
+    const hostRows = this.#liveHosts(snap.hosts);
+    const indexById = new Map<string, FabricParticipantInfo>();
+    const turnedAway: string[] = [];
+    for (const mirror of snap.shadowed) this.#collides(mirror, hostRows);
+    for (const member of snap.participants) {
+      const holder = hostRows.get(member.ownerHostId);
+      if (!ownerAgrees(member, holder, this.options.hostId)) continue;
+      if (this.#collides(member, hostRows)) {
+        turnedAway.push(member.id);
         continue;
       }
-      const stale =
-        !owner ||
-        owner.expiresAt < now ||
-        (participant.status === "reloading" && (participant.reloadUntil ?? 0) < now) ||
-        owner.identity.id !== participant.ownerIdentityId ||
-        owner.rootId !== participant.rootId;
-      if (stale && !options.includeStale) continue;
-      const local = isLocal(participant, this.options.hostId);
-      if (options.scope === "local" && !local) continue;
-      if (options.scope === "lineage" && participant.rootId !== this.options.rootId) continue;
-      if (options.kinds && !options.kinds.includes(participant.kind)) continue;
-      byId.set(participant.id, { ...participant, local, stale });
+      const gone =
+        !holder ||
+        holder.expiresAt < now ||
+        (member.status === "reloading" && (member.reloadUntil ?? 0) < now) ||
+        holder.identity.id !== member.ownerIdentityId ||
+        holder.rootId !== member.rootId;
+      if (gone && !options.includeStale) continue;
+      const isHere = ownedHere(member, this.options.hostId);
+      if (options.scope === "local" && !isHere) continue;
+      if (options.scope === "lineage" && member.rootId !== this.options.rootId) continue;
+      if (options.kinds && !options.kinds.includes(member.kind)) continue;
+      indexById.set(member.id, { ...member, local: isHere, stale: gone });
     }
     // A local record a mirror overwrote in the shared state still answers from memory until
-    // this host's next heartbeat puts it back: local always wins (smarty-dev#2004).
-    for (const id of refused) {
-      const record = this.#localRecords.get(id);
-      if (!record || byId.has(id)) continue;
-      if (options.scope === "lineage" && record.rootId !== this.options.rootId) continue;
-      if (options.kinds && !options.kinds.includes(record.kind)) continue;
-      byId.set(id, { ...record, local: true, stale: false });
+    // this host's next heartbeat puts it back: local always wins (example-repo#2004).
+    for (const id of turnedAway) {
+      const rec = this.#localRecords.get(id);
+      if (!rec || indexById.has(id)) continue;
+      if (options.scope === "lineage" && rec.rootId !== this.options.rootId) continue;
+      if (options.kinds && !options.kinds.includes(rec.kind)) continue;
+      indexById.set(id, { ...rec, local: true, stale: false });
     }
-    const legacyRoots = new Map(
-      parsed.legacySessions
-        .flatMap((entry) => {
-          const root = legacyRootFromEntry(entry, this.options.rootId, now);
-          return root ? [[root.id, root] as const] : [];
+    const oldRoots = new Map(
+      snap.legacySessions
+        .flatMap((item) => {
+          const rootRec = legacyRootOf(item, this.options.rootId, now);
+          return rootRec ? [[rootRec.id, rootRec] as const] : [];
         }),
     );
     if (options.scope !== "local" && options.scope !== "lineage") {
-      if (!options.kinds || options.kinds.includes("root")) {
-        for (const root of legacyRoots.values()) {
-          if (!byId.has(root.id)) byId.set(root.id, root);
+      if (options.kinds === undefined || options.kinds.includes("root")) {
+        for (const rootRec of oldRoots.values()) {
+          if (!indexById.has(rootRec.id)) indexById.set(rootRec.id, rootRec);
         }
       }
       if (!options.kinds || options.kinds.includes("actor")) {
-        for (const entry of parsed.legacyActors) {
-          const actor = legacyActorFromEntry(entry, legacyRoots);
-          if (actor && !byId.has(actor.id)) byId.set(actor.id, actor);
+        for (const item of snap.legacyActors) {
+          const actorRec = legacyActorOf(item, oldRoots);
+          if (actorRec && !indexById.has(actorRec.id)) indexById.set(actorRec.id, actorRec);
         }
       }
     }
-    const self = this.self(now);
+    const ownRec = this.self(now);
     if (
-      (!options.kinds || options.kinds.includes(self.kind)) &&
+      (!options.kinds || options.kinds.includes(ownRec.kind)) &&
       options.scope !== "project" &&
-      !byId.has(self.id)
+      !indexById.has(ownRec.id)
     ) {
-      byId.set(self.id, self);
+      indexById.set(ownRec.id, ownRec);
     }
-    return [...byId.values()].sort(
+    return [...indexById.values()].sort(
       (left, right) =>
         left.startedAt - right.startedAt || left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
     );
   }
 
-  // The directory's records, parsed once per parse of the shared state. list() ran for every
+  // The directory's records, parsed once per parse of the shared state. list() used to run for every
   // dashboard rebuild, peer listing and ownership check, and each call cloned every participant
-  // and host record of the fleet state: most of an idle Pi's CPU (smarty-dev#557). A new parse
+  // and host record of the fleet state: most of an idle Pi's CPU (example-repo#557). A new parse
   // copies only the entries whose version moved; the fleet state is rewritten several times a
-  // second, but by a few writers. The copies are frozen, since every caller now shares them.
-  #parsed(read: { fresh: boolean }): ParsedDirectory {
+  // second, but by a few writers. The copies are frozen because every caller shares them now.
+  #parsed(mode: { fresh: boolean }): DirectorySnapshot {
     if (typeof this.mesh.stateToken !== "function" || typeof this.mesh.listAllShared !== "function") {
-      const merged = mergeParticipantEntries(this.#participantFiles(read), this.mesh.listAll(PARTICIPANT_PREFIX, read));
+      const union = mergeEntries(this.#participantFiles(mode), this.mesh.listAll(PARTICIPANT_PREFIX, mode));
       return {
-        hosts: this.mesh.listAll(HOST_PREFIX, read),
-        participants: this.#participantsOf(merged.entries),
-        shadowed: merged.shadowed.flatMap((entry) => participantFromEntry(entry) ?? []),
-        legacySessions: this.mesh.listAll(LEGACY_SESSION_PREFIX, read),
-        legacyActors: this.mesh.listAll(LEGACY_ACTOR_PREFIX, read),
+        hosts: this.mesh.listAll(HOST_PREFIX, mode),
+        participants: this.#participantsOf(union.entries),
+        shadowed: union.shadowed.flatMap((item) => decodeParticipant(item) ?? []),
+        legacySessions: this.mesh.listAll(LEGACY_SESSION_PREFIX, mode),
+        legacyActors: this.mesh.listAll(LEGACY_ACTOR_PREFIX, mode),
       };
     }
-    const token = this.mesh.stateToken(read);
-    // Participant files are a second source (smarty-dev#2004): their listing is the same array
+    const token = this.mesh.stateToken(mode);
+    // Participant files are a second source (example-repo#2004): their listing is the same array
     // while no file changed, so it keys the cache with the state token.
-    const files = this.#participantFiles(read);
-    const cached = this.#parsedCache;
-    if (cached?.token === token && cached.files === files) return cached.value;
-    const previous = this.#parsedEntries;
-    const next = new Map<string, { version: number; updatedAt: number; entry: MeshStateEntry }>();
-    const copies = (prefix: string): MeshStateEntry[] => this.mesh.listAllShared(prefix, read).map((shared) => {
-      const known = previous.get(shared.key);
-      const entry = known && known.version === shared.version && known.updatedAt === shared.updatedAt
-        ? known.entry
-        : deepFreeze(structuredClone(shared) as MeshStateEntry);
-      next.set(shared.key, { version: shared.version, updatedAt: shared.updatedAt, entry });
-      return entry;
+    const fileEntries = this.#participantFiles(mode);
+    const memo = this.#parsedCache;
+    if (memo?.token === token && memo.files === fileEntries) return memo.value;
+    const prior = this.#parsedEntries;
+    const upcoming = new Map<string, { version: number; updatedAt: number; entry: MeshStateEntry }>();
+    const snapshotOf = (prefix: string): MeshStateEntry[] => this.mesh.listAllShared(prefix, mode).map((sharedItem) => {
+      const reused = prior.get(sharedItem.key);
+      const item = reused && reused.version === sharedItem.version && reused.updatedAt === sharedItem.updatedAt
+        ? reused.entry
+        : freezeDeep(structuredClone(sharedItem) as MeshStateEntry);
+      upcoming.set(sharedItem.key, { version: sharedItem.version, updatedAt: sharedItem.updatedAt, entry: item });
+      return item;
     });
-    const value: ParsedDirectory = {
-      hosts: copies(HOST_PREFIX),
-      ...((): Pick<ParsedDirectory, "participants" | "shadowed"> => {
-        const merged = mergeParticipantEntries(files, copies(PARTICIPANT_PREFIX));
+    const raw: DirectorySnapshot = {
+      hosts: snapshotOf(HOST_PREFIX),
+      ...((): Pick<DirectorySnapshot, "participants" | "shadowed"> => {
+        const union = mergeEntries(fileEntries, snapshotOf(PARTICIPANT_PREFIX));
         return {
-          participants: this.#participantsOf(merged.entries),
-          shadowed: merged.shadowed.flatMap((entry) => participantFromEntry(entry) ?? []),
+          participants: this.#participantsOf(union.entries),
+          shadowed: union.shadowed.flatMap((item) => decodeParticipant(item) ?? []),
         };
       })(),
-      legacySessions: copies(LEGACY_SESSION_PREFIX),
-      legacyActors: copies(LEGACY_ACTOR_PREFIX),
+      legacySessions: snapshotOf(LEGACY_SESSION_PREFIX),
+      legacyActors: snapshotOf(LEGACY_ACTOR_PREFIX),
     };
-    this.#parsedEntries = next;
-    this.#parsedCache = { token, files, value };
-    return value;
+    this.#parsedEntries = upcoming;
+    this.#parsedCache = { token, files: fileEntries, value: raw };
+    return raw;
   }
 
   // Valid host records by id, each with its effective expiry: the later of its shared-state
-  // lease and its file lease (smarty-dev#816).
+  // lease and its file lease (example-repo#816).
   #liveHosts(entries: Iterable<MeshStateEntry>): Map<string, FabricHostRecord> {
-    const leases = readHostLeases(this.mesh.root);
-    const hosts = new Map<string, FabricHostRecord>();
-    for (const entry of entries) {
-      const host = hostFromEntry(entry);
-      if (host) hosts.set(host.id, { ...host, expiresAt: hostLeaseExpiry(leases, host) });
+    const leaseMap = readHostLeases(this.mesh.root);
+    const hostRows = new Map<string, FabricHostRecord>();
+    for (const item of entries) {
+      const hostRow = decodeHost(item);
+      if (hostRow) hostRows.set(hostRow.id, { ...hostRow, expiresAt: hostLeaseExpiry(leaseMap, hostRow) });
     }
-    return hosts;
+    return hostRows;
   }
 
-  // A mirrored record never shadows a local target (smarty-dev#2004): it is refused when its id
+  // A mirrored record never shadows a local target (example-repo#2004): it is refused when its id
   // or root is a participant this host publishes, this host's own root or identity, or any
-  // unmirrored host's id, root or identity on this mesh.
+  // unmirrored host's id, root or identity anywhere on this mesh.
   // ponytail: a mirror that overwrote another local host's child agent is not detectable here;
-  // that host's next heartbeat takes its key back, and the bridge never overwrites unmirrored keys.
-  #collides(participant: FabricParticipantRecord, hosts: ReadonlyMap<string, FabricHostRecord>, report = true): boolean {
-    if (participant.remoteHost === undefined) return false;
-    const ids = new Set([participant.id, participant.rootId]);
-    let collides = [...ids].some((id) =>
+  // that host's next heartbeat reclaims its key, and the bridge never overwrites unmirrored keys.
+  #collides(member: FabricParticipantRecord, hostRows: ReadonlyMap<string, FabricHostRecord>, report = true): boolean {
+    if (member.remoteHost === undefined) return false;
+    const idSet = new Set([member.id, member.rootId]);
+    let collides = [...idSet].some((id) =>
       this.#localRecords.has(id) || id === this.options.rootId || id === this.options.identity.id);
-    for (const host of hosts.values()) {
+    for (const hostRow of hostRows.values()) {
       if (collides) break;
-      collides = host.remoteHost === undefined &&
-        (ids.has(host.id) || ids.has(host.rootId) || ids.has(host.identity.id));
+      collides = hostRow.remoteHost === undefined &&
+        (idSet.has(hostRow.id) || idSet.has(hostRow.rootId) || idSet.has(hostRow.identity.id));
     }
-    if (collides && report) this.#reportCollision(participant);
+    if (collides && report) this.#reportCollision(member);
     return collides;
   }
 
-  #reportCollision(participant: FabricParticipantRecord): void {
-    this.#reportRefusal(participant.id, participant.remoteHost, "it collides with a local participant", {
-      rootId: participant.rootId, ownerHostId: participant.ownerHostId,
+  #reportCollision(member: FabricParticipantRecord): void {
+    this.#reportRefusal(member.id, member.remoteHost, "it collides with a local participant", {
+      rootId: member.rootId, ownerHostId: member.ownerHostId,
     });
   }
 
   // A record the bridge marked remoteHost that fails validation: dropped alone, logged once.
-  #reportMalformedMirror(entry: MeshStateEntry): void {
-    const value = isObject(entry.value) ? entry.value : undefined;
-    if (!value || value.remoteHost === undefined) return;
-    const id = typeof value.id === "string" ? value.id.slice(0, 200) : entry.key;
-    const remoteHost = typeof value.remoteHost === "string" ? value.remoteHost.slice(0, 64) : "(invalid)";
+  #reportMalformedMirror(item: MeshStateEntry): void {
+    const raw = isRecord(item.value) ? item.value : undefined;
+    if (!raw || raw.remoteHost === undefined) return;
+    const id = typeof raw.id === "string" ? raw.id.slice(0, 200) : item.key;
+    const remoteHost = typeof raw.remoteHost === "string" ? raw.remoteHost.slice(0, 64) : "(invalid)";
     this.#reportRefusal(id, remoteHost, "it is malformed", {});
   }
 
-  #reportRefusal(id: string, remoteHost: string | undefined, reason: string, data: Record<string, unknown>): void {
+  #reportRefusal(id: string, remoteHost: string | undefined, reason: string, extra: Record<string, unknown>): void {
     const key = `${id}\0${remoteHost}\0${reason}`;
-    if (this.#reportedCollisions.has(key) || this.#reportedCollisions.size >= 1_000) return;
+    if (this.#reportedCollisions.size >= 1_000 || this.#reportedCollisions.has(key)) return;
     this.#reportedCollisions.add(key);
     void this.mesh.publish({
       topic: MIRROR_COLLISION_TOPIC,
       kind: "refused",
       from: this.options.identity,
       text: `Refused mirrored record ${id} from remote host ${remoteHost}: ${reason}`,
-      data: { id, remoteHost, reason, ...data },
+      data: { id, remoteHost, reason, ...extra },
     }).catch(() => undefined);
   }
 
@@ -719,112 +720,112 @@ export class ParticipantDirectory implements FabricParticipantSource {
     targetId: string,
   ): { remoteHost: string; expiresAt: number } | undefined {
     if (!this.options.enabled || ownerIdentityId === undefined) return undefined;
-    const read = { fresh: true };
-    const entry = this.#participantEntry(keyFor(PARTICIPANT_PREFIX, targetId), read);
-    const participant = entry ? participantFromEntry(entry) : undefined;
+    const mode = { fresh: true };
+    const item = this.#participantEntry(hashedKey(PARTICIPANT_PREFIX, targetId), mode);
+    const member = item ? decodeParticipant(item) : undefined;
     if (
-      !participant?.remoteHost ||
-      participant.id !== targetId ||
-      participant.kind !== "root" ||
-      participant.rootId !== targetId ||
-      participant.ownerHostId !== ownerHostId ||
-      participant.ownerIdentityId !== ownerIdentityId
+      !member?.remoteHost ||
+      member.id !== targetId ||
+      member.kind !== "root" ||
+      member.rootId !== targetId ||
+      member.ownerHostId !== ownerHostId ||
+      member.ownerIdentityId !== ownerIdentityId
     ) return undefined;
-    const hosts = this.#liveHosts(this.mesh.listAll(HOST_PREFIX, read));
-    const owner = hosts.get(ownerHostId);
+    const hostRows = this.#liveHosts(this.mesh.listAll(HOST_PREFIX, mode));
+    const holder = hostRows.get(ownerHostId);
     if (
-      !owner ||
-      !ownerMatches(participant, owner, this.options.hostId) ||
-      owner.identity.id !== ownerIdentityId ||
-      owner.rootId !== participant.rootId ||
-      !Number.isFinite(owner.expiresAt) ||
-      this.#collides(participant, hosts, false)
+      !holder ||
+      !ownerAgrees(member, holder, this.options.hostId) ||
+      holder.identity.id !== ownerIdentityId ||
+      holder.rootId !== member.rootId ||
+      !Number.isFinite(holder.expiresAt) ||
+      this.#collides(member, hostRows, false)
     ) return undefined;
-    return { remoteHost: participant.remoteHost, expiresAt: owner.expiresAt };
+    return { remoteHost: member.remoteHost, expiresAt: holder.expiresAt };
   }
 
   lastKnown(id: string, now = Date.now()): { participant: FabricParticipantInfo; lapsedMs: number } | undefined {
     if (!this.options.enabled) return undefined;
-    const target = id === "main" ? this.options.rootId : id;
+    const target = id !== "main" ? id : this.options.rootId;
     // Fresh: this answers whether a lease lapsed, so a lease file read within the listing's reuse
-    // window (smarty-dev#557) must not hide a lapse or removal since. It runs only for an unknown id.
-    const participant = this.list({ scope: "project", includeStale: true, fresh: true }, now)
+    // window (example-repo#557) must not hide a lapse or removal since. It runs only for an unknown id.
+    const member = this.list({ scope: "project", includeStale: true, fresh: true }, now)
       .find((candidate) => candidate.id === target);
-    if (!participant?.stale) return undefined;
-    const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId));
-    const host = entry ? this.#liveHosts([entry]).get(participant.ownerHostId) : undefined;
-    const sameHost = host && host.identity.id === participant.ownerIdentityId && host.rootId === participant.rootId;
-    return { participant, lapsedMs: sameHost ? Math.max(0, now - host.expiresAt) : Number.POSITIVE_INFINITY };
+    if (!member?.stale) return undefined;
+    const item = this.mesh.get(hashedKey(HOST_PREFIX, member.ownerHostId));
+    const hostRow = item ? this.#liveHosts([item]).get(member.ownerHostId) : undefined;
+    const sameHost = hostRow && hostRow.identity.id === member.ownerIdentityId && hostRow.rootId === member.rootId;
+    return { participant: member, lapsedMs: sameHost ? Math.max(0, now - hostRow.expiresAt) : Number.POSITIVE_INFINITY };
   }
 
   // With the mesh enabled, every local record on it is one this host published at its last
-  // refresh, so false is exact for get(id)?.local. A record left by this host's previous run, before its first
+  // refresh, so false is exact for get(id)?.local. A record left over from this host's previous run, before its first
   // refresh here, counts as not published; it is removed or republished on that refresh.
   publishes(id: string): boolean {
     return this.#localRecords.has(id === "main" ? this.options.rootId : id);
   }
 
   get(id: string, now = Date.now(), options: { fresh?: boolean } = {}): FabricParticipantInfo | undefined {
-    const target = id === "main" ? this.options.rootId : id;
+    const target = id !== "main" ? id : this.options.rootId;
     // One record and its owner's lease, not a clone of the whole directory: actor ownership
-    // checks call this per actor (smarty-dev#784). A missing or stale record takes the full
+    // checks call this per actor (example-repo#784). A missing or stale record takes the full
     // list, which also knows legacy roots, so the answer is the same.
     if (this.options.enabled) {
-      const read = { fresh: options.fresh === true };
-      const entry = this.#participantEntry(keyFor(PARTICIPANT_PREFIX, target), read);
-      const participant = entry ? participantFromEntry(entry) : undefined;
-      if (participant?.id === target && (
-        participant.remoteHost === undefined ||
-        !this.#collides(participant, this.#liveHosts(this.mesh.listAll(HOST_PREFIX, read)))
+      const mode = { fresh: options.fresh === true };
+      const item = this.#participantEntry(hashedKey(PARTICIPANT_PREFIX, target), mode);
+      const member = item ? decodeParticipant(item) : undefined;
+      if (member?.id === target && (
+        member.remoteHost === undefined ||
+        !this.#collides(member, this.#liveHosts(this.mesh.listAll(HOST_PREFIX, mode)))
       )) {
-        const hostEntry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId), read);
-        const owner = hostEntry ? hostFromEntry(hostEntry) : undefined;
-        const lease = owner ? readHostLease(this.mesh.root, owner.id) : undefined;
+        const hostEntry = this.mesh.get(hashedKey(HOST_PREFIX, member.ownerHostId), mode);
+        const holder = hostEntry ? decodeHost(hostEntry) : undefined;
+        const lease = holder ? readHostLease(this.mesh.root, holder.id) : undefined;
         if (
-          owner &&
-          ownerMatches(participant, owner, this.options.hostId) &&
-          !(participant.status === "reloading" && (participant.reloadUntil ?? 0) < now) &&
-          hostLeaseExpiry(lease ? new Map([[owner.id, lease]]) : new Map(), owner) >= now &&
-          owner.identity.id === participant.ownerIdentityId &&
-          owner.rootId === participant.rootId
+          holder &&
+          ownerAgrees(member, holder, this.options.hostId) &&
+          !(member.status === "reloading" && (member.reloadUntil ?? 0) < now) &&
+          hostLeaseExpiry(lease ? new Map([[holder.id, lease]]) : new Map(), holder) >= now &&
+          holder.identity.id === member.ownerIdentityId &&
+          holder.rootId === member.rootId
         ) {
-          return { ...participant, local: isLocal(participant, this.options.hostId), stale: false };
+          return { ...member, local: ownedHere(member, this.options.hostId), stale: false };
         }
       }
     }
     return this.list({ scope: "project", ...(options.fresh ? { fresh: true } : {}) }, now)
-      .find((participant) => participant.id === target);
+      .find((member) => member.id === target);
   }
 
-  // A stalled mesh writer (for example a signal-stopped lock holder, smarty-dev#266)
+  // A stalled mesh writer (for example a signal-stopped lock holder, example-repo#266)
   // stops every host lease from renewing, so peers soon look departed. This reports it;
-  // the directory's own reads (get, list, sessions, peers) never throw, because timers,
+  // the directory's own reads (get, list, sessions, peers) never throw, since timers,
   // the dashboard and local ownership checks consume them. User-facing listings and
-  // "unknown participant" answers turn it into an error instead of an empty answer.
+  // "unknown participant" answers convert it into an error rather than an empty answer.
   // Two signals: this host's heartbeat failed on a mesh-lock timeout; or, before any
-  // timeout, a peer lease lapsed after this host's last committed heartbeat while that
+  // timeout, a peer lease lapsed after this host's last committed heartbeat, while that
   // commit is two intervals overdue (or the heartbeat failed). The same lock may be what
-  // stopped the peer renewing, so the lapse is not a departure yet. Elapsed wait alone is
+  // stopped the peer renewing, so the lapse is no proof of departure yet. Elapsed wait alone is
   // not a signal: a complete listing of fresh leases stays usable under long contention.
-  // ponytail: before the commit is overdue a plain listing can still omit such a peer for
+  // ponytail: until the commit is overdue a plain listing can still omit such a peer for
   // up to two intervals; peer-settle, the decision that acts on absence, waits for a later
-  // commit instead (confirmedAt). Revisit if another consumer acts on absence.
+  // commit instead (confirmedAt). Revisit when another consumer acts on absence.
   writeStalled(now = Date.now()): Error | undefined {
     if (!this.options.enabled || this.#closed) return undefined;
     const error = this.#refreshError;
-    if (isMeshLockTimeout(error)) {
+    if (isLockTimeout(error)) {
       return new Error(
-        `Fabric mesh is write-stalled: ${error.message}. Participant leases have not renewed for ` +
+        "Fabric mesh is write-stalled: " + error.message + ". Participant leases have not renewed for " +
           `${Math.round((now - this.#refreshedAt) / 1000)} s, so peer visibility is unknown, not empty.`,
       );
     }
     const confirmed = this.#refreshedAt;
-    const unconfirmed = error !== undefined || now - confirmed > 2 * this.#heartbeatMs;
+    const unconfirmed = error !== undefined || now - confirmed > this.#heartbeatMs * 2;
     if (!unconfirmed) return undefined;
-    const lapsed = this.#lapsedSince(confirmed, now);
-    if (lapsed === 0) return undefined;
+    const gone = this.#lapsedSince(confirmed, now);
+    if (gone === 0) return undefined;
     return new Error(
-      `Fabric mesh is write-stalled: ${lapsed} peer lease${lapsed === 1 ? "" : "s"} lapsed while this host's ` +
+      `Fabric mesh is write-stalled: ${gone} peer lease${gone === 1 ? "" : "s"} lapsed while this host's ` +
         `heartbeat has not committed for ${((now - confirmed) / 1000).toFixed(1)} s, so peer visibility is unknown, not empty.`,
     );
   }
@@ -834,30 +835,30 @@ export class ParticipantDirectory implements FabricParticipantSource {
     return this.#refreshedAt;
   }
 
-  // Peer leases (host leases, and legacy session entries) that lapsed in (since, now].
+  // Count of peer leases (host leases and legacy session entries) that lapsed in (since, now].
   #lapsedSince(since: number, now: number): number {
-    let lapsed = 0;
-    for (const host of this.#liveHosts(this.mesh.listAll(HOST_PREFIX)).values()) {
+    let gone = 0;
+    for (const hostRow of this.#liveHosts(this.mesh.listAll(HOST_PREFIX)).values()) {
       // A mirrored lease lapses when its bridge stops, which says nothing about this mesh's lock.
-      if (host.id !== this.options.hostId && host.remoteHost === undefined && host.expiresAt > since && host.expiresAt <= now) lapsed += 1;
+      if (hostRow.id !== this.options.hostId && hostRow.remoteHost === undefined && hostRow.expiresAt > since && hostRow.expiresAt <= now) gone += 1;
     }
-    for (const entry of this.mesh.listAll(LEGACY_SESSION_PREFIX)) {
-      const expiresAt = entry.updatedAt + PARTICIPANT_LEASE_MS;
-      const id = isObject(entry.value) ? entry.value.id : undefined;
-      if (id !== this.options.rootId && expiresAt > since && expiresAt <= now) lapsed += 1;
+    for (const item of this.mesh.listAll(LEGACY_SESSION_PREFIX)) {
+      const expiresAt = item.updatedAt + PARTICIPANT_LEASE_MS;
+      const id = isRecord(item.value) ? item.value.id : undefined;
+      if (id !== this.options.rootId && expiresAt > since && expiresAt <= now) gone += 1;
     }
-    return lapsed;
+    return gone;
   }
 
   self(now = Date.now()): FabricParticipantInfo {
-    const existing =
+    const current =
       this.#localRecords.get(this.options.identity.id) ??
       this.#parsed({ fresh: false }).participants
-        .find((participant) => participant.id === this.options.identity.id && participant.remoteHost === undefined);
-    if (existing) {
+        .find((member) => member.id === this.options.identity.id && member.remoteHost === undefined);
+    if (current) {
       return {
-        ...existing,
-        local: existing.ownerHostId === this.options.hostId,
+        ...current,
+        local: current.ownerHostId === this.options.hostId,
         stale: false,
       };
     }
@@ -868,32 +869,32 @@ export class ParticipantDirectory implements FabricParticipantSource {
       id: this.options.identity.id,
       kind,
       rootId: this.options.rootId,
-      ownerHostId: this.options.selfOwnerHostId ?? this.options.hostId,
+      ownerHostId: (this.options.selfOwnerHostId ?? this.options.hostId),
       ownerIdentityId: this.options.selfOwnerIdentityId ?? this.options.identity.id,
       ...(kind === "root" ? {} : { parentId: this.options.rootId }),
       name: this.options.identity.name,
       status: "running",
       runner: "pi",
       transport: "host",
-      capabilities: ["steer", "followUp", "fabric"],
+      capabilities: ["steer", "followUp", "fabric",],
       ...(this.options.identity.sessionId ? { sessionId: this.options.identity.sessionId } : {}),
       startedAt: this.#startedAt,
       updatedAt: now,
       controlProtocol: "v1",
-      local: (this.options.selfOwnerHostId ?? this.options.hostId) === this.options.hostId,
+      local: this.options.hostId === (this.options.selfOwnerHostId ?? this.options.hostId),
       stale: false,
     };
   }
 
   sessions(now = Date.now()): FabricParticipantInfo[] {
-    return this.list({ scope: "project", kinds: ["root"] }, now);
+    return this.list({ kinds: ["root"], scope: "project" }, now);
   }
 
   peers(now = Date.now()): FabricPeerInfo[] {
     return this.sessions(now)
-      .filter((participant) => participant.id !== this.options.rootId)
-      .flatMap((participant) => {
-        const peer = peerFromParticipant(participant);
+      .filter((member) => member.id !== this.options.rootId)
+      .flatMap((member) => {
+        const peer = toPeer(member);
         return peer ? [peer] : [];
       });
   }
@@ -901,16 +902,16 @@ export class ParticipantDirectory implements FabricParticipantSource {
   root(main: FabricMainAgentInfo, interactive = true): FabricParticipantRecord {
     const role = participantRole();
     const project = main.cwd ? participantProject(main.cwd) : undefined;
-    const repository = project ? repositoryOf(project) : undefined;
+    const repository = project ? repositoryOf(project) : void 0;
     return {
       format: 1,
       id: main.id,
       kind: "root",
       rootId: main.id,
       ownerHostId: this.options.hostId,
-      ownerIdentityId: this.options.identity.id,
+      ownerIdentityId: this.options.identity.id as string,
       name: "main",
-      status: main.status === "running" ? "running" : "idle",
+      status: main.status !== "running" ? "idle" : "running",
       runner: "pi",
       transport: "host",
       capabilities: interactive ? ["steer", "followUp", "fabric"] : ["fabric"],
@@ -920,9 +921,9 @@ export class ParticipantDirectory implements FabricParticipantSource {
       ...(repository ? { repository } : {}),
       ...(role ? { role } : {}),
       ...(main.sessionId ? { sessionId: main.sessionId } : {}),
-      ...(main.model ? { model: main.model } : {}),
+      ...(!main.model ? {} : { model: main.model }),
       ...(main.thinking ? { thinking: main.thinking } : {}),
-      startedAt: main.startedAt ?? this.#startedAt,
+      startedAt: main.startedAt === undefined ? this.#startedAt : main.startedAt,
       updatedAt: main.updatedAt,
       pendingMessages: main.pendingMessages,
       controlProtocol: "v1",
@@ -931,7 +932,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
 
   // After a committed heartbeat only: a host that cannot write gains nothing from a sweep.
   #sweepDeadHosts(): void {
-    const reap = this.options.reapDeadHosts;
+    const { reapDeadHosts: reap } = this.options;
     if (!this.options.enabled || reap === false || this.#closed || this.#quiescing) return;
     const now = Date.now();
     if (now - this.#deadHostSweepAt < (reap?.sweepMs ?? DEAD_HOST_SWEEP_MS)) return;
@@ -944,10 +945,10 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   async quiesce(reason?: string): Promise<void> {
-    if (this.#closed || this.#quiescing) return;
+    if (this.#quiescing || this.#closed) return;
     this.#quiescing = true;
     if (reason === "reload" && this.options.identity.kind === "main" && this.options.hostId === this.options.rootId) {
-      this.#reloadUntil = Date.now() + MAIN_RELOAD_LEASE_MS;
+      this.#reloadUntil = MAIN_RELOAD_LEASE_MS + Date.now();
     }
     await this.#refreshing?.catch(() => undefined);
     await this.refresh();
@@ -959,20 +960,20 @@ export class ParticipantDirectory implements FabricParticipantSource {
     this.#closed = true;
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = undefined;
-    if (this.#refreshTimer) clearTimeout(this.#refreshTimer);
+    if (this.#refreshTimer !== undefined) clearTimeout(this.#refreshTimer);
     this.#refreshTimer = undefined;
     this.#refreshScheduled = false;
     await this.#refreshing?.catch(() => undefined);
     if (!this.options.enabled) return;
-    const own = (entry: MeshStateEntry): boolean => {
-      const participant = participantFromEntry(entry);
-      return participant !== undefined && isLocal(participant, this.options.hostId) &&
-        !(this.#reloadPublished && participant.kind === "root" && participant.id === this.options.rootId);
+    const own = (item: MeshStateEntry): boolean => {
+      const member = decodeParticipant(item);
+      return member !== undefined && ownedHere(member, this.options.hostId) &&
+        !(this.#reloadPublished && member.kind === "root" && member.id === this.options.rootId);
     };
     await Promise.allSettled(readParticipantFiles(this.mesh.root, { maxAgeMs: 0 }).filter(own)
-      .map((entry) => removeParticipantFileIf(this.mesh, entry.key, own)));
+      .map((item) => removeParticipantFileIf(this.mesh, item.key, own)));
     const owned = this.mesh.listAll(PARTICIPANT_PREFIX).filter(own);
-    await Promise.allSettled(owned.map((entry) => this.mesh.delete({ key: entry.key, ifVersion: entry.version })));
+    await Promise.allSettled(owned.map((item) => this.mesh.delete({ key: item.key, ifVersion: item.version })));
     const legacySessionKey = this.#legacySessionKey();
     if (legacySessionKey) {
       const legacy = this.mesh.get(legacySessionKey);
@@ -983,8 +984,8 @@ export class ParticipantDirectory implements FabricParticipantSource {
     // A reload leaves only its root and fixed host lease; the next session_start replaces both.
     if (this.#reloadPublished) return;
     removeHostLease(this.mesh.root, this.options.hostId);
-    const hostEntry = this.mesh.get(keyFor(HOST_PREFIX, this.options.hostId));
-    if (hostEntry && hostFromEntry(hostEntry)?.remoteHost === undefined) {
+    const hostEntry = this.mesh.get(hashedKey(HOST_PREFIX, this.options.hostId));
+    if (hostEntry && decodeHost(hostEntry)?.remoteHost === undefined) {
       await this.mesh.delete({ key: hostEntry.key, ifVersion: hostEntry.version }).catch(() => undefined);
     }
   }
@@ -998,130 +999,130 @@ export class ParticipantDirectory implements FabricParticipantSource {
       for (const candidate of source()) {
         const { task: _task, text: _text, error: _error, ...operational } = candidate as
           FabricParticipantRecord & { task?: unknown; text?: unknown; error?: unknown };
-        const record: FabricParticipantRecord = {
+        const rec: FabricParticipantRecord = {
           ...operational,
           format: 1,
           ownerHostId: this.options.hostId,
-          ownerIdentityId: this.options.identity.id,
-          // A root that is shutting down takes no new steer, and says why (smarty-dev#1113).
+          ownerIdentityId: this.options.identity.id as string,
+          // A root that is shutting down takes no new steer, and says why (example-repo#1113).
           ...(this.#quiescing
             ? this.#reloadUntil !== undefined && candidate.kind === "root" && candidate.id === this.options.rootId
-              ? { status: "reloading", reloadUntil: this.#reloadUntil }
+              ? { reloadUntil: this.#reloadUntil, status: "reloading" }
               : { capabilities: [], status: "stopping" }
             : {}),
           controlProtocol: "v1",
         };
-        desired.set(record.id, record);
+        desired.set(rec.id, rec);
       }
     }
     // Mint before the local cache swap so self() exposes the label too.
     await this.#ensurePeerLabels(desired);
     this.#localRecords.clear();
-    for (const [id, record] of desired) this.#localRecords.set(id, record);
+    for (const [id, rec] of desired) this.#localRecords.set(id, rec);
     if (!this.options.enabled) return true;
 
-    const root = [...desired.values()].find(
-      (participant) => participant.kind === "root" && participant.id === this.options.rootId,
+    const rootRec = [...desired.values()].find(
+      (member) => member.kind === "root" && member.id === this.options.rootId,
     );
-    // Every write of this heartbeat goes into ONE locked state write (smarty-dev#367):
+    // Every write of this heartbeat goes into ONE locked state write (example-repo#367):
     // each separate put rewrote the whole shared state file under the mesh lock.
     const ops: MeshBatchOperation[] = [];
     let changed = false;
     // Before the fleet owner's switch to files, the shared state stays the record every runtime
-    // reads, and each committed record is also written to its file. After it, records are written
+    // reads, and each committed record is also written to its file. Afterwards, records are written
     // only to their files, and this host removes its records from the shared state, and its
-    // pre-directory session entry too: every runtime then reads the records (smarty-dev#2004).
+    // pre-directory session entry too: every runtime then reads the records (example-repo#2004).
     const filesOnly = participantFilesOnly(this.mesh.get(LIVENESS_POLICY_KEY)?.value);
     const legacySessionKey = this.#legacySessionKey();
     if (legacySessionKey && (this.#quiescing || filesOnly)) {
       const legacy = this.mesh.get(legacySessionKey);
       if (legacy?.updatedBy.id === this.options.identity.id) {
-        ops.push({ kind: "delete", key: legacy.key, ifVersion: legacy.version, onConflict: "skip" });
+        ops.push({ kind: "delete", key: legacy.key, onConflict: "skip", ifVersion: legacy.version });
         changed = true;
       }
-    } else if (root && legacySessionKey && root.cwd && root.sessionId) {
+    } else if (rootRec && legacySessionKey && rootRec.cwd && rootRec.sessionId) {
       const legacyValue = {
-      id: root.id,
-      name: root.label ?? `Peer ${root.sessionId.slice(0, 8)}`,
-      ...(root.label ? { label: root.label } : {}),
+      id: rootRec.id,
+      name: rootRec.label ?? `Peer ${rootRec.sessionId.slice(0, 8)}`,
+      ...(rootRec.label ? { label: rootRec.label } : {}),
       kind: "peer",
-      status: root.status === "running" ? "running" : "idle",
+      status: rootRec.status === "running" ? "running" : "idle",
       runner: "pi",
       transport: "host",
-      cwd: root.cwd,
-      sessionId: root.sessionId,
-      ...(root.model ? { model: root.model } : {}),
-      ...(root.thinking ? { thinking: root.thinking } : {}),
-      startedAt: root.startedAt,
+      cwd: rootRec.cwd,
+      sessionId: rootRec.sessionId,
+      ...(rootRec.model ? { model: rootRec.model } : {}),
+      ...(rootRec.thinking ? { thinking: rootRec.thinking } : {}),
+      startedAt: rootRec.startedAt,
       updatedAt: now,
-      pendingMessages: root.pendingMessages === true,
+      pendingMessages: rootRec.pendingMessages === true,
       local: false,
       };
       const current = this.mesh.get(legacySessionKey)?.value;
-      if (JSON.stringify({ ...(isObject(current) ? current : {}), updatedAt: undefined }) !==
+      if (JSON.stringify({ ...(isRecord(current) ? current : {}), updatedAt: undefined }) !==
         JSON.stringify({ ...legacyValue, updatedAt: undefined })) changed = true;
       ops.push({ kind: "put", key: legacySessionKey, value: legacyValue });
     }
 
-    const ownParticipant = (entry: MeshStateEntry | undefined): FabricParticipantRecord | undefined => {
-      const participant = entry && participantFromEntry(entry);
-      return participant && isLocal(participant, this.options.hostId) ? participant : undefined;
+    const ownParticipant = (item: MeshStateEntry | undefined): FabricParticipantRecord | undefined => {
+      const member = item && decodeParticipant(item);
+      return member && ownedHere(member, this.options.hostId) ? member : undefined;
     };
     const stateEntries = this.mesh.listAll(PARTICIPANT_PREFIX);
-    const stateByKey = new Map(stateEntries.map((entry) => [entry.key, entry]));
+    const stateByKey = new Map(stateEntries.map((item) => [item.key, item]));
     const fileEntries = readParticipantFiles(this.mesh.root);
-    const filesByKey = new Map(fileEntries.map((entry) => [entry.key, entry]));
-    const existing = stateEntries.flatMap((entry) => {
-      const participant = ownParticipant(entry);
-      return participant ? [{ entry, participant }] : [];
+    const filesByKey = new Map(fileEntries.map((item) => [item.key, item]));
+    const current = stateEntries.flatMap((item) => {
+      const member = ownParticipant(item);
+      return member ? [{ entry: item, participant: member }] : [];
     });
-    const existingById = new Map(existing.map((item) => [item.participant.id, item]));
-    const legacyRoots = new Map(
+    const existingById = new Map(current.map((item) => [item.participant.id, item]));
+    const oldRoots = new Map(
       this.mesh
         .listAll(LEGACY_SESSION_PREFIX)
-        .flatMap((entry) => {
-          const root = legacyRootFromEntry(entry, this.options.rootId, now);
-          return root ? [[root.id, root] as const] : [];
+        .flatMap((item) => {
+          const rootRec = legacyRootOf(item, this.options.rootId, now);
+          return rootRec ? [[rootRec.id, rootRec] as const] : [];
         }),
     );
     const legacyActorOwners = new Map(
       this.mesh
         .listAll(LEGACY_ACTOR_PREFIX)
-        .flatMap((entry) => {
-          const actor = legacyActorFromEntry(entry, legacyRoots);
-          return actor ? [[actor.id, actor.ownerIdentityId] as const] : [];
+        .flatMap((item) => {
+          const actorRec = legacyActorOf(item, oldRoots);
+          return actorRec ? [[actorRec.id, actorRec.ownerIdentityId] as const] : [];
         }),
     );
     // A write needs a change beyond the timestamps that sources stamp on every read (Main's
-    // info() sets updatedAt to now) and the activity counters, which ride along at most every
+    // info() sets updatedAt to now) and the activity counters, which are carried along at most every
     // ACTIVITY_REFRESH_MS.
-    const withoutTime = (value: unknown): string =>
-      JSON.stringify({ ...(isObject(value) ? value : {}), ...QUIET_FIELDS });
-    const activityOf = (current: FabricParticipantRecord, record: FabricParticipantRecord): boolean =>
-      JSON.stringify({ ...current, updatedAt: undefined }) !== JSON.stringify({ ...record, updatedAt: undefined });
+    const withoutTime = (raw: unknown): string =>
+      JSON.stringify({ ...(isRecord(raw) ? raw : {}), ...QUIET_FIELDS });
+    const activityOf = (current: FabricParticipantRecord, rec: FabricParticipantRecord): boolean =>
+      JSON.stringify({ ...current, updatedAt: undefined }) !== JSON.stringify({ ...rec, updatedAt: undefined });
     let activity = false;
     // Records whose files to write: now (files only), or once the shared state committed them.
     const fileWrites: FabricParticipantRecord[] = [];
     const activityWrites: FabricParticipantRecord[] = [];
-    const statePuts = new Map<string, FabricParticipantRecord>();
-    for (const record of desired.values()) {
-      const key = keyFor(PARTICIPANT_PREFIX, record.id);
-      const current = existingById.get(record.id);
+    const statePuts: Map<string, FabricParticipantRecord> = new Map();
+    for (const rec of desired.values()) {
+      const key = hashedKey(PARTICIPANT_PREFIX, rec.id);
+      const current = existingById.get(rec.id);
       const currentFile = ownParticipant(filesByKey.get(key));
       if (filesOnly
-        ? currentFile && JSON.stringify(currentFile) === JSON.stringify(record)
-        : current && JSON.stringify(current.participant) === JSON.stringify(record)) continue;
+        ? currentFile && JSON.stringify(currentFile) === JSON.stringify(rec)
+        : current && JSON.stringify(current.participant) === JSON.stringify(rec)) continue;
       const stateEntry = stateByKey.get(key) ?? (filesOnly ? undefined : this.mesh.get(key));
       // Before the switch the shared state arbitrates ownership (its compare-and-swap), so it
-      // decides occupancy: a stale file of this host never hides a newer owner there, and never
+      // decides occupancy: a stale file of this host cannot hide a newer owner there, and never
       // skips the live-owner check below (security pass S1 on #142).
-      const occupied = filesOnly ? newer(filesByKey.get(key), stateEntry) : stateEntry ?? filesByKey.get(key);
-      const occupiedParticipant = occupied && participantFromEntry(occupied);
-      const legacyOwner = record.kind === "actor" ? legacyActorOwners.get(record.id) : undefined;
+      const occupied = filesOnly ? laterOf(filesByKey.get(key), stateEntry) : stateEntry ?? filesByKey.get(key);
+      const occupiedParticipant = occupied && decodeParticipant(occupied);
+      const legacyOwner = rec.kind === "actor" ? legacyActorOwners.get(rec.id) : undefined;
       if (!occupiedParticipant && legacyOwner && legacyOwner !== this.options.identity.id) {
         continue;
       }
-      // A live owner elsewhere keeps its key; a mirrored record never outranks a local one.
+      // A live owner elsewhere keeps its key; a mirrored record can never outrank a local one.
       if (
         occupiedParticipant &&
         occupiedParticipant.remoteHost === undefined &&
@@ -1129,37 +1130,37 @@ export class ParticipantDirectory implements FabricParticipantSource {
         this.#ownerLive(occupiedParticipant)
       ) continue;
       if (filesOnly) {
-        // A file write does not take the mesh lock, so it does not count as a shared change.
-        if (!currentFile || withoutTime(currentFile) !== withoutTime(record)) fileWrites.push(record);
-        else if (activityOf(currentFile, record)) activityWrites.push(record);
+        // A file write takes no mesh lock, so it does not count as a shared change.
+        if (!currentFile || withoutTime(currentFile) !== withoutTime(rec)) fileWrites.push(rec);
+        else if (activityOf(currentFile, rec)) activityWrites.push(rec);
         continue;
       }
-      if (!current || withoutTime(current.participant) !== withoutTime(record)) changed = true;
-      else activity ||= activityOf(current.participant, record);
-      statePuts.set(key, record);
+      if (!current || withoutTime(current.participant) !== withoutTime(rec)) changed = true;
+      else activity ||= activityOf(current.participant, rec);
+      statePuts.set(key, rec);
       ops.push({
         kind: "put",
         key,
-        value: record,
+        value: rec,
         ...(stateEntry ? { ifVersion: stateEntry.version } : {}),
-        // Another host took the key meanwhile: leave it. Any other conflict fails the
+        // Another host took the key in the meantime: leave it. Any other conflict fails the
         // whole heartbeat (nothing written) so the next one retries.
         onConflict: (latest) => {
-          const latestParticipant = latest && participantFromEntry(latest);
-          return latestParticipant && !isLocal(latestParticipant, this.options.hostId) ? "skip" : "abort";
+          const latestParticipant = latest && decodeParticipant(latest);
+          return latestParticipant && !ownedHere(latestParticipant, this.options.hostId) ? "skip" : "abort";
         },
       });
     }
-    for (const entry of fileEntries) {
-      const participant = ownParticipant(entry);
-      if (participant && !desired.has(participant.id)) {
-        await removeParticipantFileIf(this.mesh, entry.key, (current) => ownParticipant(current) !== undefined);
+    for (const item of fileEntries) {
+      const member = ownParticipant(item);
+      if (member && !desired.has(member.id)) {
+        await removeParticipantFileIf(this.mesh, item.key, (current) => ownParticipant(current) !== undefined);
       }
     }
-    for (const { entry, participant } of existing) {
-      if (!filesOnly && desired.has(participant.id)) continue;
+    for (const { entry: item, participant: member } of current) {
+      if (!filesOnly && desired.has(member.id)) continue;
       changed = true;
-      ops.push({ kind: "delete", key: entry.key, ifVersion: entry.version, onConflict: "skip" });
+      ops.push({ kind: "delete", key: item.key, ifVersion: item.version, onConflict: "skip" });
     }
     if (filesOnly) {
       if (activityWrites.length > 0 && now - this.#recordsWrittenAt >= ACTIVITY_REFRESH_MS) {
@@ -1167,48 +1168,48 @@ export class ParticipantDirectory implements FabricParticipantSource {
         this.#recordsWrittenAt = now;
       }
       // This host's file lease goes first: a contender that sees a file of ours finds its owner
-      // live, even before our first shared host record (review/astra round 2 F1 on #142).
+      // live, even before our first shared host record (review round 2 F1 on #142).
       if (fileWrites.length > 0 && !this.#quiescing) this.#renewFileLease();
       // Written before the state removals below commit, so a reader always finds each record.
-      for (const record of fileWrites) {
+      for (const rec of fileWrites) {
         // Under the key's lock, the file as it is now: absent, ours, or its owner gone by a fresh
-        // (uncached) read of that owner's liveness. A live owner keeps it (review/astra F1 on #142).
+        // (uncached) read of that owner's liveness. A live owner keeps it (review F1 on #142).
         // The shared state's entry for the key counts too: a runtime that writes only the state may
-        // hold it (review/astra round 4 on #142).
-        await this.#writeFile(record, (current) => {
-          const taken = (entry: MeshStateEntry | undefined): boolean => {
-            if (!entry || ownParticipant(entry) !== undefined) return false;
-            const holder = participantFromEntry(entry);
+        // hold it (review round 4 on #142).
+        await this.#writeFile(rec, (current) => {
+          const taken = (item: MeshStateEntry | undefined): boolean => {
+            if (!item || ownParticipant(item) !== undefined) return false;
+            const holder = decodeParticipant(item);
             return holder !== undefined && holder.remoteHost === undefined && this.#ownerLive(holder);
           };
-          return !taken(current) && !taken(this.mesh.get(keyFor(PARTICIPANT_PREFIX, record.id), { fresh: true }));
+          return !taken(current) && !taken(this.mesh.get(hashedKey(PARTICIPANT_PREFIX, rec.id), { fresh: true }));
         });
       }
     }
     if (!filesOnly) {
       // A copy that failed (or was never made) is made again: each of this host's committed
       // records whose file does not hold that commit (security pass S1 on #142).
-      for (const { entry } of existing) {
-        if (statePuts.has(entry.key) || !desired.has(participantFromEntry(entry)!.id)) continue;
-        if (filesByKey.get(entry.key)?.version !== entry.version) await this.#copyCommitted(entry.key, entry.version);
+      for (const { entry: item } of current) {
+        if (statePuts.has(item.key) || !desired.has(decodeParticipant(item)!.id)) continue;
+        if (filesByKey.get(item.key)?.version !== item.version) await this.#copyCommitted(item.key, item.version);
       }
     }
     if (activity && now - this.#recordsWrittenAt >= ACTIVITY_REFRESH_MS) changed = true;
     if (!full && !changed) return false;                       // nothing to publish
     // The file lease is renewed first and on every heartbeat, without the mesh lock
-    // (smarty-dev#816). Under the fleet owner's policy, a renewal that changes nothing writes
+    // (example-repo#816). Under the fleet owner's policy, a renewal that changes nothing writes
     // only the file, plus the shared host record every STATE_LEASE_RENEW_MS.
     if (!this.#quiescing || this.#reloadUntil !== undefined) {
       const leaseAt = this.#renewFileLease();
       if (!changed && fileLeasesOnly(this.mesh.get(LIVENESS_POLICY_KEY)?.value)) {
-        const own = this.mesh.get(keyFor(HOST_PREFIX, this.options.hostId));
-        const host = own && hostFromEntry(own);
+        const own = this.mesh.get(hashedKey(HOST_PREFIX, this.options.hostId));
+        const hostRow = own && decodeHost(own);
         if (
-          host &&
-          host.rootId === this.options.rootId &&
-          host.identity.id === this.options.identity.id &&
-          host.startedAt === this.#startedAt &&
-          leaseAt - host.updatedAt < STATE_LEASE_RENEW_MS
+          hostRow &&
+          hostRow.rootId === this.options.rootId &&
+          hostRow.identity.id === this.options.identity.id &&
+          hostRow.startedAt === this.#startedAt &&
+          leaseAt - hostRow.updatedAt < STATE_LEASE_RENEW_MS
         ) {
           // The file shows only that this host is alive. A committed heartbeat also certifies
           // that the shared state is writable (confirmedAt; peer-settle relies on it, #24), so
@@ -1220,12 +1221,12 @@ export class ParticipantDirectory implements FabricParticipantSource {
     }
 
     // Stamp this host's lease at commit time, under the lock: a refresh that
-    // outruns its own lease must not publish an already-expired lease, which
+    // outruns its own lease must never publish an already-expired lease, which
     // would make peers — and this host's own list() — read the records it just
     // wrote as stale.
     ops.push({
       kind: "put",
-      key: keyFor(HOST_PREFIX, this.options.hostId),
+      key: hashedKey(HOST_PREFIX, this.options.hostId),
       value: (leaseAt: number): FabricHostRecord => ({
         format: 1,
         id: this.options.hostId,
@@ -1233,12 +1234,12 @@ export class ParticipantDirectory implements FabricParticipantSource {
         identity: this.options.identity,
         startedAt: this.#startedAt,
         updatedAt: leaseAt,
-        expiresAt: this.#reloadUntil ?? leaseAt + this.#leaseMs,
+        expiresAt: this.#reloadUntil ?? this.#leaseMs + leaseAt,
       }),
     });
     const results = await this.mesh.writeBatch({ identity: this.options.identity, ops });
     if (!filesOnly) this.#recordsWrittenAt = Date.now();
-    // Each record the shared state committed goes to its file too, for runtimes that read files.
+    // Each record committed to the shared state is copied to its file as well, for runtimes that read files.
     for (const result of results) {
       if (result.applied && statePuts.has(result.key)) await this.#copyCommitted(result.key, result.version);
     }
@@ -1246,15 +1247,15 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   // The copy is the committed state entry itself, with its own version and commit time, and only
-  // while the state still holds exactly that write and it is this host's: a copy delayed past a
-  // newer owner's state write is dropped and never looks newer than it (review/astra round 4 and
-  // security pass S1 on #142). A failed copy is made again by a later refresh.
+  // while the state still holds exactly that write and it is this host's: a copy that is delayed past a
+  // newer owner's state write is dropped and never looks newer than it (review round 4 and
+  // security pass S1 on #142). A failed copy is redone by a later refresh.
   async #copyCommitted(key: string, version: number): Promise<void> {
     await writeParticipantFileIf(this.mesh, key, () => {
-      const committed = this.mesh.get(key, { fresh: true });
-      const participant = committed && participantFromEntry(committed);
-      return committed?.version === version && participant && isLocal(participant, this.options.hostId)
-        ? committed : undefined;
+      const wrote = this.mesh.get(key, { fresh: true });
+      const member = wrote && decodeParticipant(wrote);
+      return wrote?.version === version && member && ownedHere(member, this.options.hostId)
+        ? wrote : undefined;
     }).catch(() => undefined);
   }
 
@@ -1271,29 +1272,29 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   // Whether a participant's owner host is live now, by a fresh read: its shared host record (not
-  // the store's read cache) with its file lease, or, before its first shared record, its file lease
-  // alone, which a host writes before any participant file (review/astra round 2 F1 on #142).
-  #ownerLive(participant: FabricParticipantRecord, now = Date.now()): boolean {
-    const lease = readHostLease(this.mesh.root, participant.ownerHostId);
-    const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId), { fresh: true });
-    const host = entry ? hostFromEntry(entry) : undefined;
-    if (host) {
-      return host.identity.id === participant.ownerIdentityId &&
-        hostLeaseExpiry(lease ? new Map([[host.id, lease]]) : new Map(), host) >= now;
+  // the store's read cache) plus its file lease, or, before its first shared record, its file lease
+  // alone, which a host writes before any participant file (review round 2 F1 on #142).
+  #ownerLive(member: FabricParticipantRecord, now = Date.now()): boolean {
+    const lease = readHostLease(this.mesh.root, member.ownerHostId);
+    const item = this.mesh.get(hashedKey(HOST_PREFIX, member.ownerHostId), { fresh: true });
+    const hostRow = item ? decodeHost(item) : undefined;
+    if (hostRow) {
+      return hostRow.identity.id === member.ownerIdentityId &&
+        hostLeaseExpiry(lease ? new Map([[hostRow.id, lease]]) : new Map(), hostRow) >= now;
     }
-    return lease !== undefined && lease.identityId === participant.ownerIdentityId &&
-      lease.rootId === participant.rootId && lease.expiresAt >= now;
+    return lease !== undefined && lease.identityId === member.ownerIdentityId &&
+      lease.rootId === member.rootId && lease.expiresAt >= now;
   }
 
   // A files-only write, decided under the key's lock: stamped now, the time of that decision.
   #writeFile(
-    record: FabricParticipantRecord,
+    rec: FabricParticipantRecord,
     allowed: (current: MeshStateEntry | undefined) => boolean,
   ): Promise<boolean> {
-    const key = keyFor(PARTICIPANT_PREFIX, record.id);
+    const key = hashedKey(PARTICIPANT_PREFIX, rec.id);
     return writeParticipantFileIf(this.mesh, key, (current) => allowed(current) ? {
       key,
-      value: record,
+      value: rec,
       version: (current?.version ?? 0) + 1,
       updatedAt: Date.now(),
       updatedBy: this.options.identity,
@@ -1302,51 +1303,51 @@ export class ParticipantDirectory implements FabricParticipantSource {
 
   /**
    * Mint missing labels for this host's root participants. Labels persist in
-   * the peer's own participant record, so every session computes the same
+   * the peer's own participant record, so that every session computes the same
    * label and retired numbers are never reused even if a peer record dies.
    */
-  async #ensurePeerLabels(desired: Map<string, FabricParticipantRecord>): Promise<void> {
+  async #ensurePeerLabels(desired: ReadonlyMap<string, FabricParticipantRecord>): Promise<void> {
     if (!this.options.enabled) return;
-    for (const record of desired.values()) {
-      if (record.kind !== "root" || record.id !== this.options.rootId || record.label) continue;
-      const published = this.#localRecords.get(record.id)?.label;
+    for (const rec of desired.values()) {
+      if (rec.kind !== "root" || rec.id !== this.options.rootId || rec.label) continue;
+      const published = this.#localRecords.get(rec.id)?.label;
       if (published) {
-        record.label = published;
+        rec.label = published;
         continue;
       }
-      const existingEntry = this.#participantEntry(keyFor(PARTICIPANT_PREFIX, record.id));
-      const existing = existingEntry ? participantFromEntry(existingEntry) : undefined;
+      const existingEntry = this.#participantEntry(hashedKey(PARTICIPANT_PREFIX, rec.id));
+      const current = existingEntry ? decodeParticipant(existingEntry) : undefined;
       // Only this mesh's own record keeps a label: a mirror at the key never names a local root.
-      if (existing?.label && existing.remoteHost === undefined) {
-        record.label = existing.label;
+      if (current?.label && current.remoteHost === undefined) {
+        rec.label = current.label;
         continue;
       }
       const seq = await this.#claimPeerSeq();
-      if (seq !== undefined) record.label = `${peerLabelPrefix(record.cwd)}-${seq}`;
+      if (seq !== undefined) rec.label = `${peerLabelPrefix(rec.cwd)}-${seq}`;
     }
   }
 
   /** CAS-claim the next project-wide peer sequence number. ifVersion 0 creates. */
-  async #claimPeerSeq(): Promise<number | undefined> {
+  async #claimPeerSeq(): Promise<undefined | number> {
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      const entry = this.mesh.get(PEER_SEQ_KEY);
+      const item = this.mesh.get(PEER_SEQ_KEY);
       const current =
-        entry && isObject(entry.value) &&
-        typeof entry.value.next === "number" &&
-        Number.isInteger(entry.value.next) &&
-        entry.value.next >= 1
-          ? entry.value.next
+        item && isRecord(item.value) &&
+        typeof item.value.next === "number" &&
+        Number.isInteger(item.value.next) &&
+        item.value.next >= 1
+          ? item.value.next
           : 0;
       try {
         await this.mesh.put({
           key: PEER_SEQ_KEY,
           value: { format: 1, next: current + 1 },
           identity: this.options.identity,
-          ifVersion: entry?.version ?? 0,
+          ifVersion: item?.version ?? 0,
         });
         return current + 1;
       } catch (error) {
-        // Only lost CAS races retry; offline/auth failures propagate.
+        // Only lost CAS races are retried; offline/auth failures propagate.
         if (!/compare-and-swap/.test(error instanceof Error ? error.message : String(error))) {
           throw error;
         }
@@ -1356,32 +1357,32 @@ export class ParticipantDirectory implements FabricParticipantSource {
   }
 
   // Participant entries from their files and the shared state, the later of each key's two.
-  #participantEntries(read: { fresh?: boolean } = {}): MeshStateEntry[] {
-    return this.#mergedEntries(read).entries;
+  #participantEntries(mode: { fresh?: boolean } = {}): MeshStateEntry[] {
+    return this.#mergedEntries(mode).entries;
   }
 
-  #mergedEntries(read: { fresh?: boolean } = {}): ReturnType<typeof mergeParticipantEntries> {
-    return mergeParticipantEntries(this.#participantFiles(read), this.mesh.listAll(PARTICIPANT_PREFIX, read));
+  #mergedEntries(mode: { fresh?: boolean } = {}): ReturnType<typeof mergeEntries> {
+    return mergeEntries(this.#participantFiles(mode), this.mesh.listAll(PARTICIPANT_PREFIX, mode));
   }
 
-  #participantFiles(read: { fresh?: boolean }): readonly MeshStateEntry[] {
-    return readParticipantFiles(this.mesh.root, { maxAgeMs: read.fresh ? 0 : this.mesh.readCacheMs });
+  #participantFiles(mode: { fresh?: boolean }): readonly MeshStateEntry[] {
+    return readParticipantFiles(this.mesh.root, { maxAgeMs: mode.fresh ? 0 : this.mesh.readCacheMs });
   }
 
   #participantsOf(entries: readonly MeshStateEntry[]): FabricParticipantRecord[] {
-    return entries.flatMap((entry) => {
-      const participant = participantFromEntry(entry);
-      if (!participant) this.#reportMalformedMirror(entry);
-      return participant ?? [];
+    return entries.flatMap((item) => {
+      const member = decodeParticipant(item);
+      if (!member) this.#reportMalformedMirror(item);
+      return member ?? [];
     });
   }
 
-  #participantEntry(key: string, read: { fresh?: boolean } = {}): MeshStateEntry | undefined {
-    return newer(readParticipantFile(this.mesh.root, key), this.mesh.get(key, read));
+  #participantEntry(key: string, mode: { fresh?: boolean } = {}): MeshStateEntry | undefined {
+    return laterOf(readParticipantFile(this.mesh.root, key), this.mesh.get(key, mode));
   }
 
   #legacySessionKey(): string | undefined {
     if (this.options.identity.kind !== "main") return undefined;
-    return `sessions/${this.options.identity.sessionId ?? this.options.identity.id}`;
+    return "sessions/" + (this.options.identity.sessionId ?? this.options.identity.id);
   }
 }

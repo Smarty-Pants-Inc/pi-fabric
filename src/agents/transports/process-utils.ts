@@ -14,7 +14,7 @@ import {
   type TaskCgroupBoundary,
 } from "./task-cgroup.js";
 import { taskScopeWrapperSource } from "./task-scope-wrapper.js";
-import { closeCapturedStderr, openCapturedStderr } from "../worker-stderr.js";
+import { captureWorkerStderr } from "../worker-stderr.js";
 
 /** A bounded tree observation ended without proof of descendant exit. */
 export class ProcessTreeCustodyUnconfirmedError extends Error {
@@ -317,7 +317,7 @@ export const spawnDetached = async (
   /** Ordinary workers need time to run their five-second execution-child cleanup. */
   termGraceMs = STOP_TERM_MS,
   executionCustodian = false,
-  /** Append the worker's own stderr here (bounded by the worker); absent keeps it discarded. */
+  /** Relay the worker's own stderr into this file, bounded per run; absent keeps it discarded. */
   stderrFile?: string,
 ): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; treeClosed?: Promise<void>; cgroup?: string; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void> }> => {
   // No PR observer or timer is created on the unscoped/unsupported path.
@@ -377,8 +377,9 @@ export const spawnDetached = async (
     } catch { return false; }
     finally { if (fd !== undefined) fs.closeSync(fd); }
   };
-  const stderr = openCapturedStderr(stderrFile, childEnvironment);
-  const child = spawn(scope?.executable ?? runtime, scope ? [
+  const captured = captureWorkerStderr(stderrFile, childEnvironment, runtime);
+  const stderr = captured.stdio;
+  const child = captured.during(() => spawn(scope?.executable ?? runtime, scope ? [
     "--user", "--scope", `--slice=${scope.slice}`, "--quiet", "--collect", `--unit=${scopeUnit}`,
     ...(capped ? taskScopeProperties(memoryMaxBytes) : []), "--",
     "/bin/sh", "-c", capped ? taskScopeShim(gateFd) : 'while IFS= read -r line; do printf "%s\\n" "$line"; done < /proc/self/cgroup > "$1.cgroup" || exit 125; printf "admitted %s" "$2" > "$1" || exit 125; shift 2; exec "$@"',
@@ -390,8 +391,7 @@ export const spawnDetached = async (
     stdio: capped
       ? ["ignore", "ignore", stderr, ...(tracksExecution ? ["ipc" as const] : []), "pipe"]
       : tracksExecution ? ["ignore", "ignore", stderr, "ipc"] : ["ignore", "ignore", stderr],
-  });
-  closeCapturedStderr(stderr);
+  }));
   let spawnError: Error | undefined;
   child.once("error", error => { spawnError = error; });
   const gate = capped ? child.stdio[gateFd] as import("node:stream").Writable | null : null;

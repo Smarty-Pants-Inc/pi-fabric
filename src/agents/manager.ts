@@ -84,7 +84,7 @@ import { ARCHIVE_PENDING_FILE, ACTOR_RUN_ARCHIVE_PENDING_FILE, stageRunArchive, 
 import { ActorChildCompletionStore } from "../actors/child-completions.js";
 import { HerdrTransport } from "./transports/herdr-transport.js";
 import { LocaltermTransport } from "./transports/localterm-transport.js";
-import { ProcessTransport } from "./transports/process-transport.js";
+import { ProcessTransport, fabricWorkerProvenance } from "./transports/process-transport.js";
 import { scriptSpawnArgs } from "./transports/process-utils.js";
 import { ScreenTransport } from "./transports/screen-transport.js";
 import { TmuxTransport } from "./transports/tmux-transport.js";
@@ -117,6 +117,7 @@ import type {
   AgentTransportAdapter,
   AgentTransportHandle,
   AgentTransportLaunch,
+  FabricWorkerProvenance,
   AgentPlacementAdmission,
   AgentUsage,
 } from "./types.js";
@@ -1479,6 +1480,8 @@ export class AgentManager {
   readonly #parentOwnedRunRoot: boolean;
   readonly #retention: FabricRetentionConfig;
   readonly #workerPath: string;
+  /** Recorded at construction, while the loaded release is on disk: is #workerPath its Fabric worker? */
+  readonly #knownFabricWorker: FabricWorkerProvenance | undefined;
   readonly #sweepPath: string;
   readonly #fabricExtensionPath: string;
   readonly #piBinary: string;
@@ -1720,6 +1723,7 @@ export class AgentManager {
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
     this.#workerPath =
       options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
+    this.#knownFabricWorker = fabricWorkerProvenance(this.#workerPath);
     this.#sweepPath =
       options.sweepPath ?? fileURLToPath(new URL("../storage/sweep-main.js", import.meta.url));
     this.#fabricExtensionPath =
@@ -3665,6 +3669,9 @@ export class AgentManager {
           cwd: agentCwd,
           workerPath: runnerLaunch.workerPath,
           workerArguments: [...runnerLaunch.workerArguments],
+          // Provenance is host state: a runner returning another path never inherits it.
+          ...(this.#knownFabricWorker && runnerLaunch.workerPath === this.#workerPath
+            ? { knownFabricWorker: this.#knownFabricWorker } : {}),
           attribution,
           // Apply mesh credentials first, then replace inherited actor identity with
           // this exact activation tuple (or clear it for non-actor children).
@@ -7837,7 +7844,7 @@ export class AgentManager {
               return;
             }
             const logSummary = summarizeRunLog(managed.runDirectory, 8);
-            const stderr = managed.transport.readStderr?.().trim();
+            const stderr = (await managed.transport.readStderr?.())?.trim();
             const diagnostic = [logSummary ? `last run log: ${logSummary}` : undefined, stderr ? `worker stderr: ${stderr}` : undefined]
               .filter(Boolean).join("; ");
             const failed = failedRecord(

@@ -28,7 +28,7 @@ import { waitForExecutionExit } from "./worker/execution-exit.js";
 import { createCrashFinisher } from "./worker/crash-finish.js";
 import { capCapturedStderr } from "./agents/worker-stderr.js";
 
-// The launcher may capture this process's stderr in a run-directory file: keep it bounded.
+// The launcher may relay this process's stderr into a bounded run-directory file.
 capCapturedStderr();
 
 // ProcessTransport's native channel transfers the execution cleanup obligation

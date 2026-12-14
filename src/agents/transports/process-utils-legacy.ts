@@ -7,7 +7,7 @@ import type { AgentNativeExitDiagnostic, AgentTransportLaunch } from "../types.j
 import { assertTransportLaunchAllowed } from "./launch-authority.js";
 import { terminateWindowsTree } from "../../child-process-tree.js";
 import { observeLinuxDescendants } from "./process-observation.js";
-import { closeCapturedStderr, openCapturedStderr } from "../worker-stderr.js";
+import { captureWorkerStderr } from "../worker-stderr.js";
 
 export interface ExecFileResult {
   stdout: string;
@@ -314,7 +314,7 @@ export const spawnDetached = async (
   /** Ordinary workers need time to run their five-second execution-child cleanup. */
   termGraceMs = STOP_TERM_MS,
   executionCustodian = false,
-  /** Append the worker's own stderr here (bounded by the worker); absent keeps it discarded. */
+  /** Relay the worker's own stderr into this file, bounded per run; absent keeps it discarded. */
   stderrFile?: string,
 ): Promise<{ pid: number; closed: Promise<void>; primaryExit?: Promise<void>; nativeExit?(): AgentNativeExitDiagnostic | undefined; stop(): Promise<void>; isAlive(): Promise<boolean>; lostContact(): string | undefined; stopDebt?(): string | undefined; forcedCleanupCount?(): number; remainingDescendantCount?(): number; waitForClose(): Promise<void> }> => {
   const runtime = await resolveScriptRuntime(runtimeOptionsForWorker(workerPath));
@@ -327,8 +327,9 @@ export const spawnDetached = async (
   const scopeRoot = scope ? fs.mkdtempSync(path.join(os.tmpdir(), "fabric-scope-")) : undefined;
   const marker = scopeRoot ? path.join(scopeRoot, "admitted") : undefined;
   const childEnvironment = childProcessEnvironment(environment);
-  const stderr = openCapturedStderr(stderrFile, childEnvironment);
-  const child = spawn(scope?.executable ?? runtime, scope ? [
+  const captured = captureWorkerStderr(stderrFile, childEnvironment, runtime);
+  const stderr = captured.stdio;
+  const child = captured.during(() => spawn(scope?.executable ?? runtime, scope ? [
     "--user", "--scope", `--slice=${scope.slice}`, "--quiet", "--collect", "--",
     "/bin/sh", "-c", 'printf admitted > "$1" || exit 125; shift; exec "$@"',
     "fabric-scope", marker!, runtime, workerPath, ...workerArguments,
@@ -337,8 +338,7 @@ export const spawnDetached = async (
     env: childEnvironment,
     detached: process.platform !== "win32",
     stdio: tracksExecution ? ["ignore", "ignore", stderr, "ipc"] : ["ignore", "ignore", stderr],
-  });
-  closeCapturedStderr(stderr);
+  }));
   let spawnError: Error | undefined;
   child.once("error", error => { spawnError = error; });
   if (!child.pid) {

@@ -597,12 +597,24 @@ export interface AgentRunCarryOver {
   usage: AgentUsage;
 }
 
+/** A worker path proven, while its release was on disk, to be a loaded Fabric release's worker. */
+export interface FabricWorkerProvenance {
+  /** The configured path, resolved but not canonicalized. */
+  workerPath: string;
+  canonicalWorker: string;
+  /** Canonical release root. */
+  root: string;
+}
+
 export interface AgentTransportLaunch {
   id: string;
   name: string;
   cwd: string;
   workerPath: string;
   workerArguments: string[];
+  /** Host-recorded: workerPath is this manager's own Fabric release worker. Only such a
+   * worker is replaced by the active release if it disappears; never set from runner input. */
+  knownFabricWorker?: FabricWorkerProvenance;
   needs?: string[];
   requires?: string[];
   /** Host-derived incompatibility, never accepted from guest arguments. */
@@ -717,7 +729,7 @@ export interface AgentTransportHandle {
    * launcher verified the capped scope receipt; uncapped/fallback launches omit it. */
   cgroup?: string;
   /** Bounded diagnostic tail for workers that fail before writing a status record. */
-  readStderr?(): string;
+  readStderr?(): string | Promise<string>;
   isAlive(options?: AgentTransportObservationOptions): Promise<boolean>;
   stop(options?: AgentTransportObservationOptions): Promise<void>;
 }

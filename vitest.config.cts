@@ -75,10 +75,6 @@ const policyConstants = (name: string) => ({
 });
 
 const keptMainSuites = ["tests/main-provider-attempt-real-pi.test.ts", "tests/main-provenance.test.ts"];
-// These suites read recorded fixtures that are still under review. The default project is the only
-// one whose include matches them, so excluding them here keeps every shard, related selection and
-// platform from running them. Delete this list when that review ends.
-const heldFixtureSuites = ["tests/actor-activation-filter.test.ts", "tests/worker-activation-recorded.test.ts"];
 
 const sharedTests = {
   environment: "node",
@@ -111,7 +107,7 @@ module.exports = {
       {
         cacheDir,
         define: policyConstants("missing"),
-        test: { ...sharedTests, name: "default", exclude: [...excludedSuites, ...keptMainSuites, ...heldFixtureSuites,
+        test: { ...sharedTests, name: "default", exclude: [...excludedSuites, ...keptMainSuites,
           "tests/session-entry-retention.test.ts", "tests/host-policy.test.ts",
           "tests/process-slice-scope-e2e.test.ts", publishOutcomes] },
       },

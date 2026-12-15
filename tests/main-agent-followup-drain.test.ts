@@ -473,6 +473,20 @@ describe("Main followUp drain (unit)", () => {
     idle.state.idle = true;
     idle.emit("agent_settled", { outcome: "completed" }, idle.ctx);
     expect(idle.sent).toHaveLength(3);
+    // fs-r5-fuloss: many small followUps are bounded by count too, so a backlog spans boundaries.
+    const many = setup();
+    const ids = Array.from({ length: 45 }, (_, index) =>
+      many.main.deliverAgent({ from: from("a"), message: `m${index}`, delivery: "followUp" }).messageId);
+    vi.advanceTimersByTime(120_000);
+    const sizes: number[] = [];
+    for (let boundary = 0; boundary < 4; boundary++) {
+      const before = many.sent.length;
+      many.emit("turn_end", toolTurn, many.ctx);
+      sizes.push(many.sent.slice(before).reduce((sum, entry) => sum + (entry.message.details.items?.length ?? 1), 0));
+    }
+    expect(sizes).toEqual([FOLLOW_UP_LIMITS.batchItems, FOLLOW_UP_LIMITS.batchItems, 5, 0]);
+    expect(many.sent.every(entry => entry.options.deliverAs === "steer" && entry.message.details.flushed)).toBe(true);
+    expect(many.sent.flatMap(entry => entry.message.details.items.map((item: { id: string }) => item.id))).toEqual(ids);
   });
 
   it("journals held followUps (0600) and replays them once after a restart", () => {

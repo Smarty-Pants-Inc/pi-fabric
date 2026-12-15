@@ -317,10 +317,12 @@ describe("Main followUp retention (unit)", () => {
       main.deliverAgent(wake("r1", "repo#7/state", "reviewer"));          // same key, another sender
       if (stage !== "held") {
         vi.advanceTimersByTime(120_000);
+        firstPi.emit("turn_end", toolTurn, busyContext(entries));             // one bounded batch per boundary
         firstPi.emit("turn_end", toolTurn, busyContext(entries));             // all handed to Pi
+        expect(firstPi.sent.slice(1).map(entry => entry.message.details.items.length)).toEqual([FOLLOW_UP_LIMITS.batchItems, 37 - FOLLOW_UP_LIMITS.batchItems]);
         expect(delivered(firstPi.sent.slice(1))).toEqual(["plain", ...burst.map((_, index) => `head h${index + 1}`), "head x1", "head r1"]);
         if (stage === "in the session") {
-          entries.push({ type: "custom_message", customType: "pi-fabric-agent-message", details: firstPi.sent[1]!.message.details });
+          for (const entry of firstPi.sent.slice(1)) entries.push({ type: "custom_message", customType: "pi-fabric-agent-message", details: entry.message.details });
           firstPi.emit("turn_end", toolTurn, busyContext(entries));           // confirmed: all originals leave the journal
           expect(fs.existsSync(journal)).toBe(false);
         }

@@ -341,6 +341,11 @@ export const FOLLOW_UP_LIMITS = {
    * to the rendered size.
    */
   batchBytes: 64 * 1024,
+  /**
+   * At most this many held followUps go in one flushed or released message, so a backlog (one held
+   * through a long provider backoff, fs-r5-fuloss) reaches a busy Main over several tool boundaries.
+   */
+  batchItems: 20,
 } as const;
 
 const serializableData = (value: unknown): unknown => {
@@ -2109,8 +2114,22 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (!this.#held.length || this.#suspended || this.#reloading || this.#providerAttemptInFlight) return;
     if (this.#halted || this.#context?.signal?.aborted) { this.#release(false); return; }
     if (this.#providerHeld()) { this.#scheduleProviderWake(); return; }
-    // A successful automatic retry can recover within the same run, without agent_start.
-    if (this.#providerReleaseUntil !== undefined) { this.#release(true); return; }
+    // A successful automatic retry can recover within the same run, without agent_start. Still failed,
+    // or at idle, the release is the provider attempt or the wake. Recovered while Main is busy, the
+    // backlog takes this boundary's bounded flush like any busy followUp: Pi reads its own followUp
+    // queue only when the tool loop ends, so a release there arrived as one huge turn (fs-r5-fuloss).
+    const releasedUntil = this.#providerReleaseUntil;
+    if (releasedUntil === undefined) { this.#flushBoundary(through); return; }
+    if (this.#providerFailed || this.#context?.isIdle() !== false) { this.#release(true); return; }
+    const before = this.#held.map(item => item.id);
+    this.#flushBoundary(through);
+    const remaining = new Set(this.#held.map(item => item.id));
+    const messageIds = before.filter(id => !remaining.has(id));
+    if (!this.#held.length) this.#providerReleaseUntil = undefined;
+    if (messageIds.length) this.onProviderWakeReleased?.({ until: new Date(releasedUntil).toISOString(), messageIds });
+  }
+
+  #flushBoundary(through: number): void {
     // A replayed reload-time steer/nextTurn keeps its own mode, even when Main is busy.
     while (this.#held[0]?.deliverAs !== undefined) {
       const first = this.#held[0]!;
@@ -2119,10 +2138,11 @@ export class MainAgentController implements FabricMainAgentTarget {
     const now = Date.now();
     let due = 0;
     let bytes = 0;
-    while (due < this.#held.length && this.#held[due]!.deliverAs === undefined && this.#held[due]!.sentAt <= through &&
+    while (due < this.#held.length && due < FOLLOW_UP_LIMITS.batchItems &&
+      this.#held[due]!.deliverAs === undefined && this.#held[due]!.sentAt <= through &&
       this.#due(this.#held[due]!.sentAt, now)) {
       bytes += itemBytes(this.#held[due]!);
-      // A byte-bounded FIFO prefix per boundary; the rest waits for the next one.
+      // A byte- and item-bounded FIFO prefix per boundary; the rest waits for the next one.
       if (due > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;
       due++;
     }
@@ -2962,7 +2982,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (first.deliverAs === undefined) {
         count = 0;
         let bytes = 0;
-        while (count < this.#held.length && this.#held[count]!.deliverAs === undefined) {
+        while (count < this.#held.length && count < FOLLOW_UP_LIMITS.batchItems && this.#held[count]!.deliverAs === undefined) {
           bytes += itemBytes(this.#held[count]!);
           if (count > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;
           count++;

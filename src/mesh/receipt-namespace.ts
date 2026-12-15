@@ -51,8 +51,17 @@ const syncLeaf = (prepared: ReceiptNamespace): boolean => {
  * exactly syncPathNamespace, the barrier these callers used before.
  */
 export const receiptDirectoryBarrier = (prepared: ReceiptNamespace | undefined) => (directory: string): void => {
-  if (!unchanged(prepared, directory) || !syncLeaf(prepared)) syncPathNamespace(directory);
+  if (!syncPreparedLeaf(prepared, directory)) syncPathNamespace(directory);
 };
+
+/**
+ * The fast half of receiptDirectoryBarrier, for a single-writer file replaced repeatedly in one prepared
+ * directory (the bridge checkpoint, fs-r5-bridgecost): a fresh leaf fsync while the prepared namespace still
+ * names `directory` before and after it. False means nothing was proven: the caller owes the complete barrier
+ * (and should prepare again).
+ */
+export const syncPreparedLeaf = (prepared: ReceiptNamespace | undefined, directory: string): prepared is ReceiptNamespace =>
+  unchanged(prepared, directory) && syncLeaf(prepared);
 
 type FileIdentity = Pick<fs.Stats, "dev" | "ino"> | Pick<fs.BigIntStats, "dev" | "ino">;
 export type LiveNamespaceBarrier = (file: string, fd: number, receipt: FileIdentity) => void;

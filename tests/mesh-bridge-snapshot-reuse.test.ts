@@ -42,7 +42,7 @@ vi.mock("node:crypto", async (importOriginal) => {
   } };
 });
 
-const { MeshBridge, StoreBridgeSide } = await import("../src/mesh/bridge.js");
+const { MeshBridge, StoreBridgeSide, bridgeSnapshotWork } = await import("../src/mesh/bridge.js");
 const { MeshStore } = await import("../src/mesh/store.js");
 const { SqliteStateBackend } = await import("../src/mesh/state-backend.js");
 const { SqliteStateStore } = await import("../src/mesh/state-sqlite.js");
@@ -500,6 +500,60 @@ describe("SQLite bridge snapshot reuse is capture-local", () => {
     ]));
     expect(f.changes.splice(0)).toEqual(["presence"]);
     m.expectAttempts(Array<boolean>(5).fill(false), Array<boolean>(6).fill(false));
+  });
+
+  // fs-r5-bridgecost (C): within one database lineage a SQLite row's version names its content, so a full snapshot
+  // re-serializes only rows whose version changed. A no-op or lease-renewal-only wake serializes no row at all, and
+  // every hashed text is still the canonical key-sorted JSON that contentDigest hashed before.
+  it("serializes only changed rows, none for renewals, and hashes the same canonical bytes", async () => {
+    const work = () => { const at = bridgeSnapshotWork.rowObjectsSerialized; return () => bridgeSnapshotWork.rowObjectsSerialized - at; };
+    const objects = (value: unknown): number => typeof value !== "object" || value === null ? 0
+      : 1 + (Array.isArray(value) ? value : Object.values(value)).reduce<number>((sum, member) => sum + objects(member), 0);
+    const f = await fixture();
+    let since = work();
+    f.subscribe();
+    const initial = frames().at(-1)!;
+    expect(since()).toBeGreaterThan(0);
+    clearInputs();
+    since = work();
+    await f.fire();
+    expect(since()).toBe(0);
+    expect(frames()).toEqual([]);
+    // A new version of one row with identical content: a full snapshot that serializes that row alone, and
+    // hashes exactly the bytes of the first snapshot.
+    const relayParticipant = f.relay.participants[0]!;
+    const relayKey = key("participants", relayParticipant.id);
+    const current = f.store.get(relayKey, { fresh: true })!;
+    await f.store.put({ key: relayKey, identity: current.updatedBy, value: Object.fromEntries(Object.entries(current.value as object).reverse()) });
+    since = work();
+    await f.fire();
+    expect(since()).toBe(objects(current.value) + objects(current.updatedBy));
+    expect(frames().at(-1)).toEqual(initial);
+    expect(f.changes).toEqual([]);
+    // Lease renewal only: no snapshot after the row rewrite, no row serialized, the lease wake still emitted.
+    f.renew(NOW + 90_000);
+    since = work();
+    await f.fire();
+    expect(since()).toBe(0);
+    expect(frames()).toHaveLength(1);
+    expect(f.changes.splice(0)).toEqual(["lease"]);
+    // Changed content: only that row again, and the digest moves.
+    const running = { ...(current.value as object), status: "running" };
+    await f.store.put({ key: relayKey, identity: current.updatedBy, value: running });
+    since = work();
+    await f.fire();
+    expect(since()).toBe(objects(running) + objects(current.updatedBy));
+    expect(frames().at(-1)).not.toEqual(initial);
+    expect(JSON.parse(frames().at(-1)!.content).relays).toEqual(expect.arrayContaining([
+      expect.objectContaining({ value: expect.objectContaining({ id: relayParticipant.id, status: "running" }) }),
+    ]));
+    expect(f.changes.splice(0)).toEqual(["presence"]);
+    // The hashed texts are canonical: re-serializing them with the original key-sorting replacer is the identity.
+    const sorted = (_key: string, item: unknown) => typeof item === "object" && item !== null && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item;
+    for (const frame of [initial, ...frames()]) {
+      for (const text of [frame.content, frame.topology]) expect(JSON.stringify(JSON.parse(text), sorted)).toBe(text);
+    }
   });
 
   it("debounces renewMirroredLeases without hiding native lease changes or leaving retries", async () => {

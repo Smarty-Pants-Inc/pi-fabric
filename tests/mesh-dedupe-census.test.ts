@@ -168,8 +168,9 @@ describe.skipIf(!supported)("dedupe census", () => {
     for (const writer of [store, racing, store]) {
       await expect(writer.publish(packet(`refused-${randomUUID()}`))).rejects.toBeInstanceOf(MeshDedupeStoreFullError);
     }
-    expect(observed.locked()).toBe(5);
-    // Every refusal listed; n2's receipt went with the first of them, the protected intents never.
+    // Every refusal listed; the first deferred, n2's receipt went in a bounded slice, and it listed again.
+    expect(observed.locked()).toBe(6);
+    // The protected intents never went.
     expect(pendingNames(store)).toBe(4);
     expect(keyCount(store)).toBe(4);
     expect(store.read().filter(event => event.dedupeKey).map(event => event.id)).toEqual([first.id, second.id]);
@@ -315,9 +316,10 @@ describe.skipIf(!supported)("dedupe census", () => {
     for (const key of ["uncounted-1", "uncounted-2", "uncounted-3"]) await store.publish(packet(key));
     expect(observed.locked()).toBe(1);
     expect(keyCount(store)).toBe(cap + 4);
-    // Credit spent: the listing counts, evicts the four settled receipts, and refuses.
+    // Credit spent: the listing counts and defers, bounded slices evict the four settled receipts off that
+    // full count (no further listing), and admission lists again and refuses.
     await expect(store.publish(packet("counted"))).rejects.toBeInstanceOf(MeshDedupeStoreFullError);
-    expect(observed.locked()).toBe(2);
+    expect(observed.locked()).toBe(3);
     expect(keyCount(store)).toBe(cap);
     expect(pendingNames(store)).toBe(cap);
   }, 60_000);

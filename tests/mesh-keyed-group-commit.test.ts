@@ -381,8 +381,9 @@ describe.skipIf(!linux)("keyed group commit", () => {
 
   it("at receipt capacity, an exact retry queued ahead of a new key keeps its original event, never a duplicate", async () => {
     // The store holds its cap of 32 distinct keys. An exact retry of the oldest key and a new key share a
-    // hold: the retry answers from the oldest receipt, then the new key's admission evicts that receipt.
-    // As a single publish, the retry returns its original event and the new key commits next.
+    // hold: the retry answers from the oldest receipt, then the new key's admission defers
+    // and a bounded eviction slice removes that receipt. As a single publish, the retry returns its original
+    // event and the new key commits next.
     const cap = 32;
     const { root, archiveDir, store, seed } = await setup({ maxDedupeReceipts: cap });
     const packet = (key: string) => ({ topic: "mesh.group", from, dedupeKey: key, text: key });
@@ -401,16 +402,20 @@ describe.skipIf(!linux)("keyed group commit", () => {
     expect(live(root).map(row => row.dedupeKey)).toEqual([undefined, "oldest", ...Array.from({ length: cap - 1 }, (_, index) => `fill-${index + 2}`), "new"]);
     expect(fs.existsSync(receiptPath(root, "oldest"))).toBe(false);
     expect(JSON.parse(fs.readFileSync(receiptPath(root, "new"), "utf8"))).toEqual(event);
-    // The replayed receipt is fsynced exactly once, before the eviction. One hold took both (the new key's):
-    // then under it, during the new key's admission, before its anchor. Only if that hold's admission had
-    // stopped after the replay (KEYED_GROUP_MAX_ADMIT_MS) is it fsynced after the replay's own release.
-    const holds = holdsOf(barriers, path.join(archiveDir, "sequence-index", "0"));
+    // One hold anchored the new key. The replayed receipt is fsynced exactly once, before its eviction: by the
+    // replay after its own release, or, if the eviction slice (a hold of its own, which anchors nothing) came
+    // first, under that slice before it removes the receipt and pays the receipt-directory barrier.
+    const shard = path.join(archiveDir, "sequence-index", "0");
+    const anchoring = new Set(barriers.calls.filter(call => call.directory && call.path === shard).map(call => call.hold));
+    const holds = holdsOf({ ...barriers, calls: barriers.calls.filter(call => anchoring.has(call.hold)) }, shard);
     expect(holds.map(hold => hold.sequences)).toEqual([[event.sequence]]);
-    const oldest = receiptPath(root, "oldest"), calls = holds[0]!.calls;
-    const confirmed = [...calls, ...barriers.free].filter(call => call.path === oldest);
+    const oldest = receiptPath(root, "oldest");
+    const confirmed = [...barriers.calls, ...barriers.free].filter(call => call.path === oldest);
     expect(confirmed.map(call => call.op)).toEqual(["fsyncSync"]);
     if (confirmed[0]!.hold) {
-      expect(calls.indexOf(confirmed[0]!)).toBeLessThan(calls.findIndex(call => call.path.endsWith(".tmp")));
+      expect(anchoring.has(confirmed[0]!.hold)).toBe(false);
+      const slice = barriers.calls.filter(call => call.hold === confirmed[0]!.hold);
+      expect(slice.indexOf(confirmed[0]!)).toBeLessThan(slice.findIndex(call => call.directory && call.path === path.dirname(oldest)));
     }
     expect(await store.publish(packet("new"))).toEqual(event);
     store.closeState();

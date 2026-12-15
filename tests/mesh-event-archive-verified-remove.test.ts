@@ -107,13 +107,19 @@ it.runIf(process.platform === "linux")("refuses a receipt swapped after its age 
   expect(swapped).toBe(true);
   expect(receiptRemovals(file)).toEqual([]);
   expect(JSON.parse(readFileSync(file, "utf8") as string).id).toBe("successor-id");
-  expect(probe.calls).toEqual([{ target: file, ino, deleter: "meshDedupeReceiptPrune", removed: false }]);
+  // The judgment is off `.lock` now: the eviction slice re-validates the judged identity
+  // under `.lock` and refuses the successor before any removal is attempted. The old inode was never removed.
+  expect(probe.calls).toEqual([]);
+  expect(fs.lstatSync(file).ino).not.toBe(ino);
 });
 
 it.runIf(process.platform === "linux")("verifies an unchanged expired receipt by its judged inode (dry run)", async () => {
   const { file, ino, store } = seed();
-  await expect(publishNew(store)).resolves.toMatchObject({ dedupeKey: "new" });
-  expect(probe.calls[0]).toEqual({ target: file, ino, deleter: "meshDedupeReceiptPrune", removed: true });
+  // A dry run frees nothing: admission, which counts again under `.lock` after each bounded eviction, still
+  // finds the store full and finally refuses rather than admit past the cap.
+  await expect(publishNew(store)).rejects.toBeInstanceOf(MeshDedupeStoreFullError);
+  expect(probe.calls.length).toBeGreaterThan(0);
+  for (const call of probe.calls) expect(call).toEqual({ target: file, ino, deleter: "meshDedupeReceiptPrune", removed: true });
   expect(receiptRemovals(file)).toEqual([]);
   expect(fs.existsSync(file)).toBe(true); // dry run: nothing was deleted
 });
@@ -124,8 +130,11 @@ it("off Linux runs main's removal as the fallback and propagates its failure", a
   try {
     probe.dryRun = false;
     const first = seed();
-    await expect(publishNew(first.store)).resolves.toMatchObject({ dedupeKey: "new" });
-    expect(receiptRemovals(first.file)).toEqual([first.file]);
+    // The fallback's removals are recorded no-ops here: as with a dry run, admission's own count still finds
+    // the store full after each bounded eviction and finally refuses.
+    await expect(publishNew(first.store)).rejects.toBeInstanceOf(MeshDedupeStoreFullError);
+    expect(receiptRemovals(first.file).length).toBeGreaterThan(0);
+    expect(new Set(receiptRemovals(first.file))).toEqual(new Set([first.file]));
     expect(probe.calls[0]).toMatchObject({ target: first.file, deleter: "meshDedupeReceiptPrune", removed: true });
 
     probe.calls = []; failRemoval = true;

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MESH_ARCHIVE_CONFIG } from "../src/mesh/archive.js";
 import { MeshStore, type MeshStoreOptions } from "../src/mesh/store.js";
 import { MeshDedupeStoreFullError } from "../src/mesh.js";
+import { verifiedRemoveTestHooks } from "../src/storage/verified-remove.js";
 
 const roots: string[] = [];
 const from = { id: "session:retention", name: "retention", kind: "main" as const };
@@ -45,6 +46,7 @@ const compact = async (store: MeshStore) => {
 };
 
 afterEach(() => {
+  delete verifiedRemoveTestHooks.beforeOpen;
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -384,6 +386,137 @@ describe("durable mesh dedupe receipt retention", () => {
     expect(rejected).toBeInstanceOf(MeshDedupeStoreFullError);
     expect(fs.readFileSync(path.join(store.root, "events.jsonl"))).toEqual(before);
     expect(settled(store)).toHaveLength(cap);
+  });
+
+  // At the default cap one keyed publish held the fleet mesh lock for 13-14 s while it read,
+  // parsed and sorted every receipt and evicted 5,000 of them. Candidate discovery belongs off `.lock`; each hold
+  // may then remove at most one slice. Observed through the real lock directory and its owner token.
+  const EVICTION_SLICE = 256; // DEDUPE_EVICTION_SLICE in src/mesh/event-log.ts.
+  const lockProbe = (store: MeshStore) => {
+    const lock = path.join(store.root, ".lock");
+    const directory = path.join(store.root, "event-receipts") + path.sep;
+    const read = fs.readFileSync;
+    const holder = (): string | undefined => {
+      try { return String(Reflect.apply(read, fs, [path.join(lock, "owner"), "utf8"])).split("\n")[0]; }
+      catch { return undefined; }
+    };
+    const payloads: Array<{ file: string; holder: string | undefined }> = [];
+    const removals: Array<{ file: string; holder: string | undefined }> = [];
+    vi.spyOn(fs, "readFileSync").mockImplementation((...args) => {
+      const file = args[0];
+      const result = Reflect.apply(read, fs, args);
+      if (typeof file === "string" && file.startsWith(directory) && /^[a-f0-9]{64}\.json$/.test(path.basename(file))) {
+        payloads.push({ file, holder: fs.existsSync(lock) ? holder() : undefined });
+      }
+      return result;
+    });
+    verifiedRemoveTestHooks.beforeOpen = target => {
+      if (target.startsWith(directory)) removals.push({ file: target, holder: fs.existsSync(lock) ? holder() : undefined });
+    };
+    const perHold = () => {
+      const holds = new Map<string, number>();
+      for (const { holder: token } of removals) holds.set(String(token), (holds.get(String(token)) ?? 0) + 1);
+      return holds;
+    };
+    return { payloads, removals, perHold };
+  };
+
+  it.skipIf(process.platform !== "linux")("at the cap, reads receipt payloads off .lock and removes at most one slice per .lock hold", async () => {
+    clock();
+    const cap = 6000, batch = 300; // A low-water batch larger than one slice.
+    const store = roomy(cap);
+    const seeds = await seed(store, cap);
+    const probe = lockProbe(store);
+    const event = await store.publish(packet("fresh"));
+    expect(event.sequence).toBe(seeds[cap - 1]!.sequence + 1);
+    const others = probe.payloads.filter(read => read.file !== receipt(store, "fresh"));
+    // Every other receipt is judged once, and none of those payload reads happens while `.lock` is held.
+    expect(others.filter(read => read.holder !== undefined).length).toBeLessThanOrEqual(EVICTION_SLICE);
+    expect(others.filter(read => read.holder === undefined)).toHaveLength(cap);
+    // Exactly the low-water batch, oldest first, removed only under `.lock`, at most one slice per hold.
+    expect(probe.removals).toHaveLength(batch);
+    expect(probe.removals.every(removal => removal.holder !== undefined)).toBe(true);
+    const holds = probe.perHold();
+    expect(holds.size).toBe(Math.ceil(batch / EVICTION_SLICE));
+    expect(Math.max(...holds.values())).toBeLessThanOrEqual(EVICTION_SLICE);
+    for (const index of [0, batch - 1, batch, cap - 1]) {
+      expect(fs.existsSync(receipt(store, `seed-${index}`))).toBe(index >= batch);
+    }
+    expect(settled(store)).toHaveLength(cap - batch + 1);
+    expect(await store.publish(packet("fresh"))).toEqual(event);
+  }, 60_000);
+
+  it("re-validates each off-lock candidate under .lock: a replaced receipt or a new intent keeps its key and still counts", async () => {
+    clock();
+    const cap = 40; // Batch of two.
+    const store = roomy(cap);
+    const seeds = await seed(store, cap);
+    const directory = path.join(store.root, "event-receipts");
+    const lock = path.join(store.root, ".lock");
+    const read = fs.readFileSync;
+    let unlocked = 0, changed = false;
+    const replacement = JSON.stringify(seeds[0]);
+    vi.spyOn(fs, "readFileSync").mockImplementation((...args) => {
+      const result = Reflect.apply(read, fs, args);
+      const file = args[0];
+      if (!changed && typeof file === "string" && path.dirname(file) === directory &&
+          /^[a-f0-9]{64}\.json$/.test(path.basename(file)) && !fs.existsSync(lock) && ++unlocked === cap) {
+        // After the off-lock judgment of every candidate, before any slice: the oldest receipt is replaced by an
+        // identical copy (a new inode) and the next one gains a pending intent.
+        changed = true;
+        fs.writeFileSync(`${receipt(store, "seed-0")}.copy`, replacement);
+        fs.renameSync(`${receipt(store, "seed-0")}.copy`, receipt(store, "seed-0"));
+        fs.writeFileSync(receipt(store, "seed-1", ".pending.json"), JSON.stringify({
+          dedupeKey: "seed-1", reservedSequence: seeds[1]!.sequence, eventId: seeds[1]!.id, liveOffset: 0 }));
+      }
+      return result;
+    });
+    const event = await store.publish(packet("fresh"));
+    expect(changed).toBe(true);
+    expect(event.sequence).toBe(seeds[cap - 1]!.sequence + 1);
+    // Both refused keys still count, so the batch of two came from the next oldest receipts.
+    expect([0, 1, 2, 3, 4].map(index => fs.existsSync(receipt(store, `seed-${index}`)))).toEqual([true, true, false, false, true]);
+    expect(fs.readFileSync(receipt(store, "seed-0"), "utf8")).toBe(replacement);
+    expect(fs.existsSync(receipt(store, "seed-1", ".pending.json"))).toBe(true);
+    expect(settled(store)).toHaveLength(cap - 2 + 1);
+  });
+
+  it("concurrent new keys at the cap all commit, oldest receipts go first, and the cap holds", async () => {
+    clock();
+    const cap = 40;
+    const store = roomy(cap);
+    await seed(store, cap);
+    const events = await Promise.all(Array.from({ length: 5 }, (_, index) => store.publish(packet(`burst-${index}`))));
+    expect(new Set(events.map(event => event.sequence)).size).toBe(5);
+    const names = settled(store);
+    expect(names.length).toBeLessThanOrEqual(cap);
+    for (let index = 0; index < 5; index++) expect(await store.publish(packet(`burst-${index}`))).toEqual(events[index]);
+    // Oldest first: an evicted seed is never younger than a kept one.
+    const kept = Array.from({ length: cap }, (_, index) => fs.existsSync(receipt(store, `seed-${index}`)));
+    expect(kept.indexOf(true)).toBe(cap - (names.length - 5));
+    expect(kept.slice(kept.indexOf(true)).every(Boolean)).toBe(true);
+  });
+
+  it("a batch at the cap defers before its first append and otherwise ends its committed prefix, never mid-append", async () => {
+    clock();
+    const cap = 40; // Batch of two: the third key meets the cap again.
+    const store = roomy(cap);
+    const seeds = await seed(store, cap);
+    const inputs = ["b-1", "b-2", "b-3"].map(packet);
+    const first = await store.publishBatch(inputs);
+    // The first key's admission deferred and was admitted after eviction; the third met the cap inside the
+    // hold, so the hold ended with the committed prefix (as at its event or time bound), unlocking nothing mid-append.
+    expect(first.map(event => event.dedupeKey)).toEqual(["b-1", "b-2"]);
+    expect(first.map(event => event.sequence)).toEqual([seeds[cap - 1]!.sequence + 1, seeds[cap - 1]!.sequence + 2]);
+    expect(fs.existsSync(receipt(store, "b-3"))).toBe(false);
+    expect(fs.existsSync(receipt(store, "b-3", ".pending.json"))).toBe(false);
+    // The caller continues from the first uncommitted input: it defers, evicts and commits next.
+    const rest = await store.publishBatch(inputs.slice(first.length));
+    expect(rest).toEqual([expect.objectContaining({ dedupeKey: "b-3", sequence: seeds[cap - 1]!.sequence + 3 })]);
+    expect(await store.publishBatch(inputs)).toEqual([...first, ...rest]);
+    expect(store.read().filter(event => event.dedupeKey?.startsWith("b-")).map(event => event.dedupeKey)).toEqual(["b-1", "b-2", "b-3"]);
+    expect(settled(store).length).toBeLessThanOrEqual(cap);
+    expect([0, 1, 2, 3, 4].map(index => fs.existsSync(receipt(store, `seed-${index}`)))).toEqual([false, false, false, false, true]);
   });
 
   it.each(["dedupeReceiptTtlMs", "maxDedupeReceipts"] as const)("rejects invalid %s bounds", option => {

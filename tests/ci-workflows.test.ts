@@ -459,7 +459,9 @@ describe("Public Linux packing and required checks", () => {
     const aggregate = jobs[`check-${platform}`] as Job;
     expect(aggregate.name).toBe(`check (${os})`);
     expect(Object.values(jobs).filter((job) => job.name === aggregate.name)).toHaveLength(1);
-    expect(aggregate.if).toBe("always()");
+    // Skips with its needs on an unreviewed pull_request event, never fails on them.
+    expect(aggregate.if).toBe("always() && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/')"
+      + " || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft))");
     expect(aggregate.needs).toEqual(platform === "linux"
       ? ["linux-tests"]
       : ["windows-gates", "windows-tests", "windows-acceptance"]);

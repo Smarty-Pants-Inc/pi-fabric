@@ -7,7 +7,8 @@ import { performance as monotonicClock } from "node:perf_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { ownProcessIncarnation, readPhysicalHostIdentity, readFileRetrying, writeFileAtomic, writeJsonAtomic } from "../core/atomic-write.js";
+import { ownProcessIncarnation, readPhysicalHostIdentity, readFileRetrying, syncDirectoryChain, writeFileAtomic, writeJsonAtomic } from "../core/atomic-write.js";
+import { prepareReceiptNamespace, syncPreparedLeaf, type ReceiptNamespace } from "./receipt-namespace.js";
 import { type BridgeLeaseProcess, type FabricHostLease, type FabricMirrorLease, MIRROR_FRESH_MS, hostLeaseExpiry, hostLeasePath, hostLiveness, hostLeaseDirectoryStamp, hostMirrorLease, mirroredLeaseStatus, mirroredOwnerRoutingStatus, readHostLease, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, STATE_LEASE_RENEW_MS, withHostLeaseDirectoryCustody, writeHostLeaseVersionIf } from "../topology/host-leases.js";
 import { withHostLeaseFileCustody } from "../topology/host-lease-lock.js";
 import { createTurnBudget } from "../core/turn-budget.js";
@@ -685,6 +686,73 @@ const contentDigest = (value: unknown): string => createHash("sha256").update(JS
   isObject(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item,
 )).digest("hex");
 
+/** Test seam (fs-r5-bridgecost C): objects of listed SQLite rows the change observer's snapshot digests serialized. */
+export const bridgeSnapshotWork = { rowObjectsSerialized: 0 };
+
+/** Whether two JSON.parse results are the same value, member by member and in the same order. */
+const sameParsedJson = (left: unknown, right: unknown): boolean => {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) if (!sameParsedJson(left[index], right[index])) return false;
+    return true;
+  }
+  if (Array.isArray(right) || Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) return false;
+  const keys = Object.keys(left), others = Object.keys(right);
+  if (keys.length !== others.length) return false;
+  for (let index = 0; index < keys.length; index += 1) {
+    const name = keys[index]!;
+    if (name !== others[index] || !sameParsedJson((left as Record<string, unknown>)[name], (right as Record<string, unknown>)[name])) return false;
+  }
+  return true;
+};
+
+/** canonicalJson's cache of finished serializations, by object. */
+interface CanonicalMemo { get(value: object): string | undefined; set(value: object, json: string): void }
+// An array index orders first, ascending, in any object (Object.fromEntries in contentDigest's replacer).
+const arrayIndex = (key: string): boolean => /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 4294967295;
+/**
+ * fs-r5-bridgecost: the exact text contentDigest hashes (JSON.stringify with its key-sorting replacer), built
+ * once per object: an object `memo` already holds (no toJSON) is not walked again. Same order of toJSON, sort,
+ * array-index-first keys, omitted and null members, so the digest of identical content is byte-identical.
+ */
+const canonicalJson = (value: unknown, memo: CanonicalMemo): string | undefined => {
+  const write = (key: string, input: unknown): string | undefined => {
+    let item = input;
+    if ((typeof item === "object" && item !== null) || typeof item === "function" || typeof item === "bigint") {
+      const toJSON = (item as { toJSON?: unknown }).toJSON;
+      if (typeof toJSON === "function") item = toJSON.call(item, key);
+      else if (typeof item === "object" && item !== null) {
+        const known = memo.get(item);
+        if (known !== undefined) return known;
+      }
+    }
+    if (item === null) return "null";
+    if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") return JSON.stringify(item);
+    if (typeof item === "bigint") return JSON.stringify(item); // throws, as JSON.stringify does
+    if (typeof item !== "object") return undefined;
+    let json: string;
+    if (Array.isArray(item)) {
+      const parts: string[] = [];
+      for (let index = 0; index < item.length; index += 1) parts.push(write(String(index), item[index]) ?? "null");
+      json = `[${parts.join(",")}]`;
+    } else {
+      const entries = Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      const indexed = entries.filter(([name]) => arrayIndex(name)).sort(([a], [b]) => Number(a) - Number(b));
+      const parts: string[] = [];
+      for (const [name, member] of indexed.length > 0 ? [...indexed, ...entries.filter(([name]) => !arrayIndex(name))] : entries) {
+        const text = write(name, member);
+        if (text !== undefined) parts.push(`${JSON.stringify(name)}:${text}`);
+      }
+      json = `{${parts.join(",")}}`;
+    }
+    if (item === input) memo.set(item, json);
+    return json;
+  };
+  return write("", value);
+};
+
 // ---------------------------------------------------------------------------------------------
 // Handoffs (smarty-dev#9074). A Main moved from the hub to a remote host keeps its session id, so
 // its own dead native records on the hub reserve that id and the bridge refuses the moved Main
@@ -712,6 +780,8 @@ class MirrorPlanStale extends Error {}
 /** #heldFence: pre-check attempts before the full check runs inside the fence. */
 const HELD_FENCE_ATTEMPTS = 3;
 const HELD_FENCE_STALE = Symbol("held fence stale");
+/** #heldFence's pre-check sample: the state revision, the earliest held lease expiry and the file stamps it read. */
+type HeldObservation = { revision: string; until: number; files: string; leasesAll: boolean };
 const HOST_LEASE_DIR = "host-leases";
 const PARTICIPANT_FILE_DIR = "participants";
 
@@ -1258,7 +1328,7 @@ export class StoreBridgeSide implements BridgeSide {
     let baselineRevision: string | undefined;
     let baselineFiles: ReturnType<typeof files> | undefined;
     // File snapshots are private, copy-on-write parses: reuse their read-only entries.
-    // Other backends use detached prefix reads, reused only within one snapshot.
+    // Other backends use detached prefix reads, reused only within one snapshot, except SQLite rows (below).
     // Cache file content by object, never by version: legacy writers can reuse revision labels.
     const fileState = this.store.stateBackend === "file";
     const digests = new WeakMap<object, string>();
@@ -1267,6 +1337,52 @@ export class StoreBridgeSide implements BridgeSide {
       if (digest === undefined) { digest = contentDigest(value); digests.set(value, digest); }
       return digest;
     };
+    // fs-r5-bridgecost (C): a SQLite listAll parses fresh objects, so every snapshot serialized and hashed the
+    // whole fleet again (two digests over it, and settled() per mirrored host). A listed row that is equal to the
+    // one this observer already holds (same version and updatedAt, and the same parsed value and writer, compared
+    // member by member in order) is that row: reuse the held entry, and with it the serializations of its objects
+    // (read-only, as the file backend's shared entries already are). Content is compared, not trusted from the
+    // version: a writer outside the storage transition can rewrite a row in place. The comparison allocates and
+    // hashes nothing. The digests are unchanged: the same canonical text is hashed, whatever built it.
+    const rows = new Map<string, MeshStateEntry>();
+    const rowObjects = new WeakSet<object>();
+    const rowJson = new WeakMap<object, string>();
+    const rowSettled = new WeakMap<object, string>();
+    const markRow = (value: unknown): void => {
+      if (typeof value !== "object" || value === null || rowObjects.has(value)) return;
+      rowObjects.add(value);
+      for (const member of Array.isArray(value) ? value : Object.values(value)) markRow(member);
+    };
+    const readRows = (prefix: string, seen: Set<string>): readonly MeshStateEntry[] => {
+      if (fileState) return this.store.listAllShared(prefix, { fresh: true });
+      return this.store.listAll(prefix, { fresh: true }).map(entry => {
+        seen.add(entry.key);
+        const held = rows.get(entry.key);
+        if (held && held.version === entry.version && held.updatedAt === entry.updatedAt &&
+          sameParsedJson(held.value, entry.value) && sameParsedJson(held.updatedBy, entry.updatedBy)) return held;
+        rows.set(entry.key, entry);
+        markRow(entry.value);
+        markRow(entry.updatedBy);
+        return entry;
+      });
+    };
+    // settled() of a listed row's value, once per held row.
+    const settledRow = (value: Record<string, unknown>): string => {
+      if (!rowObjects.has(value)) return settled(value);
+      let digest = rowSettled.get(value);
+      if (digest === undefined) { digest = settled(value); rowSettled.set(value, digest); }
+      return digest;
+    };
+    const snapshotDigest = (value: unknown, built: WeakMap<object, string>): string =>
+      createHash("sha256").update(canonicalJson(value, {
+        get: item => built.get(item) ?? rowJson.get(item),
+        set: (item, json) => {
+          built.set(item, json);
+          if (!rowObjects.has(item)) return;
+          rowJson.set(item, json);
+          bridgeSnapshotWork.rowObjectsSerialized += 1;
+        },
+      })!).digest("hex");
     const relayReceipts = (candidates: readonly FabricHostRecord[], leases: ReadonlyMap<string, FabricHostLease>) => {
       const now = this.now();
       const receipts = new Map<string, { sourceUpdatedAt: number; sourceExpiresAt: number; live: boolean }>();
@@ -1284,10 +1400,9 @@ export class StoreBridgeSide implements BridgeSide {
     };
     const snapshot = (capturedLeases?: Map<string, FabricHostLease>) => {
       const leases = capturedLeases ?? readHostLeases(this.store.root);
-      const hostEntries = fileState ? this.store.listAllShared(HOST_PREFIX, { fresh: true })
-        : this.store.listAll(HOST_PREFIX, { fresh: true });
-      const participantEntries = fileState ? this.store.listAllShared(PARTICIPANT_PREFIX, { fresh: true })
-        : this.store.listAll(PARTICIPANT_PREFIX, { fresh: true });
+      const seen = new Set<string>();
+      const hostEntries = readRows(HOST_PREFIX, seen);
+      const participantEntries = readRows(PARTICIPANT_PREFIX, seen);
       // Include held projection existence/content, so an external prune/lease removal repairs
       // without waiting for traffic. Exclude our renewal fields: our own mirror writes then
       // cause at most one settling pass, never a self-sustaining lease-write feedback loop.
@@ -1296,7 +1411,7 @@ export class StoreBridgeSide implements BridgeSide {
         .map(entry => {
           const host = hostOf(entry.key, entry.value);
           const lease = host && leases.get(host.id);
-          return { key: entry.key, value: isObject(entry.value) && entry.key.startsWith(HOST_PREFIX) ? settled(entry.value)
+          return { key: entry.key, value: isObject(entry.value) && entry.key.startsWith(HOST_PREFIX) ? settledRow(entry.value)
             : fileState && isObject(entry.value) ? fingerprint(entry.value) : entry.value,
             updatedBy: entry.updatedBy,
             ...(host ? { lease: lease ? { id: lease.id, rootId: lease.rootId, identityId: lease.identityId,
@@ -1305,25 +1420,27 @@ export class StoreBridgeSide implements BridgeSide {
       const participantFiles = readParticipantFiles(this.store.root, { maxAgeMs: 0 });
       const native = this.#presence(hostEntries,
         [...participantEntries, ...participantFiles],
-        fileState ? this.store.listAllShared(BRIDGE_HANDOFF_PREFIX, { fresh: true })
-          : this.store.listAll(BRIDGE_HANDOFF_PREFIX, { fresh: true }), leases);
+        readRows(BRIDGE_HANDOFF_PREFIX, seen), leases);
+      if (!fileState) for (const key of rows.keys()) if (!seen.has(key)) rows.delete(key);
       // Other links' mirror additions/removals must wake the hub's exporting links.
       const relays = [...hostEntries, ...participantEntries]
         .filter(entry => remoteHostOf(entry.value) !== undefined && mirrorLinkOf(entry.value) !== this.peer)
         .map(entry => ({ key: entry.key, value: entry.key.startsWith(HOST_PREFIX) && isObject(entry.value)
-          ? settled(entry.value) : fileState && isObject(entry.value) ? fingerprint(entry.value) : entry.value, updatedBy: entry.updatedBy }));
+          ? settledRow(entry.value) : fileState && isObject(entry.value) ? fingerprint(entry.value) : entry.value, updatedBy: entry.updatedBy }));
       const projection = fileState ? { ...native, participants: native.participants.map(fingerprint) } : native;
       const topology = { ...projection, hosts: native.hosts.map(host => settled(host.record as unknown as Record<string, unknown>)) };
       const content = { ...projection, hosts: native.hosts.map(({ observedAt: _observedAt, ...host }) => host) };
       // Keep current and lapsed candidates: an expired export can regain valid authority
       // with only a file receipt. The SQLite lease path reuses these structurally checked rows.
+      // Shared by both digests: an object serialized for one is not walked again for the other.
+      const built = new WeakMap<object, string>();
       const relayCandidates = hostEntries.flatMap(entry => {
         const host = this.#directRelayHost(entry);
         return host ? [host] : [];
       });
       return { native, leases, relayCandidates, relayLeases: relayReceipts(relayCandidates, leases),
-        digest: contentDigest({ native: content, mirrored, relays }),
-        topology: contentDigest({ topology, mirrored, relays }) };
+        digest: snapshotDigest({ native: content, mirrored, relays }, built),
+        topology: snapshotDigest({ topology, mirrored, relays }, built) };
     };
     // A WAL write can be observed before the writer's COMMIT/wal-index publication. A
     // read then sees old state and may receive no later fs event. Fence the observation
@@ -1814,10 +1931,20 @@ export class StoreBridgeSide implements BridgeSide {
    * answers from the proven pre-check. A link that does not hold an id at the pre-check refuses it without
    * taking the fence (refusing is fail-closed; the caller's one refresh-and-retry still applies). The file
    * backend (no state revision) keeps the full check in its `.lock` passthrough fence, unchanged.
+   *
+   * fs-r5-bridgecost: the fence callback runs under the event's mesh `.lock` (L8: EventLog commits it there), so
+   * the first pre-check's fleet scan held L8 for every held event. The first observation is now taken here, when
+   * the publication is built, before `.lock` is requested, and serves only the first attempt. It is a sample
+   * like any other pre-check: the in-fence proof (unchanged state rows since its revision, unchanged file
+   * stamps, a lease still live at the fence's own time) decides whether it may stand in for the full check, so
+   * a sample made stale by the wait for `.lock` fails that proof and the next attempt observes afresh. A
+   * refusal or an unavailable sample here is not kept: the first attempt then observes in the fence, as before.
    */
   #heldFence(held: readonly string[], from: MeshIdentity): Pick<MeshPublishInput, "fence" | "admit" | "signal"> {
     held = [...held];
     const identityOf = (id: string): MeshIdentity | undefined => id === from.id ? from : undefined;
+    let early: HeldObservation | undefined;
+    try { early = this.#heldObservation(held, from); } catch { early = undefined; }
     return {
       signal: this.#ingressAbort.signal,
       fence: <R>(commit: StateFenceCallback<R>): R => {
@@ -1826,7 +1953,10 @@ export class StoreBridgeSide implements BridgeSide {
           for (let attempt = 0; ; attempt += 1) {
             this.#ingressAbort.signal.throwIfAborted();
             if (this.#staleAdmission) throw this.#staleAdmission;
-            const observed = attempt < HELD_FENCE_ATTEMPTS - 1 ? this.#heldObservation(held, from) : undefined;
+            // One use only: an admission retry (a new fence call) or a later attempt observes afresh.
+            const sample = attempt === 0 ? early : undefined;
+            early = undefined;
+            const observed = sample ?? (attempt < HELD_FENCE_ATTEMPTS - 1 ? this.#heldObservation(held, from) : undefined);
             const outcome = this.store.withStateWriteFence((mark) => {
               mark?.("owner-proof");
               if (observed !== undefined) {
@@ -1859,8 +1989,7 @@ export class StoreBridgeSide implements BridgeSide {
 
   // The pre-check of #heldFence: undefined when it cannot run outside the fence (no SQLite state revision).
   // Throws BridgeOwnershipError when this link does not hold an id now.
-  #heldObservation(held: readonly string[], from: MeshIdentity):
-    { revision: string; until: number; files: string; leasesAll: boolean } | undefined {
+  #heldObservation(held: readonly string[], from: MeshIdentity): HeldObservation | undefined {
     const revision = this.store.stateRevision();
     if (revision === undefined) return undefined;
     // Handoff rows are proven by the change feed; with none, no lease but the held ids' own is read.
@@ -4171,6 +4300,8 @@ export class MeshBridge {
   #factoryLoggedAt = Number.NEGATIVE_INFINITY;
   /** One pending discard-only flush, never an idle/recurring checkpoint timer. */
   #discardCheckpointTimer: ReturnType<typeof setTimeout> | undefined;
+  /** #save: the cursor directory's chain, fsynced once while its namespace stays as prepared (fs-r5-bridgecost). */
+  #checkpointNamespace: ReceiptNamespace | undefined;
   #lastCursorAfter: Partial<Record<Direction, number>> = {};
   #directionHeads: Partial<Record<Direction, number>> = {};
   #quiescent = new Set<Direction>();
@@ -4710,8 +4841,19 @@ export class MeshBridge {
       const head = this.#directionHeads[direction === "toRemote" ? "toLocal" : "toRemote"];
       if (head !== undefined) this.#cursor[direction].mark = Math.max(this.#cursor[direction].mark, head);
     }
-    fs.mkdirSync(path.dirname(this.options.cursorPath), { recursive: true, mode: 0o700 });
-    writeJsonAtomic(this.options.cursorPath, this.#cursor, { mode: 0o600, durable: true });
+    const directory = path.dirname(this.options.cursorPath);
+    // fs-r5-bridgecost: the full directory chain (every ancestor through the root) is paid when first prepared,
+    // and again only after a directory was created or the prepared namespace no longer names this one. Each
+    // checkpoint still fsyncs its file, renames it atomically and fsyncs the cursor directory itself, so the
+    // new entry is durable. No preparation (Windows, a namespace race) keeps the per-checkpoint chain barrier.
+    if (fs.mkdirSync(directory, { recursive: true, mode: 0o700 }) !== undefined) this.#checkpointNamespace = undefined;
+    this.#checkpointNamespace ??= prepareReceiptNamespace(directory);
+    const prepared = this.#checkpointNamespace;
+    writeJsonAtomic(this.options.cursorPath, this.#cursor, { mode: 0o600, durable: true, syncDirectory: (synced) => {
+      if (syncPreparedLeaf(prepared, synced)) return;
+      this.#checkpointNamespace = undefined;
+      syncDirectoryChain(synced);
+    } });
     if (!this.#cursor) return;
     const now = Date.now();
     for (const direction of ["toRemote", "toLocal"] as const) {

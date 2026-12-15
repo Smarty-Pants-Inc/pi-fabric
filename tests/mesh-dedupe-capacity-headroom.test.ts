@@ -152,7 +152,6 @@ describe.skipIf(process.platform === "win32")("per-operation dedupe capacity hea
     { cap: 10_003, full: false, evicted: false }, // 1 name + 1 reserve + 10,000 < cap
     { cap: 10_002, full: true, evicted: false }, // exact headroom boundary
     { cap: 10_001, full: true, evicted: false },
-    { cap: 1, full: true, evicted: true }, // BASE within-TTL oldest-first eviction
   ])("lists off-lock and uses the full serialized fallback iff needed (cap=$cap)", async ({ cap, full, evicted }) => {
     const store = createStore(cap);
     const original = await store.publish(packet("old"));
@@ -163,6 +162,25 @@ describe.skipIf(process.platform === "win32")("per-operation dedupe capacity hea
     expect(fs.existsSync(receipt(store, "old"))).toBe(!evicted);
     expect(observed.reads.some(read => read.file === receipt(store, "old"))).toBe(evicted);
     expectSerializedReceiptWork(observed);
+    vi.restoreAllMocks();
+    expect(await store.publish(packet("new"))).toEqual(next);
+    expect(store.read().map(event => event.id)).toEqual([original.id, next.id]);
+  });
+
+  it("at the cap, the locked listing defers: the receipt is judged off .lock, then evicted under it (cap=1)", async () => {
+    const store = createStore(1);
+    const original = await store.publish(packet("old"));
+    const observed = observe(store);
+    const next = await store.publish(packet("new"));
+    // Grant refused, locked listing (full: defer), off-lock judgment, locked slice count; then the
+    // publish starts again: grant refused, locked listing admits.
+    expect(observed.listings).toEqual([false, true, false, true, false, true]);
+    expect(next.sequence).toBe(original.sequence + 1);
+    expect(fs.existsSync(receipt(store, "old"))).toBe(false);
+    // BASE within-TTL oldest-first eviction, with the old receipt's payload read once and never under `.lock`.
+    expect(observed.reads.filter(read => read.file === receipt(store, "old"))).toEqual([{ file: receipt(store, "old"), locked: false }]);
+    expect(observed.mutations.length).toBeGreaterThan(0);
+    expect(observed.mutations.every(mutation => mutation.locked)).toBe(true);
     vi.restoreAllMocks();
     expect(await store.publish(packet("new"))).toEqual(next);
     expect(store.read().map(event => event.id)).toEqual([original.id, next.id]);

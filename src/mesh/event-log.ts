@@ -134,6 +134,38 @@ const DEDUPE_CAPACITY_HEADROOM_SLACK = 10_000;
 /** Admission eviction frees this share of the cap (1/20: a 95% low-water mark), not one slot: a full
  * receipt scan then buys room for the next ~5% of new keys instead of being paid by every publish at the cap. */
 const DEDUPE_EVICTION_BATCH_DIVISOR = 20;
+/** Capacity eviction removes at most this many receipts per `.lock` hold: candidates are judged
+ * off-lock, then each hold re-validates and removes a bounded prefix, so no hold scales with the store. */
+const DEDUPE_EVICTION_SLICE = 256;
+/** Deferred admissions one publish may run before it is refused as full: a defensive bound for a store that
+ * other writers keep refilling, or whose removals do not take. Each round otherwise frees room or finds it. */
+const DEDUPE_RELIEF_MAX_ROUNDS = 8;
+const DEDUPE_RECEIPT_NAME = /^[a-f0-9]{64}\.json$/;
+const DEDUPE_INTENT_NAME = /^[a-f0-9]{64}\.pending\.json$/;
+/** One slot per key, receipt and intent alike; `settled` are the receipts with no intent (eviction candidates). */
+const dedupeNames = (names: readonly string[]): { count: number; settled: string[] } => {
+  const keys = new Set(names.filter(name => DEDUPE_INTENT_NAME.test(name)).map(name => name.slice(0, -".pending.json".length)));
+  const pending = keys.size;
+  const settled = names.filter(name => DEDUPE_RECEIPT_NAME.test(name) && !keys.has(name.slice(0, -".json".length)));
+  return { count: pending + settled.length, settled };
+};
+/** A receipt judged off-lock: its identity was captured before its age was read. */
+interface DedupeEvictionCandidate { file: string; key: string; stat: fs.Stats; createdAt: number; sequence: number }
+/** The same inode, unchanged since it was judged: a replaced or refreshed receipt is never removed. */
+const sameJudgedReceipt = (current: fs.Stats, judged: fs.Stats): boolean => current.isFile() &&
+  current.dev === judged.dev && current.ino === judged.ino && current.size === judged.size &&
+  current.mtimeMs === judged.mtimeMs && current.ctimeMs === judged.ctimeMs;
+/** Thrown under `.lock` by a full admission BEFORE this publish has written anything (no sequence, no intent):
+ * the publish releases `.lock`, runs the bounded eviction and admits again. Never escapes a publish. */
+class DedupeCapacityDeferred extends Error {
+  constructor() { super("Mesh dedupe admission deferred to bounded eviction"); this.name = "DedupeCapacityDeferred"; }
+}
+/** A capacity pass's outcome: receipts it removed, and whether its last count left room for a key. */
+interface DedupeRelief { removed: number; room: boolean }
+/** One capacity pass per root (and bounds) in this process; deferred publishers join it. */
+const dedupeRelief = new Map<string, Promise<DedupeRelief>>();
+/** Replays in this process answered from a receipt and not confirmed yet, by receipt path (any store, any root). */
+const replaysAwaitingConfirmation = new Map<string, Set<() => boolean>>();
 /** The last locked listing's count, beside (never inside) `event-receipts`. */
 const DEDUPE_CENSUS_FILE = "dedupe-census.json";
 /** One locked listing admits new keys without another for at most this many reserved sequences. It is also
@@ -260,8 +292,8 @@ interface KeyedGroup {
   prefixArchiveDir?: string | undefined;
   /** Members admitted in this hold whose intents are not written yet (capacity counting). */
   uncounted: number;
-  /** Receipts this hold's replays answered from, by path, still to be confirmed after release. A later
-   * eviction in the hold confirms one first (true), or keeps it when that fails its replay (false). */
+  /** Receipts this hold's replays answered from, by path, still to be confirmed after release. The hold's
+   * compaction confirms one first (true), or keeps it when that fails its replay (false). */
   replays: Map<string, () => boolean>;
   current?: KeyedGroupMember | undefined;
   owed: Map<string, { pay: () => void; members: Set<KeyedGroupMember> }>;
@@ -704,9 +736,11 @@ export class EventLog {
   }
 
   /** A replay answered from a visible receipt confirms it after release, then cleans up its intent.
-   * In a group hold, a later member's admission or the hold's compaction may evict that receipt
-   * before then: the eviction confirms it first, under `.lock` (#pruneDedupeReceipts), and the
-   * replay does not confirm it again. A failed confirmation there fails the replay instead. */
+   * In a group hold, the hold's compaction may evict that receipt before then (admission never evicts:
+   * it defers): the eviction confirms it first, under `.lock` (#pruneDedupeReceipts), and the
+   * replay does not confirm it again. A failed confirmation there fails the replay instead.
+   * Until it confirms, the replay also waits in replaysAwaitingConfirmation: a capacity eviction slice of this
+   * process, in a later hold, confirms it before it removes that receipt, or keeps the receipt if that fails. */
   #confirmReplayAfterRelease(after: AfterUnlock, prior: MeshEvent, receiptPath: string, intentPath: string, group?: KeyedGroup): void {
     let confirmed = false;
     const confirm = (): void => {
@@ -721,9 +755,17 @@ export class EventLog {
         catch (error) { member.outcome = { error }; return false; }
       });
     }
+    const early = (): boolean => { try { confirm(); return true; } catch { return false; } };
+    let waiting = replaysAwaitingConfirmation.get(receiptPath);
+    if (!waiting) replaysAwaitingConfirmation.set(receiptPath, waiting = new Set());
+    waiting.add(early);
+    const settled = (): void => {
+      waiting.delete(early);
+      if (!waiting.size && replaysAwaitingConfirmation.get(receiptPath) === waiting) replaysAwaitingConfirmation.delete(receiptPath);
+    };
     after.receipt = undefined;
     after.finish = async () => {
-      confirm();
+      try { confirm(); } finally { settled(); }
       await this.#cleanupReceiptIntent(prior, intentPath);
     };
   }
@@ -1232,11 +1274,10 @@ export class EventLog {
         // The census admits without a listing; unknown, spent or full falls back to the locked scan.
         // A group's earlier members hold admitted keys whose intents are not on disk yet: count them.
         // Its earlier replays' receipts are confirmed before any is evicted.
+        // At the cap nothing is evicted here: the admission defers (nothing written yet) to bounded eviction.
         if (intentPath && !capacityHeadroom?.allowed && !censusAdmits) {
           mark?.("receipt-capacity");
-          if (this.#pruneDedupeReceipts(1, counterTrusted, group?.uncounted ?? 0, group?.replays) >= this.#maxDedupeReceipts) {
-            throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
-          }
+          this.#admitDedupeKey(counterTrusted, group?.uncounted ?? 0);
         }
         mark?.("resident-wake");
         // Match and bound the wake set before touching the live/archive event. Overflow
@@ -1380,9 +1421,11 @@ export class EventLog {
     // Keyed: confirm the complete receipt namespace before `.lock`; a failure appends nothing.
     const preparation = input.dedupeKey ? prepareKeyedPublishNamespace(this.root) : undefined;
     const after: AfterUnlock = { namespace: preparation?.receiptNamespace };
+    const relief = { rounds: 0 };
     let event: MeshEvent;
     for (;;) {
       let capacityHeadroom: DedupeCapacityHeadroom | undefined;
+      let deferred = false;
       try {
         capacityHeadroom = input.dedupeKey
           ? this.#observeDedupeCapacityHeadroom([input.dedupeKey], preparation?.receiptNamespace) : undefined;
@@ -1393,9 +1436,14 @@ export class EventLog {
         break;
       }
       catch (error) {
-        if (!(error instanceof MeshArchiveRecoveryChanged) || Date.now() >= recoveryDeadline) throw error;
-        await delay(0);
+        if (error instanceof DedupeCapacityDeferred) deferred = true;
+        else {
+          if (!(error instanceof MeshArchiveRecoveryChanged) || Date.now() >= recoveryDeadline) throw error;
+          await delay(0);
+        }
       } finally { capacityHeadroom?.close(); }
+      // Off `.lock` (and outside any caller fence): bounded eviction, then admission from the start.
+      if (deferred) await this.#afterDeferredAdmission(relief);
     }
     // Committed. Never retry from here: a failed barrier must not append the event twice.
     // The publish resolves only after its bytes (and any receipt) are durable.
@@ -1420,6 +1468,7 @@ export class EventLog {
    */
   async #publishGrouped(input: MeshPublishInput): Promise<MeshEvent> {
     const recoveryDeadline = Date.now() + this.#lock.lockTimeoutMs;
+    const relief = { rounds: 0 };
     for (;;) {
       const after: AfterUnlock = {};
       let start: KeyedGroupMember["start"];
@@ -1447,6 +1496,11 @@ export class EventLog {
       }
       const outcome = member.outcome;
       if ("error" in outcome) {
+        // A deferred admission wrote nothing: bounded eviction off `.lock`, then this publish queues again.
+        if (outcome.error instanceof DedupeCapacityDeferred) {
+          await this.#afterDeferredAdmission(relief);
+          continue;
+        }
         // Neither retry class appended anything for this publish: it starts again, as a single
         // publish does after a raced archive preflight, until its recovery budget runs out.
         const retry = outcome.error instanceof KeyedGroupRetry;
@@ -1665,6 +1719,7 @@ export class EventLog {
     // Archive-index/live shared-prefix reuse remains single-publish-only.
     const namespace = inputs.some(input => input.dedupeKey)
       ? prepareReceiptNamespace(path.join(this.root, "event-receipts")) : undefined;
+    const relief = { rounds: 0 };
     for (;;) {
       // The after-release work of each event the hold committed, in commit order.
       const committed: AfterUnlock[] = [];
@@ -1715,6 +1770,13 @@ export class EventLog {
         if (committed.length) {
           await this.#finishBatch(committed).catch(() => undefined);
           throw error;
+        }
+        // The first event's admission deferred (a later one ends the prefix instead): nothing was
+        // appended. Bounded eviction runs off `.lock` after this attempt closes, then the batch starts again.
+        if (error instanceof DedupeCapacityDeferred) {
+          capacityHeadroom?.close();
+          await this.#afterDeferredAdmission(relief);
+          continue;
         }
         if (!(error instanceof MeshArchiveRecoveryChanged) || Date.now() >= recoveryDeadline) throw error;
         await delay(0);
@@ -2343,47 +2405,217 @@ export class EventLog {
     };
   }
 
-  /** Under .lock: reserve capacity before append, or expire receipts during compaction.
-   * One key consumes one slot even while both receipt and pending intent are present.
-   * This full fallback listing is authoritative admission/retention state. Only the census it leaves
-   * or, where the census is not used, an off-lock names count validated against
-   * its reservation stamp skips capacity work; compaction always keeps this serialized scan, payload
-   * reads and retirement with other writes.
-   * Admission pressure evicts down to a low-water mark so the scan is amortized over many new keys;
-   * compaction (no reserve) still stops at the cap itself. */
-  /** `uncounted`: keys already admitted in this hold whose intents are not on disk yet (a group's
-   * earlier members). They count as present and are never eviction candidates.
+  /**
+   * Under .lock, at admission: the authoritative names-only count of keys, one slot per key
+   * even while both a receipt and its pending intent are present. `uncounted`: keys admitted earlier in this
+   * hold whose intents are not on disk yet (a group's earlier members); they count and are never evictable.
+   * Room: the census records the count and the key is admitted. Full: nothing is read or evicted under this
+   * hold. With an evictable receipt the admission defers BEFORE this publish writes anything (no sequence, no
+   * intent): the publish releases `.lock`, #relieveDedupeCapacity judges every receipt off-lock and evicts in
+   * bounded re-validated slices, and admission runs again from the start. With every key protected by an
+   * intent the store is full: MeshDedupeStoreFullError, before any append.
+   */
+  #admitDedupeKey(census: boolean, uncounted: number): void {
+    let names: string[];
+    try { names = fs.readdirSync(path.join(this.root, "event-receipts")); }
+    catch (error) { if (errorCode(error) === "ENOENT") return; throw error; }
+    const { count, settled } = dedupeNames(names);
+    // A full count is a true census too: it keeps every later admission off the census until eviction.
+    if (census) this.#recordDedupeCensus(count + uncounted);
+    if (count + uncounted < this.#maxDedupeReceipts) return;
+    if (!settled.length) throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+    throw new DedupeCapacityDeferred();
+  }
+
+  /** Off `.lock`, after a deferred admission: run (or join) one capacity pass, then the caller admits again.
+   * A pass that removed nothing and left no room refused every evictable receipt (replaced, refreshed, newly
+   * protected or not removable), and each still counts: the store is full, as the in-lock pass concluded. */
+  async #afterDeferredAdmission(relief: { rounds: number }): Promise<void> {
+    const { removed, room } = await this.#relieveDedupeCapacity();
+    if ((!removed && !room) || ++relief.rounds >= DEDUPE_RELIEF_MAX_ROUNDS) throw new MeshDedupeStoreFullError(this.#maxDedupeReceipts);
+  }
+
+  /** Shared by the stores of this process on one root with the same bounds. */
+  #relieveDedupeCapacity(): Promise<DedupeRelief> {
+    const key = `${this.root}\0${this.#maxDedupeReceipts}\0${this.#dedupeReceiptTtlMs}`;
+    const running = dedupeRelief.get(key);
+    if (running) return running;
+    const pass = this.#evictDedupeLowWater();
+    dedupeRelief.set(key, pass);
+    const clear = (): void => { if (dedupeRelief.get(key) === pass) dedupeRelief.delete(key); };
+    pass.then(clear, clear);
+    return pass;
+  }
+
+  /** The receipt's judged payload: its key must name this file. */
+  #judgeDedupeReceipt(file: string, text: string): MeshEvent {
+    const event = JSON.parse(text) as MeshEvent;
+    if (typeof event.dedupeKey !== "string" || this.#dedupePath(event.dedupeKey, ".json") !== file ||
+        typeof event.id !== "string" || !Number.isSafeInteger(event.sequence) ||
+        !Number.isFinite(event.createdAt)) {
+      throw new Error("Invalid event publication receipt");
+    }
+    return event;
+  }
+
+  /**
+   * The low-water refill at the cap. Off `.lock`: list, lstat each settled receipt (its
+   * identity, before its age is read), read and parse it, and sort oldest first (sequence, then name, breaks
+   * ties), yielding to the event loop between slices of reads. Then, per `.lock` hold, #evictDedupeSlice removes
+   * at most DEDUPE_EVICTION_SLICE of them after re-validating each, and releases. It stops at the low-water mark
+   * (1/20 of the cap below it, at least one slot) once no older receipt is past its TTL, as the in-lock pass did.
+   * A pending intent's key is never a candidate and never removed. At least one slice runs, so the outcome's
+   * room is always from a count under `.lock` (or from an off-lock count that already had room).
+   */
+  async #evictDedupeLowWater(): Promise<DedupeRelief> {
+    const directory = path.join(this.root, "event-receipts");
+    let names: string[];
+    try { names = fs.readdirSync(directory); }
+    catch (error) { if (errorCode(error) === "ENOENT") return { removed: 0, room: true }; throw error; }
+    const { count, settled } = dedupeNames(names);
+    // Another writer made room since the deferral: admission decides again under `.lock`.
+    if (count < this.#maxDedupeReceipts) return { removed: 0, room: true };
+    const candidates: DedupeEvictionCandidate[] = [];
+    for (const [index, name] of settled.entries()) {
+      if (index > 0 && index % DEDUPE_EVICTION_SLICE === 0) await delay(0);
+      const file = path.join(directory, name);
+      let stat: fs.Stats, text: string;
+      try {
+        // The judged receipt's identity, captured before its age is read.
+        stat = fs.lstatSync(file);
+        if (!stat.isFile()) continue; // Never evicted; it still counts.
+        text = fs.readFileSync(file, "utf8");
+      } catch (error) { if (errorCode(error) === "ENOENT") continue; throw error; }
+      const event = this.#judgeDedupeReceipt(file, text);
+      candidates.push({ file, key: name.slice(0, -".json".length), stat, createdAt: event.createdAt, sequence: event.sequence });
+    }
+    candidates.sort((a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence || a.file.localeCompare(b.file));
+    let removed = 0;
+    for (let next = 0; ;) {
+      const slice = await this.#lock.withLock(() => this.#evictDedupeSlice(directory, candidates, next), undefined,
+        "publish", false, { operation: "dedupe-eviction", phase: "slice" });
+      removed += slice.removed;
+      if (slice.done) return { removed, room: slice.keys < this.#maxDedupeReceipts };
+      next = slice.next;
+    }
+  }
+
+  /**
+   * Under `.lock`: one slice of the low-water refill. Work is bounded by DEDUPE_EVICTION_SLICE candidates, never
+   * by the store: no payload is read here. It counts keys now (#lockedDedupeKeys), then for each next candidate,
+   * in the off-lock order: stops at the low-water mark once the candidate is within its TTL; skips a key that has
+   * a pending intent now; skips a receipt that is gone, or replaced or refreshed since it was judged (same lstat
+   * identity, else refused: it still counts); first confirms any replay of this process answered from it and not
+   * confirmed yet (replaysAwaitingConfirmation; a group hold's in-hold replays are among them), keeping it if that
+   * fails; then removes only that judged inode (verifiedRemove). Removals are
+   * persisted with one namespace barrier, and the census follows the count, before `.lock` is released.
+   */
+  #evictDedupeSlice(directory: string, candidates: readonly DedupeEvictionCandidate[], start: number):
+    { next: number; removed: number; done: boolean; keys: number } {
+    const counted = this.#lockedDedupeKeys(directory);
+    if (!counted) return { next: start, removed: 0, done: true, keys: 0 };
+    let count = counted.keys;
+    // Never above the admission limit: a cap of 20 or fewer keeps evicting exactly one key.
+    const target = Math.min(this.#maxDedupeReceipts - 1,
+      this.#maxDedupeReceipts - Math.ceil(this.#maxDedupeReceipts / DEDUPE_EVICTION_BATCH_DIVISOR));
+    const now = Date.now();
+    const satisfied = (receipt: DedupeEvictionCandidate): boolean =>
+      now - receipt.createdAt < this.#dedupeReceiptTtlMs && count <= target;
+    const end = Math.min(candidates.length, start + DEDUPE_EVICTION_SLICE);
+    let index = start, removed = 0;
+    try {
+      for (; index < end; index++) {
+        const receipt = candidates[index]!;
+        if (satisfied(receipt)) break;
+        if (fs.existsSync(path.join(directory, `${receipt.key}.pending.json`))) continue;
+        let current: fs.Stats;
+        try { current = fs.lstatSync(receipt.file); }
+        catch (error) { if (errorCode(error) === "ENOENT") continue; throw error; }
+        if (!sameJudgedReceipt(current, receipt.stat)) continue;
+        // A replay answered from this receipt is confirmed first, as its own after-release step would; if that
+        // fails the receipt is kept (it still counts) and the replay confirms or fails on its own.
+        const waiting = replaysAwaitingConfirmation.get(receipt.file);
+        if (waiting && ![...waiting].map(confirm => confirm()).every(Boolean)) continue;
+        // File-only (main's non-recursive rmSync off Linux); verifiedRemove's `.retention-graveyard-<pid>` is never
+        // a candidate name, so a refused entry left there is never enumerated or counted.
+        if (verifiedRemove(receipt.file, receipt.stat, { deleter: "meshDedupeReceiptPrune",
+          fallback: () => { fs.rmSync(receipt.file, { force: true }); return true; } }).removed) {
+          count--; removed++;
+          // Every replay of it is confirmed: none needs this entry again, even if its own step never runs.
+          if (waiting) replaysAwaitingConfirmation.delete(receipt.file);
+        }
+      }
+    } finally {
+      // Persist this slice's removals before release, including any completed before a later failure.
+      if (removed > 0) syncPathNamespace(directory);
+      counted.record(count, removed);
+    }
+    const done = index >= candidates.length || satisfied(candidates[index]!);
+    // A pass about to report a full store having removed nothing does not rest on a census bound (unkeyed
+    // reservations inflate it): it counts the names, as the in-lock pass did before refusing.
+    if (done && !removed && count >= this.#maxDedupeReceipts && !counted.exact) {
+      try { count = dedupeNames(fs.readdirSync(directory)).count; }
+      catch (error) { if (errorCode(error) !== "ENOENT") throw error; count = 0; }
+    }
+    return { next: index, removed, done, keys: count };
+  }
+
+  /**
+   * Under `.lock`: an upper bound on the keys now, for an eviction slice. The census and the sequences reserved
+   * since it, when admission could trust it (a trusted counter, one boot, within DEDUPE_CENSUS_CREDIT): then no
+   * listing either. Its update keeps the census's own sequence and lowers its count by the keys this slice
+   * removed, so the credit window it was taken in is never extended. Otherwise the names-only listing, which
+   * records a fresh census when the counter is trusted, as admission does.
+   */
+  #lockedDedupeKeys(directory: string): { keys: number; exact: boolean; record: (keys: number, removed: number) => void } | undefined {
+    const counter = this.#readSequenceState();
+    const lastLive = this.#readLastEventSequence();
+    const census = dedupeCensusEnabled() && counter.known ? this.#readDedupeCensus() : undefined;
+    const trusted = counter.known && counter.value >= Math.max(this.#reservationHighWater, lastLive, census?.sequence ?? 0);
+    const since = counter.value - (census?.sequence ?? 0);
+    if (census && trusted && since <= DEDUPE_CENSUS_CREDIT) {
+      return { keys: census.keys + since, exact: false, record: (_keys, removed) => {
+        if (removed > 0) this.#lowerDedupeCensus(census, removed);
+      } };
+    }
+    let names: string[];
+    try { names = fs.readdirSync(directory); }
+    catch (error) { if (errorCode(error) === "ENOENT") return undefined; throw error; }
+    return { keys: dedupeNames(names).count, exact: true, record: keys => { if (trusted) this.#recordDedupeCensus(keys); } };
+  }
+
+  /** The same census, less the keys an eviction slice removed (each had no intent, so its key is gone).
+   * A failed write leaves the older census, which stays a true bound. */
+  #lowerDedupeCensus(census: { keys: number; sequence: number }, removed: number): void {
+    if (!dedupeCensusEnabled()) return;
+    try {
+      const boot = dedupeCensusBootId();
+      if (boot === undefined) return;
+      atomicWrite(this.#censusPath, { format: 1, boot, keys: Math.max(0, census.keys - removed), sequence: census.sequence });
+    } catch { /* Admission then lists again. */ }
+  }
+
+  /** Under .lock, compaction only: expire receipts past their TTL and keep at most the cap. One key consumes
+   * one slot even while both receipt and pending intent are present, and a pending intent's key is never
+   * removed. Compaction keeps this serialized scan, payload reads and retirement with its other locked work
+   * (it settles every intent and rewrites the live log in the same hold); admission never runs it
+   * (#admitDedupeKey defers to the bounded off-lock eviction instead).
    * `replays`: receipts a group's replays in this hold answered from, not yet confirmed. Each is
    * confirmed just before it is evicted, as its replay would have after release; one that cannot be
    * confirmed fails its replay and is kept (it still counts). */
-  #pruneDedupeReceipts(reserve = 0, census = true, uncounted = 0, replays?: ReadonlyMap<string, () => boolean>): number {
+  #pruneDedupeReceipts(replays?: ReadonlyMap<string, () => boolean>): number {
     const directory = path.join(this.root, "event-receipts");
     let names: string[];
     try { names = fs.readdirSync(directory); }
     catch (error) { if (errorCode(error) === "ENOENT") return 0; throw error; }
-    const pending = new Set(names.filter(name => /^[a-f0-9]{64}\.pending\.json$/.test(name))
-      .map(name => name.slice(0, -".pending.json".length)));
-    const receipts = names.filter(name => /^[a-f0-9]{64}\.json$/.test(name));
-    let count = new Set([...pending, ...receipts.map(name => name.slice(0, -".json".length))]).size + uncounted;
-    const initialCount = count;
-    const limit = this.#maxDedupeReceipts - reserve;
-    // TTL remains maintenance-driven below capacity; no receipt payload reads are needed.
-    if (reserve && count <= limit) { if (census) this.#recordDedupeCensus(count); return count; }
-    // Never above the admission limit: the batch is at least the reserved slot, so a cap of 20 or fewer
-    // keeps evicting exactly one key.
-    const target = reserve
-      ? Math.min(limit, this.#maxDedupeReceipts - Math.ceil(this.#maxDedupeReceipts / DEDUPE_EVICTION_BATCH_DIVISOR))
-      : limit;
-    const candidates = receipts.filter(name => !pending.has(name.slice(0, -".json".length))).map(name => {
+    const { count: initialCount, settled } = dedupeNames(names);
+    let count = initialCount;
+    const target = this.#maxDedupeReceipts;
+    const candidates = settled.map(name => {
       const file = path.join(directory, name);
-      // The judged receipt's identity, captured before its age is read (smarty-dev#8907).
+      // The judged receipt's identity, captured before its age is read.
       const stat = fs.lstatSync(file);
-      const event = JSON.parse(fs.readFileSync(file, "utf8")) as MeshEvent;
-      if (typeof event.dedupeKey !== "string" || this.#dedupePath(event.dedupeKey, ".json") !== file ||
-          typeof event.id !== "string" || !Number.isSafeInteger(event.sequence) ||
-          !Number.isFinite(event.createdAt)) {
-        throw new Error("Invalid event publication receipt");
-      }
+      const event = this.#judgeDedupeReceipt(file, fs.readFileSync(file, "utf8"));
       return { file, stat, createdAt: event.createdAt, sequence: event.sequence };
     });
     candidates.sort((a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence || a.file.localeCompare(b.file));
@@ -2402,7 +2634,7 @@ export class EventLog {
       // Persist removals once per pass, including any completed before a later unlink failed.
       if (count < initialCount) syncPathNamespace(directory);
     }
-    if (census) this.#recordDedupeCensus(count);
+    this.#recordDedupeCensus(count);
     return count;
   }
 
@@ -2418,7 +2650,7 @@ export class EventLog {
       const archive = MeshArchive.fromRoot(this.root);
       this.#settleDedupeIntents(archive);
       this.#settleOutboxes(archive);
-      this.#pruneDedupeReceipts(0, true, 0, replays);
+      this.#pruneDedupeReceipts(replays);
       const readBytes = Math.min(
         size,
         this.#retainedEventLogBytes + this.maxEventBytes + 1,

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main, 'refactor/sd-6477-**', 'feat/sd-6477-**']
+    # No CI before review: an ordinary PR runs CI only when marked ready (review-before-ci.yml
+    # drafts every new head). Merge-queue heads were reviewed before queueing and run on every event.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -22,6 +25,7 @@ concurrency:
 
 jobs:
   linux-gates:
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER || 'ubuntu-latest' }}
     # Proofs, type check and the one gated Linux build; the lane jobs restore it instead of rebuilding.
     timeout-minutes: 30
@@ -260,6 +264,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   windows-gates:
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
@@ -339,7 +344,8 @@ jobs:
         run: bun run test:smoke
   check-linux:
     name: check (ubuntu-latest)
-    if: always()
+    # Skips with its gated needs instead of failing; the queue still needs this check's success.
+    if: always() && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft))
     needs: [linux-tests]
     runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}
     env:
@@ -381,7 +387,7 @@ jobs:
           node --input-type=module -e 'const jobs = JSON.parse(process.env.RESULTS); if (Object.values(jobs).some(job => job.result !== "success")) { console.error(jobs); process.exit(1); }'
   check-windows:
     name: check (windows-latest)
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft))
     needs: [windows-gates, windows-tests, windows-acceptance]
     runs-on: windows-latest
     env:
@@ -424,7 +430,7 @@ jobs:
     # No new test file without a recorded reason; no new mock of the unit under test or fixed sleep as a wait
     # (scripts/check-test-ratchet.mjs, AGENTS.md). Git diff only: no install, build or test run.
     name: Test ratchet
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && (github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -440,6 +446,7 @@ jobs:
           PI_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
         run: node scripts/check-test-ratchet.mjs --base "$PI_TEST_BASE" --head "$PI_TEST_HEAD"
   nats-state-conformance:
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     # StateBackend and authenticated real-broker suites share one clean large sandbox.
     runs-on: ${{ vars.PI_FABRIC_LINUX_RUNNER_LARGE || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -528,6 +535,7 @@ jobs:
             echo "::endgroup::"
           done
   idle-wakes:
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     # The idle wake gate (smarty-dev#7978, R-no-polling; docs/idle-wake-gate.md): an idle activated Pi Main and an
     # idle Fabric resident host, 300 s each in parallel after a 30 s warm-up. Breach: > 1.0 timer wakes/s in total,
     # or one callsite firing more than once a minute. Report-only while IDLE_WAKE_ENFORCE is 0: set it to 1 to block.

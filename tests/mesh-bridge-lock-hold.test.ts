@@ -93,19 +93,12 @@ proto.exec = function (this: object, sql: string) {
 // such read while one is open runs inside it.
 let writesOpen = 0;
 let inFenceScans = 0;
-// fs-r5-bridgecost (A): fleet host-range scans (the ownership check's #reservedNow) while `lockRoot`'s mesh `.lock`
-// (L8) is held. `.lock` is a directory that exists exactly while a writer holds it.
-let lockRoot: string | undefined;
-const hostScans = { locked: 0, unlocked: 0 };
 type All = (this: { sourceSQL: string }, ...args: unknown[]) => unknown[];
 const statementProto = sqlite.StatementSync.prototype as unknown as { all: All };
 const originalAll = statementProto.all;
 statementProto.all = function (this: { sourceSQL: string }, ...args: unknown[]) {
   if (writesOpen > 0 && this.sourceSQL.includes("key >= ?") && typeof args[0] === "string" &&
     /^topology\/(hosts|participants|handoffs)\//.test(args[0])) inFenceScans += 1;
-  if (lockRoot !== undefined && this.sourceSQL.includes("key >= ?") && args[0] === "topology/hosts/") {
-    if (fs.existsSync(path.join(lockRoot, ".lock"))) hostScans.locked += 1; else hostScans.unlocked += 1;
-  }
   return originalAll.apply(this, args);
 };
 afterAll(() => { proto.exec = original; statementProto.all = originalAll; });
@@ -327,36 +320,6 @@ describe("bridge catch-up SQLite write-lock holds (smarty-dev#10391), real store
       expect(statted.filter(file => file === unrelated)).toEqual([]);
       expect(f.fences()).toBe(1);
       expect(f.hub.read({ after: 0, limit: 100 }).map(e => e.text)).toContain("plain");
-      await f.bridge.stop();
-    });
-
-    // fs-r5-bridgecost (A): the fleet-wide membership scan of the first pre-check runs when the publication is
-    // built, before the event's mesh `.lock` (L8). Uncontended, a fenced publish scans the fleet once, never under L8.
-    it("no change: the membership scan runs once, before the mesh lock, never under it", async () => {
-      const f = await held();
-      lockRoot = f.hub.root;
-      hostScans.locked = 0;
-      hostScans.unlocked = 0;
-      try { await f.send("unlocked"); } finally { lockRoot = undefined; }
-      expect(hostScans).toEqual({ locked: 0, unlocked: 1 });
-      expect(f.fences()).toBe(1);
-      expect(f.hub.read({ after: 0, limit: 100 }).map(e => e.text)).toContain("unlocked");
-      await f.bridge.stop();
-    });
-
-    // The early observation is only the first attempt's: a stale one fails the in-fence proof, and the retry
-    // observes afresh (under L8, as before) instead of reusing it.
-    it("a stale early observation: the proof fails, the retry re-observes, and the event commits", async () => {
-      const f = await held();
-      const current = readHostLease(f.hub.root, f.spoke.id)!;
-      f.set(() => writeHostLease(f.hub.root, { ...current, updatedAt: current.updatedAt + 1 }));
-      lockRoot = f.hub.root;
-      hostScans.locked = 0;
-      hostScans.unlocked = 0;
-      try { await f.send("restaled"); } finally { lockRoot = undefined; }
-      expect(f.fences()).toBe(2);
-      expect(hostScans).toEqual({ locked: 1, unlocked: 1 });
-      expect(f.hub.read({ after: 0, limit: 100 }).map(e => e.text)).toContain("restaled");
       await f.bridge.stop();
     });
 

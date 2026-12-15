@@ -780,8 +780,6 @@ class MirrorPlanStale extends Error {}
 /** #heldFence: pre-check attempts before the full check runs inside the fence. */
 const HELD_FENCE_ATTEMPTS = 3;
 const HELD_FENCE_STALE = Symbol("held fence stale");
-/** #heldFence's pre-check sample: the state revision, the earliest held lease expiry and the file stamps it read. */
-type HeldObservation = { revision: string; until: number; files: string; leasesAll: boolean };
 const HOST_LEASE_DIR = "host-leases";
 const PARTICIPANT_FILE_DIR = "participants";
 
@@ -1931,20 +1929,10 @@ export class StoreBridgeSide implements BridgeSide {
    * answers from the proven pre-check. A link that does not hold an id at the pre-check refuses it without
    * taking the fence (refusing is fail-closed; the caller's one refresh-and-retry still applies). The file
    * backend (no state revision) keeps the full check in its `.lock` passthrough fence, unchanged.
-   *
-   * fs-r5-bridgecost: the fence callback runs under the event's mesh `.lock` (L8: EventLog commits it there), so
-   * the first pre-check's fleet scan held L8 for every held event. The first observation is now taken here, when
-   * the publication is built, before `.lock` is requested, and serves only the first attempt. It is a sample
-   * like any other pre-check: the in-fence proof (unchanged state rows since its revision, unchanged file
-   * stamps, a lease still live at the fence's own time) decides whether it may stand in for the full check, so
-   * a sample made stale by the wait for `.lock` fails that proof and the next attempt observes afresh. A
-   * refusal or an unavailable sample here is not kept: the first attempt then observes in the fence, as before.
    */
   #heldFence(held: readonly string[], from: MeshIdentity): Pick<MeshPublishInput, "fence" | "admit" | "signal"> {
     held = [...held];
     const identityOf = (id: string): MeshIdentity | undefined => id === from.id ? from : undefined;
-    let early: HeldObservation | undefined;
-    try { early = this.#heldObservation(held, from); } catch { early = undefined; }
     return {
       signal: this.#ingressAbort.signal,
       fence: <R>(commit: StateFenceCallback<R>): R => {
@@ -1953,10 +1941,7 @@ export class StoreBridgeSide implements BridgeSide {
           for (let attempt = 0; ; attempt += 1) {
             this.#ingressAbort.signal.throwIfAborted();
             if (this.#staleAdmission) throw this.#staleAdmission;
-            // One use only: an admission retry (a new fence call) or a later attempt observes afresh.
-            const sample = attempt === 0 ? early : undefined;
-            early = undefined;
-            const observed = sample ?? (attempt < HELD_FENCE_ATTEMPTS - 1 ? this.#heldObservation(held, from) : undefined);
+            const observed = attempt < HELD_FENCE_ATTEMPTS - 1 ? this.#heldObservation(held, from) : undefined;
             const outcome = this.store.withStateWriteFence((mark) => {
               mark?.("owner-proof");
               if (observed !== undefined) {
@@ -1989,7 +1974,8 @@ export class StoreBridgeSide implements BridgeSide {
 
   // The pre-check of #heldFence: undefined when it cannot run outside the fence (no SQLite state revision).
   // Throws BridgeOwnershipError when this link does not hold an id now.
-  #heldObservation(held: readonly string[], from: MeshIdentity): HeldObservation | undefined {
+  #heldObservation(held: readonly string[], from: MeshIdentity):
+    { revision: string; until: number; files: string; leasesAll: boolean } | undefined {
     const revision = this.store.stateRevision();
     if (revision === undefined) return undefined;
     // Handoff rows are proven by the change feed; with none, no lease but the held ids' own is read.

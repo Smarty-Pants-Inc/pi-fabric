@@ -75,7 +75,8 @@ const startRelay = (file: string, limit: number): ChildProcess => spawn(process.
   env: { ...process.env, FABRIC_STDERR_RELAY_FILE: file, FABRIC_STDERR_RELAY_LIMIT: String(limit) },
 });
 
-// A failing case keeps its directory (the relay file and the held program) as evidence; only a passing one removes it.
+// The test removes nothing: the relay's worker-stderr.log is a test trace (scripts/test-traces.ts), so the harness keeps
+// the directory of any case, and a failing case's evidence stays. On Linux the held program is a copy of sh in it.
 const scratch = (): { root: string; file: string } => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "worker-stderr-relay-"));
   return { root, file: path.join(root, "worker-stderr.log") };
@@ -84,17 +85,16 @@ const appended = (file: string, base: number): string => fs.existsSync(file) ? f
 
 describe("worker stderr script relay", () => {
   it("appends every chunk in order", async () => {
-    const { root, file } = scratch();
+    const { file } = scratch();
     const child = startRelay(file, 1024);
     for (const chunk of ["one\n", "two\n"]) await write(child, chunk);
     child.stdin!.end();
     await exited(child);
     expect(fs.readFileSync(file, "utf8")).toBe("one\ntwo\n");
-    fs.rmSync(root, { recursive: true, force: true });
   }, TIMEOUT_MS);
 
   it.skipIf(!supported)("appends a chunk that met a file held by another process once the file is free, before end of input", async () => {
-    const { root, file } = scratch();
+    const { file } = scratch();
     const first = "held-first\n";
     const last = "after-release\n";
     const held = await hold(file);
@@ -114,11 +114,10 @@ describe("worker stderr script relay", () => {
       await exited(child);
       expect(appended(file, base)).toBe(first + FILLER + last);
     } finally { child.kill("SIGKILL"); await held.release().catch(() => undefined); }
-    fs.rmSync(root, { recursive: true, force: true });
   }, TIMEOUT_MS);
 
   it.skipIf(!supported)("appends a chunk that met a file held by another process at end of input", async () => {
-    const { root, file } = scratch();
+    const { file } = scratch();
     const only = "held-until-the-end\n";
     const held = await hold(file);
     const base = fs.statSync(file).size;
@@ -133,6 +132,5 @@ describe("worker stderr script relay", () => {
       await exited(child);
       expect(appended(file, base)).toBe(only);
     } finally { child.kill("SIGKILL"); await held.release().catch(() => undefined); }
-    fs.rmSync(root, { recursive: true, force: true });
   }, TIMEOUT_MS);
 });

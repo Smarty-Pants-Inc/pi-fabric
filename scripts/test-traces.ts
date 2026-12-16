@@ -10,6 +10,8 @@ export function isTestTrace(path: string): boolean {
   const name = basename(path);
   // A delivery index can outlive the journal and need not have a JSON suffix.
   if (/\.(?:jsonl|delivered)(?:\.|~|$)/i.test(name)) return true;
+  // A worker's captured stderr is a run trace, also when it stands alone (the relay guard's only output).
+  if (name === "worker-stderr.log") return true;
   // A child guard can archive inside a fixture its parent later removes.
   // Retain the manifest and every pin, even if the original name is opaque.
   const parents = dirname(path).split(sep);

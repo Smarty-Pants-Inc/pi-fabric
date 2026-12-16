@@ -14,7 +14,8 @@ import { WORKER_STDERR_SCRIPT_RELAY } from "../src/agents/worker-stderr.js";
 // The contention is real and comes from another real process holding the file:
 //   Linux:   the file is a copy of a program that is running; opening a running image for write fails with ETXTBSY
 //            until that process exits.
-//   Windows: a PowerShell process holds the file with FileShare.None; an open fails with a sharing violation (EBUSY)
+//   Windows: a PowerShell process holds the file with FileShare.Read (no write sharing, so an append fails; reads still work for the
+//            assertions); an open for append fails with a sharing violation (EBUSY)
 //            until that process exits.
 // Linux never fails an open because a directory is renamed (the old path is simply ENOENT), so the rename itself cannot
 // be reproduced there; the held file is the same failing open. macOS has neither case, so the guard is skipped there.
@@ -42,7 +43,7 @@ const hold = async (file: string): Promise<{ code: string; release: () => Promis
   let holder: ChildProcess;
   if (process.platform === "win32") {
     holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "$f=[IO.File]::Open($env:HOLD_FILE,'OpenOrCreate','ReadWrite','None');[Console]::Out.WriteLine('held');[Console]::Out.Flush();[Console]::In.ReadLine()|Out-Null"],
+      "$f=[IO.File]::Open($env:HOLD_FILE,'OpenOrCreate','ReadWrite','Read');[Console]::Out.WriteLine('held');[Console]::Out.Flush();[Console]::In.ReadLine()|Out-Null"],
     { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, HOLD_FILE: file }, windowsHide: true });
     await new Promise<void>((resolve, reject) => {
       holder.once("error", reject);

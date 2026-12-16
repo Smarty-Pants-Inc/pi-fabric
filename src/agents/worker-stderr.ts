@@ -63,7 +63,8 @@ export const WORKER_STDERR_SCRIPT_RELAY = [
   // An open can fail while the run directory is being renamed (Windows: EBUSY/EPERM). The chunk is then held, within
   // the same byte budget, and goes out first with the next chunk or at end of input; nothing sleeps.
   "let held = [];",
-  "const flush = () => { if (held.length) { try { fs.appendFileSync(file, Buffer.concat(held)); held = []; } catch {} } };",
+  // Written bytes are dropped from the held chunk as they land, so a failure after a partial write never replays them.
+  "const flush = () => { if (!held.length) return; let data = Buffer.concat(held); held = [data]; let fd; try { fd = fs.openSync(file, \"a\"); while (data.length) { data = data.subarray(fs.writeSync(fd, data)); held = [data]; } held = []; } catch {} finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} } };",
   "process.stdin.on(\"data\", chunk => { if (left > 0) { const part = chunk.subarray(0, left); left -= part.length; held.push(part); flush(); } });",
   "process.stdin.on(\"end\", flush);",
 ].join("\n");

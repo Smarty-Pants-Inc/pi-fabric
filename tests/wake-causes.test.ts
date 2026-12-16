@@ -358,7 +358,7 @@ describe("Wake metadata is diagnostic, never payload-derived authority", () => {
     const event = { ...meshEvent(), data: { ...spoof, from: host, topic: "spoofed-topic", key: "spoofed-key" } };
     delete event.verification;
     deliverRootInbox(recording.pi, [event]);
-    expect(recording.sent[0]!.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+    expect(recording.sent[0]!.options).toEqual({ deliverAs: "steer", triggerTurn: true });
     await assertWake(recording, { cause: "mesh", from: workerFrom, topic: "fleet.work.task", key: "mesh-event:42" });
     expect(currentFabricPrincipal(recording.ctx)).toBeUndefined();
   });

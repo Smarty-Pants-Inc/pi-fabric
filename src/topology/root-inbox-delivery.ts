@@ -7,14 +7,16 @@ import { rootInboxBudget, rootInboxMessage, type RootInboxEvent } from "./root-i
 const eventProvenance = (event: MeshEvent, via: "steer" | "followUp") => event.verification === "mesh" || event.verification === "bridge"
   ? fabricTurnProvenance(event.from, via, event.verification, event.principal) : undefined;
 
-/** Pi injection stays separate from the mesh inbox's storage and pure message shaping. */
+/**
+ * Pi injection stays separate from the mesh inbox's storage and pure message shaping.
+ * A carrier is a steer: Pi reads its followUp queue only when a run would stop, so a followUp
+ * carrier sent into a long tool-driven run waits for the run's end, unseen by the model.
+ */
 export const deliverRootInbox = (
   pi: ExtensionAPI, events: readonly RootInboxEvent[],
-  options: Parameters<ExtensionAPI["sendMessage"]>[1] = { deliverAs: "followUp", triggerTurn: true },
+  options: Parameters<ExtensionAPI["sendMessage"]>[1] = { deliverAs: "steer", triggerTurn: true },
   /** Bind the rendered content and exact details the native host carries into message_end. */
   onIssued?: (details: object, content: unknown) => void,
-  /** Expired follow-up leases to retry in Pi's steering FIFO. */
-  steerIds?: ReadonlySet<string>,
 ): string[] => {
   if (!events.length) return [];
   const seen = new Set<string>();
@@ -29,23 +31,20 @@ export const deliverRootInbox = (
   // one rendered-action cap across every carrier (each carrier adds its own wrapper overhead).
   const { shown, overflow } = rootInboxBudget(events);
   events = shown;
-  const promoted = (event: RootInboxEvent) => steerIds?.has(event.id) === true;
+  const via = options.deliverAs === "steer" ? "steer" : "followUp";
   let start = 0;
   while (start < events.length) {
     const first = events[start]!;
-    const steer = promoted(first);
-    const via = steer || options.deliverAs === "steer" ? "steer" : "followUp";
     const provenance = eventProvenance(first, via);
     const capable = fabricProvenanceSupported(pi);
     const key = JSON.stringify(provenance);
     let end = start + 1;
     // Keep delivery lanes separate; late work never triggers a new run.
     while (end < events.length && Boolean(events[end]!.deliveredLate) === Boolean(first.deliveredLate) &&
-      promoted(events[end]!) === steer && (!capable || JSON.stringify(eventProvenance(events[end]!, via)) === key)) end++;
+      (!capable || JSON.stringify(eventProvenance(events[end]!, via)) === key)) end++;
     const batch = events.slice(start, end);
     const extra: readonly RootInboxEvent[] = end === events.length ? overflow : [];
-    let delivery = steer ? { ...options, deliverAs: "steer" as const } : options;
-    if (first.deliveredLate) delivery = { ...delivery, triggerTurn: false };
+    const delivery = first.deliveredLate ? { ...options, triggerTurn: false } : options;
     const message = rootInboxMessage(batch, extra);
     const wakeCauses = batch.map((event) => fabricWakeCause(event.from, "mesh", event.topic, event.id));
     // One native message can admit several sources. Keep the whole FIFO cause

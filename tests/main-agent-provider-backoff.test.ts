@@ -725,6 +725,45 @@ describe.each([0, 120_000])("Main provider backoff (flushMs=%s)", flushMs => {
     expect(sent[0]!.options.triggerTurn).toBe(true);
   });
 
+  // fs-r5-fuloss: a Main in a long tool loop got 96 backoff-held followUps in ONE turn, because the
+  // post-backoff release used Pi's ordinary followUp queue, which Pi reads only when the loop ends.
+  it("after a backoff ends in a busy tool loop, flushes held followUps at tool boundaries in bounded batches", () => {
+    const f = setup(flushMs);
+    if (flushMs === 0) return; // Pi owns the busy queue with the drain disabled.
+    f.state.idle = false;
+    f.emit("agent_start");
+    f.emit("session_compact_failed", { reason: "threshold", errorMessage: "503 upstream connect error" });
+    const ids: string[] = [];
+    for (let index = 0; index < 45; index++) {
+      const receipt = f.deliver("followUp", { deliveryId: `held-${index}`, message: `held ${index}` });
+      expect(receipt).toMatchObject({ queued: true, triggered: false });
+      ids.push(receipt.messageId);
+      vi.advanceTimersByTime(2_000);                     // the 60 s backoff ends while Main stays busy
+    }
+    vi.advanceTimersByTime(flushMs);
+    expect(f.sent).toHaveLength(0);
+    const boundary = () => f.emit("turn_end", { message: { stopReason: "toolUse" } });
+    const delivered: string[][] = [];
+    for (const size of [20, 20, 5]) {
+      const before = f.sent.length;
+      boundary();                                        // a successful tool turn ends the backoff
+      const batch = f.sent.slice(before);
+      expect(batch.map(item => item.options)).toEqual([{ deliverAs: "steer", triggerTurn: true }]);
+      const details = batch[0]!.message.details;
+      expect(details).toMatchObject({ flushed: true, triggerTurn: true });
+      expect(batch[0]!.message.content).toMatch(new RegExp(`^${size} follow-up message\\(s\\) sent while you were busy, delivered at a tool boundary`));
+      expect(details.items.map((item: { delivery: string }) => item.delivery)).toEqual(Array(size).fill("followUp"));
+      delivered.push(details.items.map((item: { id: string }) => item.id));
+    }
+    // Oldest first, each exactly once, none through Pi's ordinary followUp queue.
+    expect(delivered.flat()).toEqual(ids);
+    expect(f.sent.some(item => item.options.deliverAs === "followUp")).toBe(false);
+    expect(f.main.queueDepth().pendingFollowUps).toBe(0);
+    expect(f.released.mock.calls.map(([event]) => event.messageIds)).toEqual(delivered);
+    boundary();
+    expect(f.sent).toHaveLength(3);
+  });
+
   it("cancels the timer at reload and close; journalled permission survives reload", () => {
     const { fail, deliver, main, sent, root } = setup(flushMs);
     fail(); const receipt = deliver("steer", { deliveryId: "reload-wake" });

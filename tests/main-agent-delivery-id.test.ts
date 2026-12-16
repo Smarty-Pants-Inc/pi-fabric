@@ -597,9 +597,11 @@ describe("Main admits a delivery id durably, once", () => {
       reloaded.attachFollowUpDrain(busy(entries), 1_000_000_000, journal);
       expect(reloaded.deliverAgent(coalesced("burst-0", "stale"))).toMatchObject({ duplicate: true });
       third.emit("agent_before_settle", boundary([]), busy(entries));
-      expect(third.sent).toHaveLength(1);
-      expect(third.sent[0]!.message.details.items.map((item: { deliveryId: string }) => item.deliveryId)).toEqual(originalIds);
-      entries.push(persisted(third.sent[0]!));
+      // Released in item-bounded messages, oldest first, each original exactly once.
+      expect(third.sent.map(entry => entry.message.details.items.length))
+        .toEqual([FOLLOW_UP_LIMITS.batchItems, FOLLOW_UP_LIMITS.batchItems, accepted - 2 * FOLLOW_UP_LIMITS.batchItems]);
+      expect(third.sent.flatMap(entry => entry.message.details.items.map((item: { deliveryId: string }) => item.deliveryId))).toEqual(originalIds);
+      for (const entry of third.sent) entries.push(persisted(entry));
       third.emit("agent_settled", { outcome: "completed" }, busy(entries, true));
       fs.rmSync(`${journal}.delivered`);
       reloaded.closeFollowUpDrain();

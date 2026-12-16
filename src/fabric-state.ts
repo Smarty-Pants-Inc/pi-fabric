@@ -381,12 +381,6 @@ export class FabricState {
   rootInboxAcked(id: string, sequence?: number): boolean {
     return this.#current()?.rootInboxAcked(id, sequence) ?? false;
   }
-  followUpDue(sentAt: number): boolean {
-    return this.#current()?.followUpDue(sentAt) ?? false;
-  }
-  flushFollowUpsDueThrough(through: number, flush = true): number {
-    return this.#current()?.flushFollowUpsDueThrough(through, flush) ?? 0;
-  }
   /** Give the records watchdog the host's gated idle wake (F21). */
   setRecordsWake(wake: (() => Promise<void>) | undefined): void {
     this.#recordsWake = wake;

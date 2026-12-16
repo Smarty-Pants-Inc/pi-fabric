@@ -632,9 +632,10 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
     } finally { unsubscribe(); mesh.closeState(); }
   }, 60_000);
 
-  // Pi reads its followUp queue only when the run would stop, so a carrier queued there waited
-  // out a whole tool-driven run. It now goes in by the followUp drain's rule (followUpFlushMs).
-  it.each([[1, 3, 5], [120_000, 14, 15]])("brings work addressed during a tool-driven run by the followUp drain's rule (flush %i ms: turns %i and %i)", async (followUpFlushMs, expectedTurn, secondTurn) => {
+  // Pi reads its followUp queue only when the run would stop, so a carrier sent as a followUp waited
+  // out a whole tool-driven run. A carrier is a steer: it goes in at the next boundary, whatever
+  // mesh.followUpFlushMs says.
+  it.each([1, 120_000])("brings work addressed during a tool-driven run to the next turn (flush %i ms)", async (followUpFlushMs) => {
     const { session, faux, inboxMessages, missedWork, meshRoot } = await start(100_000, false, { persisted: true, config: { mesh: { followUpFlushMs } } });
     const { MeshStore } = await import("../src/mesh/store.js");
     const mesh = new MeshStore(meshRoot, 64 * 1024, 500);
@@ -650,7 +651,6 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       faux.setResponses(Array.from({ length: toolTurns + 8 }, (_, index) => () => {
         const turn = index + 1; inferences++;
         if (turn === 1) receipt = missedWork("request started", undefined, 120_000, "receipt");
-        // Behind the first carrier's original in Pi's one-at-a-time followUp queue.
         if (turn === 3) second = missedWork("second request started", undefined, 120_000, "receipt");
         if (seenAt === undefined && ids().includes(receipt)) seenAt = turn;
         if (secondAt === undefined && ids().includes(second)) secondAt = turn;
@@ -658,24 +658,20 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
           : fauxAssistantMessage(`done at turn ${turn}`);
       }));
       await session.prompt("keep working with tools");
-      // Queued at turn 1's boundary; due by the next one, it goes in as a steer. Not yet due, it
-      // waits for the run's end, as a held followUp command does.
-      expect(seenAt).toBe(expectedTurn);
-      expect(secondAt).toBe(secondTurn);
+      // Published during turn N, it is in turn N+1's request.
+      expect(seenAt).toBe(2);
+      expect(secondAt).toBe(4);
       expect(settled).toBe(1);
       expect(ids()).toEqual([receipt, second]);
-      // Each original followUp drains once at the run's end, emptied when its steer went first;
-      // none is re-sent while it waits behind the other in Pi's one-at-a-time queue.
-      expect(inferences).toBe(toolTurns + 3);
+      // Nothing is left for the run's end: no carrier is queued twice.
+      expect(inferences).toBe(toolTurns + 1);
       expect(cursor().pending).toBeUndefined();
     } finally { unsubscribe(); mesh.closeState(); }
   }, 60_000);
 
-  it("commits a batch that ages into late delivery and then newer work during one tool-driven run", async () => {
-    const followUpFlushMs = 90_000;
-    const { session, faux, missedWork, meshRoot } = await start(100_000, false, {
-      persisted: true, config: { mesh: { followUpFlushMs } },
-    });
+  // Late work is passive (triggerTurn: false): Pi holds it until the end of the current turn, not the run.
+  it("commits a batch delivered late and then newer work during one tool-driven run", async () => {
+    const { session, faux, missedWork, meshRoot } = await start(100_000, false, { persisted: true });
     session.setAutoCompactionEnabled(false);
     session.setAutoRetryEnabled(false);
     const { MeshStore } = await import("../src/mesh/store.js");
@@ -689,12 +685,9 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
         ? (entry.details as { ids: string[] }).ids : []);
       return { ...cursor, receipts };
     };
-    let skew = 0;
-    const now = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
     const send = vi.spyOn(session, "sendCustomMessage"); // Observe the send options without replacing native delivery.
     const old: string[] = [], newer: string[] = [];
-    let queued: ReturnType<typeof snapshot> | undefined, promoted: typeof queued, beforeStop: typeof queued;
+    let beforeStop: ReturnType<typeof snapshot> | undefined, lateAt: number | undefined, newerAt: number | undefined;
     let tools = 0, settled = 0, settledBeforeStop = -1;
     const unsubscribe = session.subscribe(event => {
       if (event.type === "tool_execution_end") tools++;
@@ -705,13 +698,13 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       faux.setResponses(Array.from({ length: toolTurns + 8 }, (_, index) => () => {
         const turn = index + 1;
         if (turn === 1) for (const kind of ["blocked", "handoff", "done", "answer"]) {
-          // Initially fresh enough to queue as a followUp, and exempt from expiry once late.
-          old.push(missedWork(`older ${kind}`, undefined, 2 * 60 * 60_000 - 30_000, kind));
+          // Past the 2 h horizon, and exempt from expiry: delivered late.
+          old.push(missedWork(`older ${kind}`, undefined, 2 * 60 * 60_000 + 60_000, kind));
         }
-        if (turn === 2) queued = snapshot();
-        if (turn === 3) for (const label of ["first", "second"]) newer.push(missedWork(`newer ${label}`, undefined, 0, "receipt"));
-        if (turn === 4 || turn === 7) skew += followUpFlushMs + 5_000;
-        if (turn === 6) promoted = snapshot();
+        if (turn === 3) for (const label of ["first", "second"]) newer.push(missedWork(`newer ${label}`, undefined, 61_000, "receipt"));
+        const { receipts } = snapshot();
+        if (lateAt === undefined && old.every(id => receipts.includes(id))) lateAt = turn;
+        if (newerAt === undefined && newer.length && newer.every(id => receipts.includes(id))) newerAt = turn;
         if (turn === toolTurns + 1) { beforeStop = snapshot(); settledBeforeStop = settled; }
         return turn <= toolTurns ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code: "return 1" }))
           : fauxAssistantMessage("finished tool work");
@@ -720,178 +713,22 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       expect(tools).toBe(toolTurns);
       expect(settledBeforeStop).toBe(0);
       expect(settled).toBe(1);
-      expect(queued?.pending?.ids).toEqual(old);
-      expect(queued?.receipts).toEqual([]);
-      expect(queued!.after).toBeLessThan(queued!.pending!.through);
+      expect({ lateAt, newerAt }).toEqual({ lateAt: 2, newerAt: 4 });
       expect({
         pending: beforeStop?.pending?.ids.length ?? 0,
         lateReceipts: beforeStop?.receipts.filter(id => old.includes(id)).length,
         newerReceipts: beforeStop?.receipts.filter(id => newer.includes(id)).length,
       }, "inbox at the first stop").toEqual({ pending: 0, lateReceipts: 4, newerReceipts: 2 });
-      expect(promoted?.after).toBeGreaterThanOrEqual(queued!.pending!.through);
-      expect([...(promoted?.receipts ?? [])].sort()).toEqual([...old].sort());
-      expect(beforeStop?.receipts).toEqual([...promoted!.receipts, ...newer]);
+      expect(new Set(beforeStop?.receipts).size).toBe(beforeStop?.receipts.length);
       const lateSteers = send.mock.calls.flatMap(([message, delivery]) =>
         message.customType === "pi-fabric-inbox" && String(message.content).includes("delivered late:") &&
         delivery?.deliverAs === "steer" && delivery.triggerTurn === false ? (message.details as { ids: string[] }).ids : []);
       expect(lateSteers.sort()).toEqual([...old].sort());
-    } finally { unsubscribe(); send.mockRestore(); clock.mockRestore(); mesh.closeState(); }
+    } finally { unsubscribe(); send.mockRestore(); mesh.closeState(); }
   }, 60_000);
 
-  // Both lanes due at one tool boundary keep send order: an agent followUp accepted before an
-  // inbox event was published goes in first, and one published before it goes in after.
-  it.each([true, false])("keeps send order across an agent followUp and inbox work due at one boundary (agent first: %s)", async (agentFirst) => {
-    const { session, faux, inboxMessages, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
-    const ids = () => inboxMessages().flatMap(message => (message as { details?: { ids?: string[] } }).details?.ids ?? []);
-    let skew = 0, receipt = "", second = "", inferences = 0, settled = 0;
-    const now = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
-    const order = () => session.messages.flatMap(message => {
-      const { role, customType, content, details } = message as { role?: string; customType?: string; content?: unknown; details?: { ids?: string[] } };
-      if (customType === "pi-fabric-agent-message" && JSON.stringify(content).includes("agent follow-up")) return ["G"];
-      if (role === "user" && JSON.stringify(content).includes("person follow-up")) return ["P"];
-      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => id === receipt ? "A" : id === second ? "B" : "?");
-      return [];
-    });
-    const publishSecond = () => { second = missedWork("second request started", undefined, 0, "receipt"); };
-    const unsubscribe = session.subscribe(event => {
-      if (event.type === "agent_settled") settled++;
-      // The agent followUp is accepted by turn 3's tool call; then 61 s pass, past the steer grace.
-      if (inferences === 3 && event.type === "tool_execution_end") {
-        if (agentFirst) publishSecond();
-        skew += 61_000;
-      }
-    });
-    try {
-      faux.setResponses(Array.from({ length: 24 }, (_, index) => async () => {
-        const turn = index + 1; inferences++;
-        if (turn === 1) receipt = missedWork("request started", undefined, 120_000, "receipt");
-        if (turn === 3 && !agentFirst) publishSecond();
-        // Offered at turn 3's boundary, the second receipt is due with the agent followUp at turn 4's.
-        if (turn === 4) skew += 95_000;
-        if (turn === 6) await session.followUp("person follow-up");
-        return turn <= 12 ? fauxAssistantMessage(fauxToolCall("fabric_exec", {
-          code: turn === 3 ? 'return await agents.followUp({ id: "main", message: "agent follow-up" })' : "return 1",
-        })) : fauxAssistantMessage(`done at turn ${turn}`);
-      }));
-      await session.prompt("keep working with tools");
-      expect(order()).toEqual(agentFirst ? ["A", "G", "B", "P"] : ["A", "B", "G", "P"]);
-      expect(settled).toBe(1);
-      expect(ids()).toEqual([receipt, second]);
-    } finally { unsubscribe(); clock.mockRestore(); }
-  }, 60_000);
-
-  // Two older agent followUps larger than one drain batch: the inbox receipt published after them
-  // waits for the batch that is left, and the followUps sent after it wait for it in turn.
-  it("keeps send order when older agent followUps exceed one drain batch", async () => {
-    const { session, faux, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
-    session.setAutoCompactionEnabled(false);
-    let skew = 0, settled = 0;
-    const now = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
-    const receipts = new Map<string, string>(), sent: string[] = [];
-    const publish = (label: string) => { receipts.set(missedWork(label, undefined, 0, "receipt"), label); sent.push(label); };
-    const order = () => session.messages.flatMap(message => {
-      const { role, customType, content, details } = message as { role?: string; customType?: string; content?: unknown; details?: { ids?: string[] } };
-      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => receipts.get(id) ?? "?");
-      if (customType === "pi-fabric-agent-message") return Array.from(JSON.stringify(content).matchAll(/--(G\d)--/g), ([, label]) => label!);
-      if (role === "user" && JSON.stringify(content).includes("--person--")) return ["P"];
-      return [];
-    });
-    let beforeStop: string[] = [];
-    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
-    try {
-      faux.setResponses(Array.from({ length: 30 }, (_, index) => async () => {
-        const turn = index + 1;
-        if (turn === 1) publish("A");
-        if (turn === 3) publish("B");
-        if (turn === 4) publish("C");
-        if (turn <= 4) sent.push(`G${turn}`); // accepted by this turn's tool call
-        if (turn === 5) skew += 60_800; // every receipt passes the steer grace
-        if (turn === 6) skew += 90_800; // all seven are due at one boundary
-        if (turn === 11) { await session.followUp("--person--"); sent.push("P"); }
-        if (turn === 16) beforeStop = order();
-        const code = turn <= 4 ? `return await agents.followUp({ id: "main", message: "--G${turn}--" + "x".repeat(${turn <= 2 ? 34 * 1024 : 0}) })` : "return 1";
-        return turn <= 16 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code })) : fauxAssistantMessage(`done at turn ${turn}`);
-      }));
-      await session.prompt("keep working with tools");
-      expect(sent).toEqual(["A", "G1", "G2", "B", "G3", "C", "G4", "P"]);
-      expect(beforeStop).toEqual(sent.slice(0, -1));
-      expect(order()).toEqual(sent);
-      expect(settled).toBe(1);
-    } finally { unsubscribe(); clock.mockRestore(); }
-  }, 60_000);
-
-  // A slow turn while older followUps still drain is not a stuck queue: the receipt's backstop
-  // restarts with each batch the drain hands over, so the receipt still comes after all of them.
-  it("keeps a receipt behind older followUps that drain across a slow turn", async () => {
-    const { session, faux, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
-    session.setAutoCompactionEnabled(false);
-    let skew = 0, settled = 0;
-    const now = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
-    const receipts = new Map<string, string>(), sent: string[] = [];
-    const publish = (label: string) => { receipts.set(missedWork(label, undefined, 0, "receipt"), label); sent.push(label); };
-    const order = () => session.messages.flatMap(message => {
-      const { customType, content, details } = message as { customType?: string; content?: unknown; details?: { ids?: string[] } };
-      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => receipts.get(id) ?? "?");
-      return customType === "pi-fabric-agent-message" ? Array.from(JSON.stringify(content).matchAll(/--(G\d)--/g), ([, label]) => label!) : [];
-    });
-    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
-    try {
-      faux.setResponses(Array.from({ length: 30 }, (_, index) => async () => {
-        const turn = index + 1;
-        if (turn === 1) publish("A");
-        if (turn <= 4) sent.push(`G${turn}`); // four 34 KiB followUps, one batch each
-        if (turn === 5) { publish("B"); publish("C"); skew += 60_800; } // past the steer grace
-        if (turn === 6) skew += 90_800; // all due at one boundary
-        if (turn === 7) skew += 90_800; // one slow turn, as long as the drain's threshold
-        const code = turn <= 4 ? `return await agents.followUp({ id: "main", message: "--G${turn}--" + "x".repeat(${34 * 1024}) })` : "return 1";
-        return turn <= 16 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code })) : fauxAssistantMessage(`done at turn ${turn}`);
-      }));
-      await session.prompt("keep working with tools");
-      expect(sent).toEqual(["A", "G1", "G2", "G3", "G4", "B", "C"]);
-      expect(order()).toEqual(sent);
-      expect(settled).toBe(1);
-    } finally { unsubscribe(); clock.mockRestore(); }
-  }, 60_000);
-
-  // Each held carrier times its own older followUps: a later receipt's backstop restarts when the
-  // followUps between the two carriers drain, not only when the earlier carrier's do.
-  it("restarts a later receipt's backstop when the followUps older than it drain", async () => {
-    const { session, faux, missedWork } = await start(100_000, false, { persisted: true, rpc: true, config: { mesh: { followUpFlushMs: 90_000 } } });
-    session.setAutoCompactionEnabled(false);
-    let skew = 0, settled = 0;
-    const now = Date.now.bind(Date);
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
-    const receipts = new Map<string, string>(), sent: string[] = [];
-    const publish = (label: string) => { receipts.set(missedWork(label, undefined, 0, "receipt"), label); sent.push(label); };
-    const order = () => session.messages.flatMap(message => {
-      const { customType, content, details } = message as { customType?: string; content?: unknown; details?: { ids?: string[] } };
-      if (customType === "pi-fabric-inbox") return (details?.ids ?? []).map(id => receipts.get(id) ?? "?");
-      return customType === "pi-fabric-agent-message" ? Array.from(JSON.stringify(content).matchAll(/--(G\d)--/g), ([, label]) => label!) : [];
-    });
-    const unsubscribe = session.subscribe(event => { if (event.type === "agent_settled") settled++; });
-    try {
-      faux.setResponses(Array.from({ length: 30 }, (_, index) => async () => {
-        const turn = index + 1;
-        if (turn === 3) publish("A");
-        if (turn <= 4) sent.push(`G${turn}`); // four 34 KiB followUps, one batch each
-        if (turn === 5) { publish("B"); skew += 60_800; } // past the steer grace
-        if (turn === 6) skew += 90_800; // all due at one boundary: A waits for G2
-        if (turn === 7) skew += 90_800; // one slow turn, as long as the drain's threshold
-        const code = turn <= 4 ? `return await agents.followUp({ id: "main", message: "--G${turn}--" + "x".repeat(${34 * 1024}) })` : "return 1";
-        return turn <= 16 ? fauxAssistantMessage(fauxToolCall("fabric_exec", { code })) : fauxAssistantMessage(`done at turn ${turn}`);
-      }));
-      await session.prompt("keep working with tools");
-      expect(sent).toEqual(["G1", "G2", "A", "G3", "G4", "B"]);
-      expect(order()).toEqual(sent);
-      expect(settled).toBe(1);
-    } finally { unsubscribe(); clock.mockRestore(); }
-  }, 60_000);
-
-  // An older agent followUp parked by a vetoed session switch flushes at no near boundary, so it
-  // does not hold back a due inbox receipt for the rest of the run.
+  // An older agent followUp parked by a vetoed session switch flushes at no near boundary. The receipt
+  // is a steer and never waits behind it: it is in the request after the one that saw it published.
   it("does not hold a due receipt behind a followUp parked by a vetoed session switch", async () => {
     const { session, faux, missedWork, root } = await start(100_000, false, { persisted: true, rpc: true,
       config: { mesh: { followUpFlushMs: 5_000 } }, extensions: root => {
@@ -920,7 +757,6 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
           receipt = missedWork("request started", undefined, 0, "receipt");
           skew += 60_800; // past the steer grace
         }
-        if (turn === 3) skew += 5_300; // the receipt is due
         if (!seenAt && labels().includes("B")) seenAt = turn;
         return turn <= 12 ? fauxAssistantMessage(fauxToolCall("fabric_exec", {
           code: turn === 1 ? 'return await agents.followUp({ id: "main", message: "--parked--" })' : "return 1",
@@ -929,7 +765,7 @@ describe.skipIf(!built)("the root inbox in a real Pi session", () => {
       await session.prompt("keep working with tools");
       expect(session.sessionManager.getSessionId()).toBe(original);
       expect(settled).toBe(1);
-      expect(seenAt).toBe(4);
+      expect(seenAt).toBe(3);
       faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("resumed")));
       await session.prompt("owner resumes");
       expect(labels()).toEqual(["B", "G"]);

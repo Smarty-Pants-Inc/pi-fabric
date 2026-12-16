@@ -844,21 +844,11 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     (context as { isSettling?: () => boolean }).isSettling?.() ?? false;
   const promptPending = (context: ExtensionContext): boolean =>
     (context as { isPromptPending?: () => boolean }).isPromptPending?.() ?? false;
-  // Two boundaries without exact queue evidence allow one turn to drain normally, but keep
-  // an opaque steer preview from pinning a lost or starved carrier indefinitely.
+  // A carrier is a steer, which Pi reads after every turn, so it normally lands at the next boundary.
+  // The lease only recovers one Pi lost without an abort (clear_queue, the editor's dequeue): two
+  // boundaries without exact queue evidence allow it to drain, then it is sent again.
   const ROOT_INBOX_QUEUE_LEASE_TURNS = 2;
   let inboxIssuer = rootInboxReceiptIssuer();
-  // When this issuer first queued each carrier as a followUp; Infinity once sent as a steer.
-  // And since when a due carrier has been held back behind older agent followUps without them
-  // draining, with how many were left then.
-  type InboxHold = { since: number; left: number };
-  const inboxTimes = new WeakMap<object, { sent: Map<string, number>; blocked: Map<string, InboxHold> }>();
-  const inboxTimesFor = () => {
-    let times = inboxTimes.get(inboxIssuer);
-    if (!times) inboxTimes.set(inboxIssuer, times = { sent: new Map(), blocked: new Map() });
-    return times;
-  };
-  const inboxSent = (): Map<string, number> => inboxTimesFor().sent;
   // Older Pi drops ctx.signal before agent_settled and omits its outcome. Retain the
   // host signal so a cancel after turn_end still invalidates the unreceived queue.
   let rootInboxRunSignal: AbortSignal | undefined;
@@ -875,52 +865,29 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // Detachment preserves claims; reject modified callback metadata too.
     return issued && exact(fields?.ids, issued.ids) && exact(fields?.receipts, issued.receipts) ? issued : undefined;
   };
-  const inboxEventsToQueue = (
-    inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[], turnEnd = false,
-  ) => {
+  const inboxEventsToQueue = (inbox: RootInboxBatch, pendingMessages?: readonly InboxQueueMessage[]) => {
     const pending = new Set(inbox.events.map(event => event.id));
-    const steerIds = new Set<string>(), sent = inboxSent();
-    let hiddenBySteer = false, queueHeld = false;
+    let queueHeld = false;
     for (const message of pendingMessages ?? []) {
-      if (message.role !== "custom" || message.customType !== ROOT_INBOX_CUSTOM_TYPE) {
-        // Pi's preview can select only steers when both queues have work. A different
-        // pending message is not evidence that any particular inbox id is still queued.
-        hiddenBySteer = true;
-        continue;
-      }
+      // A different pending message is not evidence that any particular inbox id is still queued.
+      if (message.role !== "custom" || message.customType !== ROOT_INBOX_CUSTOM_TYPE) continue;
       const issued = issuedInboxCarrier(message.details, message);
       if (issued) queueHeld = true;
       for (const id of issued?.ids ?? []) {
         if (pending.has(id) && inboxIssuer.queued.has(id)) inboxIssuer.queued.set(id, inboxIssuer.turn);
       }
     }
-    // Pi's followUp queue is FIFO and its one-at-a-time preview shows only the head. While one of
-    // our carriers still heads it, every later followUp carrier is queued behind it, not lost.
+    // Pi's steering queue is FIFO and its one-at-a-time preview shows only the head. While one of
+    // our carriers still heads it, every later carrier is queued behind it, not lost.
     if (queueHeld) for (const id of inboxIssuer.queued.keys()) {
-      if (pending.has(id) && Number.isFinite(sent.get(id))) inboxIssuer.queued.set(id, inboxIssuer.turn);
+      if (pending.has(id)) inboxIssuer.queued.set(id, inboxIssuer.turn);
     }
     for (const id of inboxIssuer.queued.keys()) if (!pending.has(id)) inboxIssuer.queued.delete(id);
-    for (const times of Object.values(inboxTimesFor())) for (const id of times.keys()) if (!pending.has(id)) times.delete(id);
-    const events = inbox.events.filter(event => {
+    // Keep an expired timestamp until actually resent; the render budget may defer this id.
+    return inbox.events.filter(event => {
       const queuedAt = inboxIssuer.queued.get(event.id);
-      if (queuedAt === undefined) return true;
-      // Pi reads followUps only when the run would stop, and its one-at-a-time preview shows only
-      // the queue's head: by inbox id, a followUp carrier goes in at a tool boundary by the
-      // followUp drain's rule, as a steer, once, wherever it sits in that queue.
-      const sentAt = sent.get(event.id);
-      // A queued carrier may have aged into late delivery. Promote it at the turn boundary,
-      // but leave the late path passive at settle, idle wake and prompt start.
-      if ((turnEnd || !event.deliveredLate) && Number.isFinite(sentAt) && state.followUpDue(sentAt!)) {
-        steerIds.add(event.id);
-        return true;
-      }
-      if (inboxIssuer.turn - queuedAt < ROOT_INBOX_QUEUE_LEASE_TURNS) return false;
-      // Keep an expired timestamp until actually resent; the render budget may defer this id.
-      // Pi delivers a steer after the current turn, unlike a follow-up (Pi docs/sdk.md:68).
-      if (hiddenBySteer) steerIds.add(event.id);
-      return true;
+      return queuedAt === undefined || inboxIssuer.turn - queuedAt >= ROOT_INBOX_QUEUE_LEASE_TURNS;
     });
-    return { events, steerIds };
   };
   const consumeInjectedInbox = async (details: unknown, carrier: unknown): Promise<"duplicate" | undefined> => {
     const issued = issuedInboxCarrier(details, carrier);
@@ -930,7 +897,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     }
     if (!state.initialized) return;
     const issuer = inboxIssuer;
-    // A promotion does not retire the original on send. Only an admitted receipt for the
+    // A lease resend does not retire the original on send. Only an admitted receipt for the
     // exact id (no cursor/sequence inference) can suppress a later carrier. Mixed carriers
     // keep their original receipt for unseen ids; the request projection cuts overlapping rows.
     if (issuer.consumed.has(issued) ||
@@ -951,42 +918,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (!inbox) return;
     // Commit-only returns no deliverable events, including for an unheld pending batch.
     // Prune before returning: a cancelled native queue must not suppress the next prompt.
-    const { events, steerIds } = inboxEventsToQueue(inbox, pendingMessages, options.turnEnd);
+    const events = inboxEventsToQueue(inbox, pendingMessages);
     if (options.commitOnly || !events.length) return;
-    const sent = inboxSent(), now = Date.now();
-    const record = (ids: readonly string[]): void => {
-      for (const id of ids) {
-        inboxIssuer.queued.set(id, inboxIssuer.turn);
-        // A carrier re-sent as a followUp after a lost steer is due again from its new send.
-        sent.set(id, steerIds.has(id) ? Number.POSITIVE_INFINITY : Math.min(sent.get(id) ?? now, now));
-      }
-    };
-    // One ordered pass with the followUp drain at this boundary, by send time: each promoted
-    // carrier goes in after every agent followUp accepted before its event was published. While
-    // one of those is still held, it and every later carrier wait for a later boundary. Known
-    // limit: createdAt is stamped by the publisher's clock, possibly on another host, and sentAt
-    // by this one, so clock skew can reorder the two within that skew.
-    const promoted = events.filter(event => steerIds.has(event.id)).sort((a, b) => a.createdAt - b.createdAt);
-    const blocked = inboxTimesFor().blocked;
-    let waiting = false;
-    for (const event of promoted) {
-      // Once one carrier waits, every later one waits too, and only counts its own older followUps.
-      const left = state.flushFollowUpsDueThrough(event.createdAt, !waiting);
-      if (left > 0) {
-        // Each held carrier times only the followUps older than itself: its clock starts when it is
-        // first held and restarts whenever that count falls. Backstop: once they have not drained for
-        // the drain's own threshold, the carrier goes anyway, so no hold state can starve it. Order
-        // risk, bounded by that threshold: an older followUp still held then comes after it.
-        const hold = blocked.get(event.id);
-        if (!hold || left < hold.left) blocked.set(event.id, { since: now, left });
-        waiting ||= !state.followUpDue(blocked.get(event.id)!.since);
-      }
-      if (waiting) continue;
-      blocked.delete(event.id);
-      record(deliverRootInbox(pi, [event], undefined, registerIssuedInbox, steerIds));
-    }
-    const rest = events.filter(event => !steerIds.has(event.id));
-    if (rest.length) record(deliverRootInbox(pi, rest, undefined, registerIssuedInbox, steerIds));
+    for (const id of deliverRootInbox(pi, events, undefined, registerIssuedInbox)) inboxIssuer.queued.set(id, inboxIssuer.turn);
   };
   const stopInboxWake = (): void => {
     // Closes the runtime's mesh-root watch and deadline timer; session_start arms them anew.
@@ -1019,7 +953,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       const inbox = await state.nextRootInbox(await inboxHeldBy(context, verifyIssuedInbox), idle);
       await reportInboxExpiry(pi, inbox);
       // A turn that started meanwhile takes the pending batch at its own start: never a second run.
-      const events = inbox ? inboxEventsToQueue(inbox).events : [];
+      const events = inbox ? inboxEventsToQueue(inbox) : [];
       if (events.length && idle()) {
         for (const id of deliverRootInbox(pi, events, undefined, registerIssuedInbox)) inboxIssuer.queued.set(id, inboxIssuer.turn);
         return undefined;
@@ -1285,7 +1219,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         scheduleEntropyCompile(context);
       }
     } finally {
-      // Pi awaits this boundary before consuming queued followUps in the same running loop.
+      // Pi awaits this boundary before it reads its steering queue for the next turn of the same run.
       // Never start a retry when this turn failed or the owner cancelled it.
       inboxIssuer.turn++;
       await reconcileRootInbox(context, { turnEnd: true, commitOnly: context.signal?.aborted ||
@@ -1844,7 +1778,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     const inbox = await state.nextRootInbox(await inboxHeldBy(context, verifyIssuedInbox), undefined, { priority: true }).catch(() => undefined);
     await reportInboxExpiry(pi, inbox);
     if (!inbox) return;
-    const { events } = inboxEventsToQueue(inbox);
+    const events = inboxEventsToQueue(inbox);
     if (!events.length) return;
     // Only capable Pi consumes nextTurn after hooks; legacy Pi needs the hook result. Lease
     // only actual rows, never the overflow summary, so withheld work is eligible next turn.

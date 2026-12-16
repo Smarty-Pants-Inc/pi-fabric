@@ -125,7 +125,7 @@ describe("index root inbox turn/settle reconciliation (#4313)", () => {
     expect(h.inbox.acked(retained.id, retained.sequence)).toBe(false);
     expect(h.cursor().pending.ids).toEqual([retained.id]);
     expect(h.queued.flatMap(message => message.details.ids)).toEqual([retained.id]);
-    expect(h.fake.sendMessage.mock.calls[0]?.[1]).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
+    expect(h.fake.sendMessage.mock.calls[0]?.[1]).toMatchObject({ deliverAs: "steer", triggerTurn: true });
 
     await h.injectUnconfirmed(); // Registered message_end consumes the actual issued carrier.
     expect(h.inbox.acked(retained.id, retained.sequence)).toBe(true);
@@ -169,86 +169,18 @@ describe("index root inbox turn/settle reconciliation (#4313)", () => {
     for (let turn = 0; turn < 50; turn++) {
       await h.turn();
       expect(h.cursor().after).toBeGreaterThanOrEqual(first.sequence);
-      // Steering delays followUp consumption: reconciliation must not queue it 50 times.
+      // A carrier waits behind other steers: reconciliation must not queue it 50 times.
       if (turn < 49) expect(h.ids()).toEqual([first.id]);
     }
     expect(h.reconcile).toHaveBeenCalledTimes(50);
     expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
-    expect(h.fake.sendMessage.mock.calls[0]?.[1]).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
-    // Once the followUp drain's rule says it is due, the queued carrier goes in as a steer, once.
-    vi.spyOn(FabricState.prototype, "followUpDue").mockReturnValue(true);
-    for (let turn = 0; turn < 3; turn++) await h.turn();
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
-    expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
-    h.queued.shift(); // The followUp copy waits for the run's end; Pi takes the steer now.
+    // A steer is read after every turn: the one carrier goes in as a steer, with no followUp promotion.
+    expect(h.fake.sendMessage.mock.calls[0]?.[1]).toMatchObject({ deliverAs: "steer", triggerTurn: true });
     h.consume();
     await h.turn();
     expect(h.cursor().pending).toBeUndefined();
     expect(h.ids()).toEqual([first.id, later.id]);
     expect(new Set(h.ids()).size).toBe(h.ids().length);
-  });
-
-  it("promotes a carrier held back behind an older followUp once the drain's own threshold has passed", async () => {
-    const h = await fixture();
-    await h.emit("before_agent_start");
-    let clock = Date.now();
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
-    // An older agent followUp that never flushes, whatever holds it.
-    const held = vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockReturnValue(1);
-    await h.work("behind an older followUp");
-    h.fake.sendMessage.mockClear();
-    await h.turn(); // queued as a followUp
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
-    clock += 1_000; await h.turn(); // due, but held back behind the older followUp
-    clock += 999; await h.turn();
-    expect(held).toHaveBeenCalled();
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
-    clock += 1; await h.turn(); // held back for the drain's threshold: it goes anyway, once
-    await h.turn();
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
-    expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
-  });
-
-  it("releases every carrier held behind one stuck followUp after one threshold, not one after another", async () => {
-    const h = await fixture();
-    await h.emit("before_agent_start");
-    let clock = Date.now();
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
-    vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockReturnValue(1);
-    const events = [await h.work("first"), await h.work("second"), await h.work("third")];
-    h.fake.sendMessage.mockClear();
-    await h.turn(); // queued as followUps
-    const sends = h.fake.sendMessage.mock.calls.length;
-    clock += 1_000; await h.turn(); // all three due, all held back
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(sends);
-    clock += 1_000; await h.turn(); // one threshold later, all three go
-    const steered = h.fake.sendMessage.mock.calls.slice(sends).filter(call => call[1]?.deliverAs === "steer")
-      .flatMap(call => (call[0] as { details: { ids: string[] } }).details.ids);
-    expect(steered).toEqual(events.map(event => event.id));
-  });
-
-  it("restarts a held carrier's backstop while the older followUps drain, and fires it once they stop", async () => {
-    const h = await fixture();
-    await h.emit("before_agent_start");
-    let clock = Date.now();
-    vi.spyOn(Date, "now").mockImplementation(() => clock);
-    vi.spyOn(FabricState.prototype, "followUpDue").mockImplementation(sentAt => clock - sentAt >= 1_000);
-    const left = [4, 3, 2, 2, 2];
-    vi.spyOn(FabricState.prototype, "flushFollowUpsDueThrough").mockImplementation(() => left.shift() ?? 2);
-    await h.work("behind a draining queue");
-    h.fake.sendMessage.mockClear();
-    await h.turn(); // queued as a followUp
-    clock += 1_000; await h.turn(); // due; four older followUps left
-    clock += 900; await h.turn(); // three left: draining
-    clock += 900; await h.turn(); // two left: draining, 1.8 s after the first hold
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
-    clock += 900; await h.turn(); // still two: stuck for 0.9 s
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(1);
-    clock += 100; await h.turn(); // stuck for the threshold: it goes
-    expect(h.fake.sendMessage).toHaveBeenCalledTimes(2);
-    expect(h.fake.sendMessage.mock.calls[1]?.[1]).toMatchObject({ deliverAs: "steer" });
   });
 
   it.each(["turn", "settle", "late-signal", "failed-read"])("redelivers a followUp cancelled before its receipt at an aborted %s", async boundary => {

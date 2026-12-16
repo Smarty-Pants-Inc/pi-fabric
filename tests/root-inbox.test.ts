@@ -269,7 +269,7 @@ describe("RootInbox.wake", () => {
     } } as unknown as ExtensionAPI;
     deliverRootInbox(pi, pending!.events, undefined, registerIssuedInbox);
     expect(entries.map(entry => entry.details.ids)).toEqual([[late.id]]);
-    expect(options).toEqual([{ deliverAs: "followUp", triggerTurn: false }]);
+    expect(options).toEqual([{ deliverAs: "steer", triggerTurn: false }]);
     expect(await box.wake(rootInboxSession(entries), idle)).toBeUndefined();
     // A mixed batch can wake for fresh work only, without a late message triggering it.
     const another = await work("another late result", me.id, "fleet.work.tasks", "another", kind);
@@ -280,7 +280,7 @@ describe("RootInbox.wake", () => {
     deliverRootInbox(pi, mixed!.events, undefined, registerIssuedInbox);
     expect(entries.map(entry => entry.details.ids)).toEqual([[late.id], [another.id], [fresh.id]]);
     expect(options.slice(1)).toEqual([
-      { deliverAs: "followUp", triggerTurn: false }, { deliverAs: "followUp", triggerTurn: true },
+      { deliverAs: "steer", triggerTurn: false }, { deliverAs: "steer", triggerTurn: true },
     ]);
     expect((await box.next(rootInboxSession(entries))).events).toEqual([]);
     await box.close();

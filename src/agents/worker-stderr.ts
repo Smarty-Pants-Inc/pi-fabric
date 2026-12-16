@@ -23,9 +23,9 @@ const RELAY_SETTLE_MS = 2_000;
  * Lifetime: the relay shares the worker's fate. On POSIX it is detached (its own session), so
  * a restarted Main does not end it, but it is not escaped from a supervisor that kills the
  * whole control group: a stopped systemd unit (default KillMode=control-group) ends relay and
- * worker together. On Windows it is not detached; it is only unref'd and hidden, so it ends
- * with a tree kill or job close of the worker's tree, and survives a restarted Main only when
- * the worker does. Whatever it appended before it ended stays in the file.
+ * worker together. On Windows it is not detached, only unref'd and hidden, and it is the worker's
+ * sibling, not a child: a tree kill of the worker's pid does not reach it. It ends when the last
+ * writer closes the pipe, as on POSIX. Whatever it appended before it ended stays in the file.
  * It exits when the last writer closes the pipe, so a grandchild that inherited
  * fd 2 keeps it (and its reserved budget) alive after the worker exits; readers wait for
  * it at most RELAY_SETTLE_MS and only once the worker itself has exited.

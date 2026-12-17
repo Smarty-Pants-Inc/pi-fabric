@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { CapturedToolCatalog } from "../capture/catalog.js";
@@ -96,12 +95,39 @@ const resolvePrewalkModel = async (
   return context.ui.select("Prewalk executor model", keys);
 };
 
+// Pi refuses the task's prompt while it compacts, and the void send reports that only as an
+// extension error; while a turn runs, the prompt is refused too, or a queued task would leave this
+// arm to whichever prompt runs first. Refuse before taking the task, and keep it for the sender.
+const prewalkTaskRefusal = (state: FabricState, context: ExtensionContext): string | undefined =>
+  state.userInputRefusal?.() ??
+  (context.signal ? "Main is working on a turn. Nothing was sent; send it again when the turn ends." : undefined);
+
+const refusePrewalkTask = (
+  context: ExtensionContext, task: string, refusal: string,
+): FabricPrewalkRequestResultV1 => {
+  // The command is back in an empty editor; a draft typed meanwhile is never overwritten.
+  let restored = false;
+  try {
+    if (context.hasUI && !context.ui.getEditorText().trim()) {
+      context.ui.setEditorText(`/fabric prewalk ${task}`);
+      restored = true;
+    }
+  } catch { /* An older host without editor access: the notice still carries the refusal. */ }
+  const error = `Fabric prewalk was not armed. ${refusal}${restored ? " The command is back in the editor." : ""}`;
+  context.ui.notify(error, "warning");
+  return { ok: false, error };
+};
+
 const armPrewalk = async (
   state: FabricState,
   context: ExtensionContext,
   pi: ExtensionAPI,
   task = "",
 ): Promise<FabricPrewalkRequestResultV1> => {
+  if (task) {
+    const refusal = prewalkTaskRefusal(state, context);
+    if (refusal) return refusePrewalkTask(context, task, refusal);
+  }
   if (state.config.prewalk.enabled === false) {
     const error = "Fabric prewalk is disabled; re-enable with /fabric prewalk --enable or /fabric settings.";
     context.ui.notify(error, "error");
@@ -119,6 +145,11 @@ const armPrewalk = async (
   }
   const model = await resolvePrewalkModel(state, context);
   if (!model) return { ok: false, error: "Fabric prewalk was not armed." };
+  if (task) {
+    // Rechecked: a compaction or a turn can have started while the model was picked.
+    const refusal = prewalkTaskRefusal(state, context);
+    if (refusal) return refusePrewalkTask(context, task, refusal);
+  }
 
   await armFabricPrewalkSession(state, context, pi, {
     model,
@@ -134,54 +165,21 @@ const armPrewalk = async (
       : `Fabric prewalk armed for the next task; ${modeLabel} with ${model}${state.config.prewalk.alwaysRearm ? "; always re-arm enabled" : ""}`,
     "info",
   );
-  // This is the principal's typed task, not a host-generated Fabric directive. Held until Pi
-  // can admit a prompt (no post-settle compaction running), then submitted as a follow-up, so a
-  // run that started meanwhile queues it instead of refusing it. A refusal disarms this prewalk.
+  // This is the principal's typed task, not a host-generated Fabric directive.
   if (task) {
-    await state.userInputIdle?.();
-    const refusal = await submitTypedTask(pi, context, task);
+    // Arming takes no user input, but recheck so the arm never outlives a refused task.
+    const refusal = prewalkTaskRefusal(state, context);
     if (refusal) {
       state.prewalk.cancel();
       state.prewalkDrift.drop(context.sessionManager.getSessionId());
       context.ui.setStatus("fabric-prewalk", undefined);
-      const error = `Fabric prewalk was not armed: ${refusal}. Send the task again.`;
-      context.ui.notify(error, "error");
-      return { ok: false, error };
+      return refusePrewalkTask(context, task, refusal);
     }
+    pi.sendUserMessage(task);
   }
   return { ok: true };
 };
 
-type TypedTaskReceipt = { status?: unknown; reason?: unknown };
-type TypedTaskIngress = {
-  submitUserMessage?: (request: {
-    registrationEpoch: string; requestId: string; sessionGeneration: string;
-    text: string; deliverAs: "followUp"; expandPromptTemplates: false;
-  }) => Promise<TypedTaskReceipt>;
-};
-
-// Pi's receipted ingress returns whether it admitted the task; refusal text is returned, never thrown.
-// A host without it gets the void send with an explicit delivery mode.
-const submitTypedTask = async (
-  pi: ExtensionAPI, context: ExtensionContext, task: string,
-): Promise<string | undefined> => {
-  const submit = (pi as unknown as TypedTaskIngress).submitUserMessage;
-  const generation = (context as { userMessageSessionGeneration?: unknown }).userMessageSessionGeneration;
-  if (typeof submit !== "function" || typeof generation !== "string" || !generation) {
-    pi.sendUserMessage(task, { deliverAs: "followUp" });
-    return undefined;
-  }
-  try {
-    const receipt = await submit.call(pi, {
-      registrationEpoch: `fabric-prewalk-${randomUUID()}`, requestId: randomUUID(), sessionGeneration: generation,
-      text: task, deliverAs: "followUp", expandPromptTemplates: false,
-    });
-    if (receipt?.status === "accepted" || receipt?.status === "queued") return undefined;
-    return `Pi refused the task (${typeof receipt?.reason === "string" ? receipt.reason : "rejected"})`;
-  } catch (error) {
-    return `Pi refused the task (${error instanceof Error ? error.message : String(error)})`;
-  }
-};
 
 export function registerFabricCommand(pi: ExtensionAPI, deps: FabricCommandDeps): void {
   const { state } = deps;

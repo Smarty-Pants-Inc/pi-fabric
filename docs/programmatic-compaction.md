@@ -188,14 +188,15 @@ not an automatically inferred conversational objective.
   preflight with a backoff (25 ms doubling to 1 s), for at most 120 s. It
   never waits on input Pi retains while idle (for example a follow-up a
   cancelled run left queued): the commit is parked until the next settlement.
-- Pi refuses an SDK prompt while a compaction runs. Fabric's own human input
-  (the dashboard composer and a `/fabric prewalk` task) waits for Fabric's
-  post-settle compaction to finish before it is sent, with an explicit
-  delivery mode, so a run that started meanwhile queues it. A prewalk task
-  goes through Pi's receipted ingress where the host offers it; a refused task
-  disarms that prewalk and is reported. After a post-settle compaction that
-  started, Fabric requests one root-inbox read, because an inbox event that
-  arrived during it found Pi busy.
+- Pi refuses an SDK prompt while a compaction runs. While Fabric's
+  post-settle compaction runs, Fabric refuses its own human input before it
+  takes the text: the dashboard composer to Main stays open with the message,
+  and a `/fabric prewalk <task>` is not armed and the command returns to an
+  empty editor. A prewalk task is refused the same way while a turn runs, so
+  its arm cannot pass to another prompt. The sender sends it again; nothing is
+  held or queued. After a post-settle compaction that started, Fabric
+  requests one root-inbox read, because an inbox event that arrived during it
+  found Pi busy.
 - The call is a no-op when nothing is pending. Reentrant calls share the
   in-flight Promise and never start a second compaction.
 - Fabric accepts a new `request()` during an in-flight commit, and that

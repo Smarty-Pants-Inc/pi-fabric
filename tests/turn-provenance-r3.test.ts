@@ -344,7 +344,7 @@ describe("round-3 provenance at the capable Pi API boundary", () => {
     registerFabricCommand(h.pi, { state, fabricUi: {} as any, capturedTools: {} as any, applyFabricMode: vi.fn(), suspendToolCapture: vi.fn() });
     const command = h.fake.registerCommand.mock.calls.find(call => call[0] === "fabric")![1];
     await command.handler("prewalk Implement the guard", h.context);
-    expect(h.fake.sendUserMessage.mock.calls).toEqual([["Implement the guard", { deliverAs: "followUp" }]]);
+    expect(h.fake.sendUserMessage.mock.calls).toEqual([["Implement the guard"]]);
     expect(h.fake.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "nextTurn" });
   });
 

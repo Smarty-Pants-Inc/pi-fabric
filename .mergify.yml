@@ -39,6 +39,7 @@ queue_rules:
       - check-success = judge-pass
       # review/security gate OFF under Rule #1 (alpha); re-enable register smarty-dev#16876
       - check-success = check (ubuntu-latest)
+      - check-success = Test ratchet
       # review/security gate OFF under Rule #1 (alpha); re-enable register smarty-dev#16876
     merge_conditions:
       # Label and title opt-outs added after queueing stop the merge.
@@ -53,6 +54,7 @@ queue_rules:
       - -title ~= (?i)do not land
       # review/security gate OFF under Rule #1 (alpha); re-enable register smarty-dev#16876
       - check-success = check (ubuntu-latest)
+      - check-success = Test ratchet
 
 # Queue order (smarty-dev#6477, Paul 10-08: the SQLite store is the fleet's top priority and gets the merge
 # queue's top tier). A fleet-top PR is queued ahead of p0, and a p0 PR ahead of the rest. Neither interrupts a

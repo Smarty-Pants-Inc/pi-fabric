@@ -55,6 +55,7 @@ import { registerLazyCompactionHook } from "./compaction/lazy-hook.js";
 import { registerLazyPerCallRouter } from "./agents/per-call-route-hook.js";
 import { COMPACTION_FAILED_ALARM, registerCompactionRecovery } from "./compaction/recovery.js";
 import { compactAtConfiguredThreshold, type AutoCompactionTrigger } from "./compaction/threshold.js";
+import { afterSettleCompaction, compactsAfterSettle, idleAfterSettle } from "./compaction/after-settle.js";
 import type { CompactionOwnerObserver } from "./compaction/owner.js";
 import { unregisteredRunnerNotice } from "./agents/runner-notice.js";
 import {
@@ -1040,6 +1041,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // for it here kept `pi -p` alive 14-98 s re-reading other agents' multi-hundred-MB sessions
   // (smarty-dev#2010). Abort it instead; every write is gated on current().
   const retireSessionTimers = (): void => {
+    settledCompaction.cancel();
     stopInboxWake();
     entropyStopping = true;
     clearEntropyRetry();
@@ -1302,6 +1304,20 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       }
     }
   });
+  const compactSettled = async (context: ExtensionContext): Promise<void> => {
+    await state.compact.maybeCommit(context);
+    // After settlement a turn may have started while the requested compaction ran.
+    if (!state.initialized || (compactsAfterSettle(context) && !idleAfterSettle(context))) return;
+    await compactAtConfiguredThreshold(
+      context,
+      state.config,
+      (trigger: AutoCompactionTrigger, committed: boolean) =>
+        state.compact.noteAutoCompaction(trigger, committed),
+    );
+  };
+  const settledCompaction = afterSettleCompaction(context => state.initialized
+    ? compactSettled(context)
+    : compactAtConfiguredThreshold(context, state.config));
   const settle = async (event: unknown, context: ExtensionContext): Promise<void> => {
     // Only an owner cancel disarms future mailbox work. A provider error must not leave
     // addressed followUps waiting forever for a boundary that will never come (#4012).
@@ -1311,7 +1327,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     inboxWake.armed = !rootInboxRunSignal?.aborted && !context.signal?.aborted &&
       ["completed", "error"].includes(settledOutcome(event, context));
     if (!state.initialized) {
-      await compactAtConfiguredThreshold(context, state.config);
+      if (compactsAfterSettle(context)) settledCompaction.arm(context);
+      else await compactAtConfiguredThreshold(context, state.config);
       return;
     }
     const sessionId = context.sessionManager.getSessionId();
@@ -1337,16 +1354,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     }
     // Keep the completed widget mounted until a newer Fabric run replaces it.
     // Removing rows at settle would pull the editor and latest chat content upward.
-    // Pi's compact API is callback-based. Await the controller's Promise here
-    // so ExtensionRunner does not finish this handler (and Pi does not publish
-    // its public agent_settled event) before compaction settles.
-    await state.compact.maybeCommit(context);
-    await compactAtConfiguredThreshold(
-      context,
-      state.config,
-      (trigger: AutoCompactionTrigger, committed: boolean) =>
-        state.compact.noteAutoCompaction(trigger, committed),
-    );
+    // Pi's compact API is callback-based. Outside the TUI, await the compaction here
+    // so ExtensionRunner does not finish this handler (and Pi does not publish its
+    // public agent_settled event) before compaction settles. The TUI compacts after
+    // settlement, so a prompt typed meanwhile is submitted outside it (after-settle.ts).
+    if (compactsAfterSettle(context)) settledCompaction.arm(context);
+    else await compactSettled(context);
     await flushHostLifecycle("pi.agent_settled", event);
     if (settledCompleted(event, context)) {
       // Records addressed to this root past its processing cursor (smarty-dev#754 C4), same hook.

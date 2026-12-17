@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AutoCompactionTrigger } from "../compaction/threshold.js";
+import { hostHoldsInput, type AutoCompactionTrigger } from "../compaction/threshold.js";
 import {
   compactionRequestBoundsError,
   encodeCompactionRequest,
@@ -157,6 +157,8 @@ export class CompactController {
     if (this.#inFlight) return this.#inFlight;
     const pending = this.#pending;
     if (!pending) return;
+    // Admitted input goes first; the intent stays pending for the next settle (see hostHoldsInput).
+    if (hostHoldsInput(context)) return;
 
     const requestedBy = pending.requestedBy;
     const instructions = pending.preserve

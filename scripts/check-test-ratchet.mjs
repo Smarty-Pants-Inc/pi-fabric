@@ -1,19 +1,18 @@
 #!/usr/bin/env node
-// Test ratchet: no new unit tests. A new test file must be e2e or integration-shaped, and new
-// mocks of the unit under test or fixed sleeps used as waits are refused. Existing ones never
-// fail; they are counted.
+// Test ratchet: no new test files. New cases go into an existing e2e or integration test file,
+// and new mocks of the unit under test or fixed sleeps used as waits are refused. Existing ones
+// never fail; they are counted.
 //
 //   --base <ref>   compare <ref> against HEAD as a three-dot diff (default: $PI_TEST_BASE,
 //                  then origin/main). CI passes the pull-request base.
 //   --head <ref>   the tip to check (default HEAD)
 //
 // Rules (all read from git; nothing is run, stdlib only):
-//   1. A test file ADDED by the range (*.test.* or *.spec.* with a js/ts extension) must be
-//      e2e or integration-shaped by its path: under tests/e2e/, or named *.e2e.test.*,
-//      *.integration.test.* or *-integration.test.*. Any other new test file is unit-shaped and
-//      refused; there is no waiver (org ruling 2026-12-17, the fork's no-unit-tests check).
+//   1. A test file ADDED by the range (*.test.* or *.spec.* with a js/ts extension) is refused,
+//      whatever its path or name: there is no waiver (org ruling 2026-12-17). New e2e and
+//      integration cases go into the existing e2e and integration files.
 //      A rename of a test file is not new. A copy is new, even an exact one: copy detection is
-//      not enabled, so the copy is an addition and is judged like any other new file.
+//      not enabled, so the copy is an addition and is refused like any other new file.
 //   2. Per touched test file, the number of mocks of the unit under test and of fixed sleeps
 //      must not exceed the count at the merge base (a new file starts from zero).
 //        mock:  vi.mock/vi.doMock of a RELATIVE module whose file name the test file's name maps
@@ -32,8 +31,8 @@ import path from "node:path";
 
 const MIN_SLEEP_MS = 50;
 const FIX = {
-  shape: "Prove the change with a black-box e2e or integration test (real processes, real store, the "
-    + "real route): put it under tests/e2e/ or name it *-integration.test.ts, or extend an existing one.",
+  added: "Do not add a test file. Prove the change with a new case in an existing black-box e2e or "
+    + "integration test file (real processes, real store, the real route).",
   mock: "Do not mock the unit under test. Run the real code path and assert on what it produces.",
   sleep: "Do not wait with a fixed sleep. Wait for the event itself (file, socket, process exit, "
     + "promise) under one deadline.",
@@ -55,11 +54,6 @@ const escapeName = (name) => name.replace(/\n/g, "\\n").replace(/\r/g, "\\r");
 
 const isTestFile = (file) =>
   /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)(?:node_modules|dist)\//.test(file);
-
-// --- rule 1: only e2e or integration-shaped new files ---------------------------------------
-const isAdmittedShape = (file) =>
-  /(?:^|\/)tests\/e2e\//.test(file)
-  || /(?:\.e2e|\.integration|-integration)\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file);
 
 // --- rule 2: mocks and fixed sleeps --------------------------------------------------------
 const NUM = String.raw`(\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*(?:\.\d+)?)*)`;
@@ -202,9 +196,7 @@ function main() {
     for (const item of now.waived) waived.push(`${newFile}:${item.line}`);
     if (isNew) {
       newFiles++;
-      if (!isAdmittedShape(newFile)) {
-        fail(newFile, 0, "new unit-shaped test file", "not under tests/e2e/ and not named *.e2e, *.integration or *-integration", FIX.shape);
-      }
+      fail(newFile, 0, "new test file", "", FIX.added);
     }
     let touched;
     for (const kind of ["mock", "sleep"]) {

@@ -267,7 +267,7 @@ describe("/fabric command", () => {
       sessionId: "session-1",
       task: "Implement the token guard",
     });
-    expect(sendUserMessage).toHaveBeenCalledWith("Implement the token guard");
+    expect(sendUserMessage).toHaveBeenCalledWith("Implement the token guard", { deliverAs: "followUp" });
     expect(sendMessage).toHaveBeenCalledWith(
       {
         customType: PREWALK_ARMED_MESSAGE_TYPE,

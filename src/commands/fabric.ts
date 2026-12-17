@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { CapturedToolCatalog } from "../capture/catalog.js";
@@ -134,12 +135,52 @@ const armPrewalk = async (
     "info",
   );
   // This is the principal's typed task, not a host-generated Fabric directive. Held until Pi
-  // can admit a prompt (no post-settle compaction running), so Pi does not refuse it unseen.
+  // can admit a prompt (no post-settle compaction running), then submitted as a follow-up, so a
+  // run that started meanwhile queues it instead of refusing it. A refusal disarms this prewalk.
   if (task) {
     await state.userInputIdle?.();
-    pi.sendUserMessage(task);
+    const refusal = await submitTypedTask(pi, context, task);
+    if (refusal) {
+      state.prewalk.cancel();
+      state.prewalkDrift.drop(context.sessionManager.getSessionId());
+      context.ui.setStatus("fabric-prewalk", undefined);
+      const error = `Fabric prewalk was not armed: ${refusal}. Send the task again.`;
+      context.ui.notify(error, "error");
+      return { ok: false, error };
+    }
   }
   return { ok: true };
+};
+
+type TypedTaskReceipt = { status?: unknown; reason?: unknown };
+type TypedTaskIngress = {
+  submitUserMessage?: (request: {
+    registrationEpoch: string; requestId: string; sessionGeneration: string;
+    text: string; deliverAs: "followUp"; expandPromptTemplates: false;
+  }) => Promise<TypedTaskReceipt>;
+};
+
+// Pi's receipted ingress returns whether it admitted the task; refusal text is returned, never thrown.
+// A host without it gets the void send with an explicit delivery mode.
+const submitTypedTask = async (
+  pi: ExtensionAPI, context: ExtensionContext, task: string,
+): Promise<string | undefined> => {
+  const submit = (pi as unknown as TypedTaskIngress).submitUserMessage;
+  const generation = (context as { userMessageSessionGeneration?: unknown }).userMessageSessionGeneration;
+  if (typeof submit !== "function" || typeof generation !== "string" || !generation) {
+    pi.sendUserMessage(task, { deliverAs: "followUp" });
+    return undefined;
+  }
+  try {
+    const receipt = await submit.call(pi, {
+      registrationEpoch: `fabric-prewalk-${randomUUID()}`, requestId: randomUUID(), sessionGeneration: generation,
+      text: task, deliverAs: "followUp", expandPromptTemplates: false,
+    });
+    if (receipt?.status === "accepted" || receipt?.status === "queued") return undefined;
+    return `Pi refused the task (${typeof receipt?.reason === "string" ? receipt.reason : "rejected"})`;
+  } catch (error) {
+    return `Pi refused the task (${error instanceof Error ? error.message : String(error)})`;
+  }
 };
 
 export function registerFabricCommand(pi: ExtensionAPI, deps: FabricCommandDeps): void {

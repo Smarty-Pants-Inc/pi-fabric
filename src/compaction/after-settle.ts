@@ -21,14 +21,16 @@ export const idleAfterSettle = (context: ExtensionContext): boolean =>
   !hostHoldsInput(context);
 
 // Pi publishes no end-of-settlement event to extensions. While later agent_settled handlers still
-// run, or a prompt is in preflight (its input handler may consume it without starting a run), or
-// Pi holds input it is about to start, recheck at this interval. Each wait is bounded by the
-// settlement or preflight it waits on; a started run ends the wait, and its settlement arms anew.
-const SETTLE_RECHECK_MS = 25;
+// run, or a prompt is in preflight (its input handler may consume it without starting a run),
+// recheck with a backoff, for at most SETTLE_RECHECK_LIMIT_MS. Input Pi retains while idle (a
+// follow-up a cancelled run left queued) is not waited on: the compaction is parked, and the next
+// settlement arms it again. A requested intent stays pending; the threshold is read anew then.
+const SETTLE_RECHECK_FIRST_MS = 25;
+const SETTLE_RECHECK_MAX_MS = 1_000;
+const SETTLE_RECHECK_LIMIT_MS = 120_000;
 
 const waiting = (context: ExtensionContext): boolean =>
-  settling(context) || (context as HostGates).isPromptPending?.() === true ||
-  (context.isIdle() && hostHoldsInput(context));
+  settling(context) || (context as HostGates).isPromptPending?.() === true;
 
 export interface AfterSettleCompaction {
   arm(context: ExtensionContext): void;
@@ -38,13 +40,16 @@ export interface AfterSettleCompaction {
 }
 
 // One pending post-settle compaction per session. When settlement ends with the session idle,
-// `run` compacts; when a turn started instead (held input, a queued prompt), nothing runs and that
-// turn's own settlement arms it again. `after` runs once the compaction has finished.
+// `run` compacts and resolves whether it started a compaction; when a turn started instead (held
+// input, a queued prompt), nothing runs and that turn's own settlement arms it again. `after`
+// runs once a started compaction has finished.
 export const afterSettleCompaction = (
-  run: (context: ExtensionContext) => Promise<unknown>,
+  run: (context: ExtensionContext) => Promise<boolean>,
   after?: (context: ExtensionContext) => void,
 ): AfterSettleCompaction => {
-  let pending: { context: ExtensionContext; timer: ReturnType<typeof setTimeout> } | undefined;
+  let pending: {
+    context: ExtensionContext; timer: ReturnType<typeof setTimeout>; delay: number; deadline: number;
+  } | undefined;
   let running: Promise<void> | undefined;
   const check = (): void => {
     const current = pending;
@@ -52,16 +57,18 @@ export const afterSettleCompaction = (
     const { context } = current;
     if (!extensionContextLive(context)) { pending = undefined; return; }
     if (waiting(context)) {
-      current.timer = setTimeout(check, SETTLE_RECHECK_MS);
+      if (Date.now() >= current.deadline) { pending = undefined; return; }
+      current.timer = setTimeout(check, current.delay);
       current.timer.unref?.();
+      current.delay = Math.min(current.delay * 2, SETTLE_RECHECK_MAX_MS);
       return;
     }
     pending = undefined;
     if (!idleAfterSettle(context)) return;
     // Set synchronously with the start, so a submission in the same tick already waits for it.
-    const started: Promise<void> = run(context).then(() => undefined, () => undefined).finally(() => {
+    const started: Promise<void> = run(context).then(attempted => attempted, () => true).then(attempted => {
       if (running === started) running = undefined;
-      after?.(context);
+      if (attempted) after?.(context);
     });
     running = started;
   };
@@ -70,7 +77,7 @@ export const afterSettleCompaction = (
       if (pending) { pending.context = context; return; }
       const timer = setTimeout(check, 0);
       timer.unref?.();
-      pending = { context, timer };
+      pending = { context, timer, delay: SETTLE_RECHECK_FIRST_MS, deadline: Date.now() + SETTLE_RECHECK_LIMIT_MS };
     },
     cancel() {
       if (pending) clearTimeout(pending.timer);

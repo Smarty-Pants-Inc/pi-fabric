@@ -184,11 +184,18 @@ not an automatically inferred conversational objective.
   `compact()` aborts admitted input first. That input's turn runs, and the
   next settle commits. The returned Promise settles on `onComplete`,
   `onError`, a synchronous startup throw, or a pre-start abort.
+- In the TUI, Fabric waits for the end of settlement or of a prompt's
+  preflight with a backoff (25 ms doubling to 1 s), for at most 120 s. It
+  never waits on input Pi retains while idle (for example a follow-up a
+  cancelled run left queued): the commit is parked until the next settlement.
 - Pi refuses an SDK prompt while a compaction runs. Fabric's own human input
   (the dashboard composer and a `/fabric prewalk` task) waits for Fabric's
-  post-settle compaction to finish before it is sent. After that compaction,
-  Fabric requests one root-inbox read, because an inbox event that arrived
-  during it found Pi busy.
+  post-settle compaction to finish before it is sent, with an explicit
+  delivery mode, so a run that started meanwhile queues it. A prewalk task
+  goes through Pi's receipted ingress where the host offers it; a refused task
+  disarms that prewalk and is reported. After a post-settle compaction that
+  started, Fabric requests one root-inbox read, because an inbox event that
+  arrived during it found Pi busy.
 - The call is a no-op when nothing is pending. Reentrant calls share the
   in-flight Promise and never start a second compaction.
 - Fabric accepts a new `request()` during an in-flight commit, and that

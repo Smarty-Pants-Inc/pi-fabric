@@ -1304,23 +1304,30 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       }
     }
   });
-  const compactSettled = async (context: ExtensionContext): Promise<void> => {
-    await state.compact.maybeCommit(context);
+  // Resolves whether a compaction was started (requested or threshold), committed or not.
+  const compactSettled = async (context: ExtensionContext): Promise<boolean> => {
+    let attempted = (await state.compact.maybeCommit(context)) === true;
     // After settlement a turn may have started while the requested compaction ran.
-    if (!state.initialized || (compactsAfterSettle(context) && !idleAfterSettle(context))) return;
+    if (!state.initialized || (compactsAfterSettle(context) && !idleAfterSettle(context))) return attempted;
     await compactAtConfiguredThreshold(
       context,
       state.config,
-      (trigger: AutoCompactionTrigger, committed: boolean) =>
-        state.compact.noteAutoCompaction(trigger, committed),
+      (trigger: AutoCompactionTrigger, committed: boolean) => {
+        attempted = true;
+        state.compact.noteAutoCompaction(trigger, committed);
+      },
     );
+    return attempted;
   };
-  const settledCompaction = afterSettleCompaction(context => state.initialized
-    ? compactSettled(context)
-    : compactAtConfiguredThreshold(context, state.config),
+  const settledCompaction = afterSettleCompaction(async context => {
+    if (state.initialized) return compactSettled(context);
+    let attempted = false;
+    await compactAtConfiguredThreshold(context, state.config, () => { attempted = true; });
+    return attempted;
+  },
   // Settlement's own inbox reconcile and wake ran before this compaction; a root inbox event that
-  // arrived while it made Pi busy found the wake gated. One coalesced read through the watch, with
-  // its liveness, cancellation and idle gates, now that the compaction is done.
+  // arrived while it made Pi busy found the wake gated. After a compaction that was started, one
+  // coalesced read through the watch, with its liveness, cancellation and idle gates.
   context => { if (state.initialized && inboxWake.context === context) state.requestRootInboxWake(); });
   state.setUserInputIdle(() => settledCompaction.idle());
   const settle = async (event: unknown, context: ExtensionContext): Promise<void> => {

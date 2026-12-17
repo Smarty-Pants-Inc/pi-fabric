@@ -153,12 +153,13 @@ export class CompactController {
   // Commit the pending intent at a safe boundary. Called and awaited from the
   // host `agent_settled` event so Pi cannot publish its public settled event
   // until the callback-based compaction API has completed or failed.
-  async maybeCommit(context: ExtensionContext): Promise<void> {
-    if (this.#inFlight) return this.#inFlight;
+  // Resolves true when this call started a compaction in Pi (committed or not).
+  async maybeCommit(context: ExtensionContext): Promise<boolean> {
+    if (this.#inFlight) return this.#inFlight.then(() => false);
     const pending = this.#pending;
-    if (!pending) return;
+    if (!pending) return false;
     // Admitted input goes first; the intent stays pending for the next settle (see hostHoldsInput).
-    if (hostHoldsInput(context)) return;
+    if (hostHoldsInput(context)) return false;
 
     const requestedBy = pending.requestedBy;
     const instructions = pending.preserve
@@ -230,8 +231,11 @@ export class CompactController {
             this.#hooks.onCommit?.(this.#last);
           }),
         });
+        await completion;
+        return true;
       }
       await completion;
+      return false;
     } catch (error) {
       finish(() => {
         this.#last = {
@@ -244,6 +248,7 @@ export class CompactController {
         this.#hooks.onCommit?.(this.#last);
       });
       await completion;
+      return false;
     } finally {
       if (this.#inFlight === completion) this.#inFlight = undefined;
     }

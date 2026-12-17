@@ -77,7 +77,7 @@ export interface InPlacePrewalkSettleOptions {
   compactOnReturn?: boolean;
   compact?: {
     request(intent: CompactRequestIntent): unknown;
-    maybeCommit(context: ExtensionContext): Promise<void>;
+    maybeCommit(context: ExtensionContext): Promise<unknown>;
     status?(): { pending?: unknown };
   };
 }

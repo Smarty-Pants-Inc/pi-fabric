@@ -440,15 +440,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: package.json
-      - name: Ratchet tests against the pull request base
-        # The base's copy of the script judges the pull request, so a pull request cannot change
-        # the check that judges it.
+      - name: Ratchet tests against the target branch's current tip
+        # The target branch's CURRENT copy of the script judges the pull request, so a pull request
+        # cannot change the check that judges it. The event's base SHA can be stale (it predates
+        # later merges), so the tip is fetched fresh; a missing script fails the job.
         env:
-          PI_TEST_BASE: ${{ github.event.pull_request.base.sha }}
+          PI_TEST_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PI_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git show "$PI_TEST_BASE:scripts/check-test-ratchet.mjs" > "$RUNNER_TEMP/check-test-ratchet.mjs"
-          node "$RUNNER_TEMP/check-test-ratchet.mjs" --base "$PI_TEST_BASE" --head "$PI_TEST_HEAD"
+          git fetch --no-tags --quiet origin "+refs/heads/$PI_TEST_BASE_REF:refs/remotes/origin/$PI_TEST_BASE_REF"
+          git show "refs/remotes/origin/$PI_TEST_BASE_REF:scripts/check-test-ratchet.mjs" > "$RUNNER_TEMP/check-test-ratchet.mjs"
+          node "$RUNNER_TEMP/check-test-ratchet.mjs" --base "refs/remotes/origin/$PI_TEST_BASE_REF" --head "$PI_TEST_HEAD"
   nats-state-conformance:
     if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     # StateBackend and authenticated real-broker suites share one clean large sandbox.

@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-// Test ratchet: new tests need a recorded reason, and new mocks of the unit under test or
-// fixed sleeps used as waits are refused. Existing ones never fail; they are counted.
+// Test ratchet: no new test files. New cases go into an existing e2e or integration test file,
+// and new mocks of the unit under test or fixed sleeps used as waits are refused. Existing ones
+// never fail; they are counted.
 //
 //   --base <ref>   compare <ref> against HEAD as a three-dot diff (default: $PI_TEST_BASE,
 //                  then origin/main). CI passes the pull-request base.
 //   --head <ref>   the tip to check (default HEAD)
 //
 // Rules (all read from git; nothing is run, stdlib only):
-//   1. A test file ADDED by the range (*.test.* or *.spec.* with a js/ts extension) needs a
-//      header line `// test-reason: <why a black-box e2e or integration test cannot cover this>`
-//      in its leading comment block: at least three words, at least 15 characters.
+//   1. A test file ADDED by the range (*.test.* or *.spec.* with a js/ts extension) is refused,
+//      whatever its path or name: there is no waiver (org ruling 2026-12-17). New e2e and
+//      integration cases go into the existing e2e and integration files.
 //      A rename of a test file is not new. A copy is new, even an exact one: copy detection is
-//      not enabled, so the copy is an addition and needs a reason of its own.
+//      not enabled, so the copy is an addition and is refused like any other new file.
 //   2. Per touched test file, the number of mocks of the unit under test and of fixed sleeps
 //      must not exceed the count at the merge base (a new file starts from zero).
 //        mock:  vi.mock/vi.doMock of a RELATIVE module whose file name the test file's name maps
@@ -30,8 +31,8 @@ import path from "node:path";
 
 const MIN_SLEEP_MS = 50;
 const FIX = {
-  reason: "Add `// test-reason: <why a black-box e2e or integration test cannot cover this>` to the "
-    + "leading comment block, or cover the behaviour with an existing e2e or integration test.",
+  added: "Do not add a test file. Prove the change with a new case in an existing black-box e2e or "
+    + "integration test file (real processes, real store, the real route).",
   mock: "Do not mock the unit under test. Run the real code path and assert on what it produces.",
   sleep: "Do not wait with a fixed sleep. Wait for the event itself (file, socket, process exit, "
     + "promise) under one deadline.",
@@ -53,23 +54,6 @@ const escapeName = (name) => name.replace(/\n/g, "\\n").replace(/\r/g, "\\r");
 
 const isTestFile = (file) =>
   /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)(?:node_modules|dist)\//.test(file);
-
-// --- rule 1: the reason header -------------------------------------------------------------
-function reasonProblem(text) {
-  const lines = text.split("\n");
-  for (const [index, raw] of lines.entries()) {
-    const line = raw.trim();
-    if (line === "" || (index === 0 && line.startsWith("#!"))) continue;
-    if (!/^(?:\/\/|\/\*|\*)/.test(line)) break;
-    const match = /^(?:\/\/+|\/?\*+)\s*test-reason:\s*(.*?)\s*(?:\*\/)?$/.exec(line);
-    if (!match) continue;
-    const reason = match[1];
-    return reason.length >= 15 && reason.split(/\s+/).length >= 3
-      ? undefined
-      : "the test-reason line is too short; say why a black-box e2e or integration test cannot cover this";
-  }
-  return "no test-reason line in the file header";
-}
 
 // --- rule 2: mocks and fixed sleeps --------------------------------------------------------
 const NUM = String.raw`(\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*(?:\.\d+)?)*)`;
@@ -212,8 +196,7 @@ function main() {
     for (const item of now.waived) waived.push(`${newFile}:${item.line}`);
     if (isNew) {
       newFiles++;
-      const problem = reasonProblem(text);
-      if (problem) fail(newFile, 0, "new test file without a recorded reason", problem, FIX.reason);
+      fail(newFile, 0, "new test file", "", FIX.added);
     }
     let touched;
     for (const kind of ["mock", "sleep"]) {

@@ -55,6 +55,7 @@ const scratch = (): string => {
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 // Used only in the 20s large-snapshot test; stays below its suite timeout and the child's 20s hard stop.
 const COLD_WRITER_STARTUP_TIMEOUT_MS = 8_000;
+const WARM_COMMITS = 13;
 const bounded = async <T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -74,7 +75,7 @@ const waitUntil = async (check: () => boolean, label: string, timeoutMs = 4_000)
 // A separate Node process owns every competing commit. It inherits NODE_OPTIONS,
 // including test-deletion-guard.mjs; using Bun here would bypass that safeguard.
 // fs.watch is the request event source; the 5ms interval is a bounded safety net
-// for coalesced/missed file events. The 50ms heartbeat gives >=11/s burst headroom.
+// for coalesced/missed file events. The 50ms heartbeat is the idle cadence (about 20/s); a loaded host commits slower.
 const WRITER = String.raw`
 import fs from "node:fs";
 import path from "node:path";
@@ -261,15 +262,14 @@ describe("bridge callback snapshot fallback (smarty-dev#14050)", () => {
     const root = scratch(), store = await seed(root, true), competitor = await writer(root, COLD_WRITER_STARTUP_TIMEOUT_MS);
     const bytes = fs.statSync(path.join(root, "state.json")).size;
     expect(bytes).toBeGreaterThan(650_000); expect(bytes).toBeLessThan(850_000);
-    // Warm for >=1s, proving commits, not merely a live child or scheduled ticks.
-    await waitUntil(() => {
-      const times = competitor.latest()?.times ?? [];
-      return times.length >= 13 && times.at(-1)! - times[0]! >= 1000;
-    }, "writer warm burst");
+    // Warm = the writer has completed WARM_COMMITS real commits of this ~700 KB state, proving commits, not
+    // merely a live child or scheduled ticks. The count is the precondition; the rate is only reported below:
+    // it measures host load, and the test's own invalidations force one competing commit per optimistic read
+    // (request/ack), so nothing after this point depends on the free-running heartbeat rate.
+    await waitUntil(() => (competitor.latest()?.times.length ?? 0) >= WARM_COMMITS, "writer warm commits");
     const warm = competitor.latest()!;
     const warmMs = warm.times.at(-1)! - warm.times[0]!;
     const burstPerSecond = (warm.times.length - 1) * 1000 / warmMs;
-    expect(burstPerSecond).toBeGreaterThanOrEqual(11);
     const startCount = warm.count, startedAt = performance.now();
     const racing = invalidate(store, competitor);
     const transport = protocol(store);

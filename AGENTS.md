@@ -70,11 +70,11 @@ docs-only push selects nothing. The curated `test:smoke` floor runs on Ubuntu
 and Windows, so a platform-specific break cannot ride in on a change the
 selection did not cover.
 
-No new unit tests; prefer black-box e2e, then integration. `Test ratchet`
-(`scripts/check-test-ratchet.mjs`) fails a new test file without a
-`// test-reason: <why e2e or integration cannot cover it>` header (a copy is
-new, a rename is not), a new mock of the unit under test, or a new fixed sleep
-of 50 ms or more. `// ratchet-allow: mock|sleep <reason>` waives its own line or
+No new test files; prove changes with new cases in the existing black-box e2e,
+then integration, test files. `Test ratchet` (`scripts/check-test-ratchet.mjs`,
+the base's copy) fails any new test file (a copy is new, a rename is not; there
+is no waiver), a new mock of the unit under test, or a new fixed sleep of 50 ms
+or more. `// ratchet-allow: mock|sleep <reason>` waives its own line or
 the one below a comment-only line.
 
 `bun run lint:dead` (knip dead-code audit) and `bun run assert:lazy-graph`

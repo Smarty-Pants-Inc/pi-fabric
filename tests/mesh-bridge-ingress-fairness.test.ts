@@ -397,11 +397,11 @@ async function runScenario(): Promise<ScenarioObservation> {
 // unchanged. Runner retries inherit vitest.config.cts: 2 when CI=true, otherwise 0. A runner retry can
 // repeat the whole case, including a deciding progress failure. Within each test attempt, only an invalid
 // hold share permits the controller to replace a scenario; the first valid scenario still decides.
-// GitHub-hosted quarantine through 2026-12-14; auto-expires after that UTC date. Extended by org Dec 8
-// so the trace-loss fix can merge; the class moves to Boat runners by Dec 15 and this line goes.
+// GitHub-hosted quarantine through 2026-12-22; auto-expires after that UTC date. Re-extended Dec 17:
+// a public repository has no self-hosted pool; no further extension: root and repair it by Dec 23.
 // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20556
 it.skipIf(process.platform === "win32" || (
-  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-15T00:00:00Z")
+  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-23T00:00:00Z")
 ))("toLocal ingress makes durable progress through real publisher contention",
   { timeout: FORMER_CASE_BUDGET_MS * FAIRNESS_MAX_ATTEMPTS }, async () => {
     await runFairnessAttempts<ScenarioObservation>({

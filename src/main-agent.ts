@@ -593,8 +593,6 @@ export class MainAgentController implements FabricMainAgentTarget {
   readonly #lastInterrupt = new Map<string, number>();
   #flushMs = 0;
   #flushAll = false;
-  /** This boundary's own pass stops before followUps sent after a root inbox carrier that must wait. */
-  #flushThrough = Number.POSITIVE_INFINITY;
   #stallS = 600;
   #suspended = false;
   // Owner stop, unlike a run's signal: survives reload and lifts only on user input.
@@ -1973,14 +1971,12 @@ export class MainAgentController implements FabricMainAgentTarget {
       if (ctx.signal?.aborted || ["aborted", "error"].includes(event.message?.stopReason ?? "")) {
         this.#suspended = true;
         this.#flushAll = false;
-        this.#flushThrough = Number.POSITIVE_INFINITY;
         return;
       }
       this.#reconcile(event);
       this.#confirm();
-      this.#flushDue(this.#flushThrough);
+      this.#flushDue();
       this.#flushAll = false;
-      this.#flushThrough = Number.POSITIVE_INFINITY;
     });
     // Main is about to go idle. Hand the held followUps to Pi's followUp queue here, the last
     // boundary where Pi still continues the run for a queued message and where Pi itself drops
@@ -2072,45 +2068,11 @@ export class MainAgentController implements FabricMainAgentTarget {
     if (this.#flushMs > 0 && !this.#closed) this.#flushAll = true;
   }
 
-  /**
-   * Whether a followUp that Pi has held since `sentAt` goes in at this tool boundary, by the
-   * drain's own rule. Pi reads its followUp queue only when the run would stop, so the root
-   * inbox applies this rule to its queued carriers too.
-   */
-  followUpDue(sentAt: number, now = Date.now()): boolean {
-    return this.#flushMs > 0 && !this.#closed && this.#due(sentAt, now);
-  }
-
   #due(sentAt: number, now: number): boolean {
     return now - sentAt >= (this.#flushAll ? 0 : this.#flushMs);
   }
 
-  /**
-   * This boundary's pass, cut at `through`: due held followUps sent at or before it go in now.
-   * The root inbox's turn_end handler runs before this drain's and calls it before each carrier
-   * it promotes, so one boundary keeps send order across both lanes. Returns how many older ones
-   * that can still flush are held (the batch byte bound): while any are, the carrier waits, and so
-   * does every followUp sent after it, until later boundaries have sent them. The caller times the
-   * wait by this count, so it can tell a draining queue from a stuck one. With `flush` false it only
-   * counts, for a carrier that already waits behind an earlier one.
-   */
-  flushDueThrough(through: number, flush = true): number {
-    if (flush && this.#flushMs > 0 && !this.#closed) this.#flushDue(through);
-    // Only a followUp this drain can still hand over blocks: one parked by a session-switch fence,
-    // an owner halt or a provider hold goes at no near boundary, so the carrier does not wait for it.
-    if (!this.#flushable()) return 0;
-    const left = this.#held.filter(item => item.sentAt <= through).length;
-    if (left && flush) this.#flushThrough = Math.min(this.#flushThrough, through);
-    return left;
-  }
-
-  /** Whether #flushDue can hand held followUps to Pi at a boundary now (its own early returns). */
-  #flushable(): boolean {
-    return this.#flushMs > 0 && !this.#closed && !this.#suspended && !this.#reloading && !this.#providerAttemptInFlight &&
-      !this.#halted && !this.#context?.signal?.aborted && !this.#providerHeld();
-  }
-
-  #flushDue(through = Number.POSITIVE_INFINITY): void {
+  #flushDue(): void {
     if (!this.#held.length || this.#suspended || this.#reloading || this.#providerAttemptInFlight) return;
     if (this.#halted || this.#context?.signal?.aborted) { this.#release(false); return; }
     if (this.#providerHeld()) { this.#scheduleProviderWake(); return; }
@@ -2119,17 +2081,17 @@ export class MainAgentController implements FabricMainAgentTarget {
     // backlog takes this boundary's bounded flush like any busy followUp: Pi reads its own followUp
     // queue only when the tool loop ends, so a release there arrived as one huge turn (fs-r5-fuloss).
     const releasedUntil = this.#providerReleaseUntil;
-    if (releasedUntil === undefined) { this.#flushBoundary(through); return; }
+    if (releasedUntil === undefined) { this.#flushBoundary(); return; }
     if (this.#providerFailed || this.#context?.isIdle() !== false) { this.#release(true); return; }
     const before = this.#held.map(item => item.id);
-    this.#flushBoundary(through);
+    this.#flushBoundary();
     const remaining = new Set(this.#held.map(item => item.id));
     const messageIds = before.filter(id => !remaining.has(id));
     if (!this.#held.length) this.#providerReleaseUntil = undefined;
     if (messageIds.length) this.onProviderWakeReleased?.({ until: new Date(releasedUntil).toISOString(), messageIds });
   }
 
-  #flushBoundary(through: number): void {
+  #flushBoundary(): void {
     // A replayed reload-time steer/nextTurn keeps its own mode, even when Main is busy.
     while (this.#held[0]?.deliverAs !== undefined) {
       const first = this.#held[0]!;
@@ -2139,8 +2101,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     let due = 0;
     let bytes = 0;
     while (due < this.#held.length && due < FOLLOW_UP_LIMITS.batchItems &&
-      this.#held[due]!.deliverAs === undefined && this.#held[due]!.sentAt <= through &&
-      this.#due(this.#held[due]!.sentAt, now)) {
+      this.#held[due]!.deliverAs === undefined && this.#due(this.#held[due]!.sentAt, now)) {
       bytes += itemBytes(this.#held[due]!);
       // A byte- and item-bounded FIFO prefix per boundary; the rest waits for the next one.
       if (due > 0 && bytes > FOLLOW_UP_LIMITS.batchBytes) break;

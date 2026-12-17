@@ -118,7 +118,7 @@ const receive = async (box: RootInbox) => {
     },
   } as unknown as ExtensionAPI, batch!.events);
   expect(messages).toHaveLength(1);
-  expect(options).toMatchObject([{ deliverAs: "followUp", triggerTurn: true,
+  expect(options).toMatchObject([{ deliverAs: "steer", triggerTurn: true,
     provenance: { sender: { id: "resident:healthy", kind: "agent", verified: "mesh" } } }]);
   expect(messages[0]!.content).toContain("P0");
   expect(messages[0]!.content).toContain("Inspect");

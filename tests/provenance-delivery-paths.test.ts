@@ -96,7 +96,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
     const remote: MeshIdentity = { id: "session:remote", name: "Peer", kind: "main", verified: "bridge" };
     deliverRootInbox(pi, [event(host, "one"), event(remote, "two"), event(host, "three")]);
     expect(fake.sendMessage.mock.calls.map(call => call[1].provenance)).toEqual([
-      provenance(host, "followUp"), provenance(remote, "followUp"), provenance(host, "followUp"),
+      provenance(host, "steer"), provenance(remote, "steer"), provenance(host, "steer"),
     ]);
     expect(fake.sendMessage.mock.calls.map(call => call[0].details.ids)).toEqual([["one"], ["two"], ["three"]]);
   });
@@ -109,7 +109,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
     retained.data = { bridge: { from: "old-peer", id: "old" }, verification: "mesh", provenance: provenance(host, "followUp") };
     deliverRootInbox(pi, [retained]);
     expect(fake.sendMessage).toHaveBeenCalledOnce();
-    expect(fake.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "followUp", triggerTurn: true });
+    expect(fake.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "steer", triggerTurn: true });
   });
 
   it("mesh admission records native verification and never derives authority from data.bridge", async () => {
@@ -128,7 +128,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
       const recovered = mesh.read({ after: 0, limit: 10 });
       deliverRootInbox(pi, recovered);
       expect(fake.sendMessage.mock.calls.map(call => call[1].provenance)).toEqual([
-        provenance(host, "followUp"), undefined, provenance(bridged.from, "followUp"),
+        provenance(host, "steer"), undefined, provenance(bridged.from, "steer"),
       ]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -139,7 +139,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
     const { fake, pi } = recording(false);
     deliverRootInbox(pi, [event(host, "one"), event({ ...host, id: "other" }, "two")]);
     expect(fake.sendMessage).toHaveBeenCalledOnce();
-    expect(fake.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "followUp", triggerTurn: true });
+    expect(fake.sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "steer", triggerTurn: true });
     expect(fake.sendMessage.mock.calls[0]![0].details.ids).toEqual(["one", "two"]);
   });
 

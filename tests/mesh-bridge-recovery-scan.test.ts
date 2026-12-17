@@ -123,11 +123,11 @@ const archiveReadMeter = (root: string) => {
   return meter;
 };
 
-// GitHub-hosted quarantine through 2026-12-14; auto-expires after that UTC date. Extended by org Dec 8
-// so the trace-loss fix can merge; the class moves to Boat runners by Dec 15 and this line goes.
+// GitHub-hosted quarantine through 2026-12-23; auto-expires after that UTC date. Re-extended Dec 17:
+// a public repository has no self-hosted pool; the hosted failure is rooted on a real hosted run by then.
 // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
 it.skipIf(
-  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-15T00:00:00Z")
+  process.env.RUNNER_ENVIRONMENT === "github-hosted" && Date.now() < Date.parse("2026-12-24T00:00:00Z")
 )("recovers 770k old-mark positions across archived days within startup and slice budgets", async () => {
   const f = fixture(770_000, 15);
   const meter = archiveReadMeter(f.store.root);

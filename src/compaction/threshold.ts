@@ -40,6 +40,12 @@ const configuredCompactionThreshold = (
 ): number | undefined =>
   modelKey === undefined ? undefined : config.compaction.thresholds[modelKey];
 
+// Pi's ctx.compact() runs AgentSession.abort() first, and abort() rejects and aborts every admitted
+// input: a prompt submitted while agent_settled handlers run waits in Pi's settlement deferral or
+// follow-up queue, and the abort loses or strands it. Fabric's own compactions yield to such input.
+// Its turn runs first; the next settle compacts. Check and compact in one synchronous step.
+export const hostHoldsInput = (context: ExtensionContext): boolean => context.hasPendingMessages?.() === true;
+
 const runThresholdCompact = (
   context: ExtensionContext,
 ): Promise<boolean> => new Promise<boolean>((resolve) => {
@@ -94,6 +100,7 @@ export const compactAtConfiguredThreshold = async (
   config: FabricConfig,
   onTrigger?: (trigger: AutoCompactionTrigger, committed: boolean) => void,
 ): Promise<boolean> => {
+  if (hostHoldsInput(context)) return false;
   const trigger = autoCompactionTrigger(context, config);
   if (trigger === undefined) return false;
   const committed = await runThresholdCompact(context);

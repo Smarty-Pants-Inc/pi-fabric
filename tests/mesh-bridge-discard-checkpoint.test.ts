@@ -389,3 +389,44 @@ describe("durable discard checkpoints (smarty-dev#16879)", () => {
     }
   }, 20_000);
 });
+
+// fs-r5-bridgecost (B): every checkpoint is a durable atomic replace (file fsync, rename, a fresh fsync of the
+// cursor's own directory), but the cursor directory's ancestors do not change between checkpoints: their chain
+// is paid once per bridge (or again when the cursor directory is created or replaced), not once per event.
+describe("checkpoint directory barriers (fs-r5-bridgecost)", () => {
+  it.skipIf(process.platform === "win32")("N checkpoints sync the ancestor chain once and the cursor's own directory every time", async () => {
+    const f = fixture(500);
+    const cursorPath = path.join(f.root, "checkpoints", "link", "cursor.json");
+    const cursorDir = path.dirname(cursorPath), ancestor = path.dirname(cursorDir);
+    const target = await addRoot(f.destination, "far-root");
+    const openSync = fs.openSync.bind(fs), fsyncSync = fs.fsyncSync.bind(fs), renameSync = fs.renameSync.bind(fs);
+    const opened = new Map<number, string>();
+    const synced: string[] = [];
+    let saves = 0;
+    vi.spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (openSync as (...args: unknown[]) => number)(file, ...rest);
+      opened.set(fd, path.resolve(String(file)));
+      return fd;
+    }) as typeof fs.openSync);
+    vi.spyOn(fs, "fsyncSync").mockImplementation(fd => { synced.push(opened.get(fd) ?? "?"); fsyncSync(fd); });
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (path.resolve(String(to)) === cursorPath) saves += 1;
+      renameSync(from, to);
+    });
+    const bridge = new MeshBridge({ localName: "hub", remoteName: "far", local: f.local, remote: f.remote, cursorPath });
+    const count = (directory: string) => synced.filter(synced => synced === directory).length;
+    await bridge.start(); // the first checkpoint prepares (and pays) the chain
+    expect(saves).toBeGreaterThanOrEqual(1);
+    expect(count(ancestor)).toBeGreaterThanOrEqual(1);
+    const at = { saves, ancestor: count(ancestor), leaf: count(cursorDir) };
+    for (let round = 0; round < 4; round++) {
+      await seedEvents(f, 1 + round, target);
+      await bridge.step();
+    }
+    await bridge.stop();
+    expect(saves - at.saves).toBeGreaterThanOrEqual(3);
+    expect(count(ancestor) - at.ancestor).toBe(0);
+    expect(count(cursorDir) - at.leaf).toBeGreaterThanOrEqual(saves - at.saves);
+    expect(fs.existsSync(cursorPath)).toBe(true);
+  });
+});

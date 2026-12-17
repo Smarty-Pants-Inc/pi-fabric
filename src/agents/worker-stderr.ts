@@ -20,8 +20,13 @@ const RELAY_SETTLE_MS = 2_000;
  * holds for any worker: custom and older ones, and failures before a worker's own code
  * runs.
  *
- * Lifetime: the relay is detached and outlives a restarted Main, like the worker it
- * serves. It exits when the last writer closes the pipe, so a grandchild that inherited
+ * Lifetime: the relay shares the worker's fate. On POSIX it is detached (its own session), so
+ * a restarted Main does not end it, but it is not escaped from a supervisor that kills the
+ * whole control group: a stopped systemd unit (default KillMode=control-group) ends relay and
+ * worker together. On Windows it is not detached, only unref'd and hidden, and it is the worker's
+ * sibling, not a child: a tree kill of the worker's pid does not reach it. It ends when the last
+ * writer closes the pipe, as on POSIX. Whatever it appended before it ended stays in the file.
+ * It exits when the last writer closes the pipe, so a grandchild that inherited
  * fd 2 keeps it (and its reserved budget) alive after the worker exits; readers wait for
  * it at most RELAY_SETTLE_MS and only once the worker itself has exited.
  * EPIPE: after its budget the relay keeps draining instead of exiting, so a writer never
@@ -31,7 +36,10 @@ const RELAY_SETTLE_MS = 2_000;
  * Windows: the relay is `<runtime> -e <script>` spawned without a shell. A runtime that
  * is a .cmd/.bat shim cannot be spawned that way (EINVAL); the relay is then skipped and
  * this attempt's stderr is discarded. The Windows relay opens the file only per chunk, so
- * it never holds a handle that would block renaming the live run directory.
+ * it never holds a handle that would block renaming the live run directory. An open that
+ * fails during such a rename is retried with the next chunk and at end of input; a chunk
+ * that arrives after the rename completed finds the old path gone and is dropped, since the
+ * relay cannot follow the moved directory (what was appended earlier moved with it).
  */
 const POSIX_RELAY = '"$3" -c "$1" >> "$2"; exec "$4" > /dev/null';
 let posixTools: { head: string; cat: string } | undefined;
@@ -47,11 +55,18 @@ const relayTools = (): { head: string; cat: string } | undefined => {
   const cat = find("cat");
   return head && cat ? posixTools = { head, cat } : undefined;
 };
-const SCRIPT_RELAY = [
+/** The Windows relay program, exported so a test can run it as the real `node -e` process. */
+export const WORKER_STDERR_SCRIPT_RELAY = [
   "const fs = require(\"node:fs\");",
   "let left = Number(process.env.FABRIC_STDERR_RELAY_LIMIT);",
   "const file = process.env.FABRIC_STDERR_RELAY_FILE;",
-  "process.stdin.on(\"data\", chunk => { if (left > 0) { const part = chunk.subarray(0, left); left -= part.length; try { fs.appendFileSync(file, part); } catch {} } });",
+  // An open can fail while the run directory is being renamed (Windows: EBUSY/EPERM). The chunk is then held, within
+  // the same byte budget, and goes out first with the next chunk or at end of input; nothing sleeps.
+  "let held = [];",
+  // Written bytes are dropped from the held chunk as they land, so a failure after a partial write never replays them.
+  "const flush = () => { if (!held.length) return; let data = Buffer.concat(held); held = [data]; let fd; try { fd = fs.openSync(file, \"a\"); while (data.length) { data = data.subarray(fs.writeSync(fd, data)); held = [data]; } held = []; } catch {} finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} } };",
+  "process.stdin.on(\"data\", chunk => { if (left > 0) { const part = chunk.subarray(0, left); left -= part.length; held.push(part); flush(); } });",
+  "process.stdin.on(\"end\", flush);",
 ].join("\n");
 
 /** The relay is not a worker launch. It starts through its own handle on the built-in
@@ -113,7 +128,7 @@ export const captureWorkerStderr = (file: string | undefined, environment: NodeJ
   let relay: ChildProcess;
   try {
     relay = !tools
-      ? relaySpawn(runtime, ["-e", SCRIPT_RELAY], {
+      ? relaySpawn(runtime, ["-e", WORKER_STDERR_SCRIPT_RELAY], {
           stdio: ["pipe", "ignore", "ignore"], windowsHide: true,
           env: { ...process.env, FABRIC_STDERR_RELAY_FILE: file, FABRIC_STDERR_RELAY_LIMIT: String(budget) },
         })

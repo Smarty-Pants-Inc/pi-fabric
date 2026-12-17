@@ -133,8 +133,12 @@ const armPrewalk = async (
       : `Fabric prewalk armed for the next task; ${modeLabel} with ${model}${state.config.prewalk.alwaysRearm ? "; always re-arm enabled" : ""}`,
     "info",
   );
-  // This is the principal's typed task, not a host-generated Fabric directive.
-  if (task) pi.sendUserMessage(task);
+  // This is the principal's typed task, not a host-generated Fabric directive. Held until Pi
+  // can admit a prompt (no post-settle compaction running), so Pi does not refuse it unseen.
+  if (task) {
+    await state.userInputIdle?.();
+    pi.sendUserMessage(task);
+  }
   return { ok: true };
 };
 

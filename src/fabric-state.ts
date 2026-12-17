@@ -96,6 +96,7 @@ export class FabricState {
   #activation: Promise<FabricRuntimeState> | undefined;
   #recordsWake: (() => Promise<void>) | undefined;
   #rootInboxWake: (() => Promise<void>) | undefined;
+  #userInputIdle: (() => Promise<void>) | undefined;
   #activationGeneration: number | undefined;
   #config: FabricConfig | undefined;
   #provisionalConfig: FabricConfig | undefined;
@@ -423,7 +424,18 @@ export class FabricState {
     return this.#current()?.participantInfos(options) ?? [];
   }
   queueUserMessage(targetId: string, message: string, delivery: FabricAgentMessageDelivery): Promise<FabricAgentMessageResult> {
-    return this.#required().queueUserMessage(targetId, message, delivery);
+    return this.#required().queueUserMessage(targetId, message, delivery, this.#userInputIdle);
+  }
+  /**
+   * Resolves once Pi can admit a user prompt Fabric sends: no post-settle compaction is running.
+   * Pi refuses an SDK prompt during compaction, and pi.sendUserMessage() reports that only as an
+   * extension error, so Fabric holds its own human input (dashboard, prewalk task) until then.
+   */
+  userInputIdle(): Promise<void> {
+    return this.#userInputIdle?.() ?? Promise.resolve();
+  }
+  setUserInputIdle(idle: (() => Promise<void>) | undefined): void {
+    this.#userInputIdle = idle;
   }
   /** Main's live drain handles non-retryable provider errors itself (smarty-dev#8742). */
   mainOwnsProviderRecovery(): boolean {

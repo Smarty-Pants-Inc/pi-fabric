@@ -1261,7 +1261,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   };
   const settledCompaction = afterSettleCompaction(context => state.initialized
     ? compactSettled(context)
-    : compactAtConfiguredThreshold(context, state.config));
+    : compactAtConfiguredThreshold(context, state.config),
+  // Settlement's own inbox reconcile and wake ran before this compaction; a root inbox event that
+  // arrived while it made Pi busy found the wake gated. One coalesced read through the watch, with
+  // its liveness, cancellation and idle gates, now that the compaction is done.
+  context => { if (state.initialized && inboxWake.context === context) state.requestRootInboxWake(); });
+  state.setUserInputIdle(() => settledCompaction.idle());
   const settle = async (event: unknown, context: ExtensionContext): Promise<void> => {
     // Only an owner cancel disarms future mailbox work. A provider error must not leave
     // addressed followUps waiting forever for a boundary that will never come (#4012).

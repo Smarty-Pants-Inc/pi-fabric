@@ -78,7 +78,8 @@ export class DashboardModalController {
   openMessage(
     target: FabricDashboardMessageTarget,
     delivery: FabricAgentMessageDelivery,
-    onSubmit: (message: string) => void,
+    // false refuses the send: the editor stays open with the text.
+    onSubmit: (message: string) => boolean | void,
     onClose: () => void,
   ): void {
     const label = target.kind === "actor"
@@ -93,8 +94,7 @@ export class DashboardModalController {
     }, undefined, (text) => {
       const message = text.trim();
       if (!message) return false;
-      onSubmit(message);
-      return true;
+      return onSubmit(message) !== false;
     }, onClose);
   }
 
@@ -140,6 +140,8 @@ export class DashboardModalController {
     if (text !== undefined) editor.setText(text);
     editor.onSubmit = (value) => {
       if (onSubmit(value)) this.close();
+      // Pi's editor clears itself before onSubmit: a refused submit gets its text back.
+      else editor.setText(value);
     };
     this.open("editor", editor, content, onClose);
   }

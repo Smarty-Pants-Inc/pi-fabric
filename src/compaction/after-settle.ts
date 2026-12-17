@@ -35,8 +35,14 @@ const waiting = (context: ExtensionContext): boolean =>
 export interface AfterSettleCompaction {
   arm(context: ExtensionContext): void;
   cancel(): void;
-  /** Resolves once no post-settle compaction is running. Pi refuses SDK prompts while one runs. */
-  idle(): Promise<void>;
+  /**
+   * True from the start of a post-settle compaction until Pi reports it committed or failed (or the
+   * attempt ends). Pi refuses an SDK prompt then, so Fabric refuses its own human input before
+   * taking it, and the sender keeps the text.
+   */
+  refusing(): boolean;
+  /** Pi's session_compact or session_compact_failed: the compaction itself has ended. */
+  compactionEnded(): void;
 }
 
 // One pending post-settle compaction per session. When settlement ends with the session idle,
@@ -51,6 +57,7 @@ export const afterSettleCompaction = (
     context: ExtensionContext; timer: ReturnType<typeof setTimeout>; delay: number; deadline: number;
   } | undefined;
   let running: Promise<void> | undefined;
+  let compacting = false;
   const check = (): void => {
     const current = pending;
     if (!current) return;
@@ -65,9 +72,10 @@ export const afterSettleCompaction = (
     }
     pending = undefined;
     if (!idleAfterSettle(context)) return;
-    // Set synchronously with the start, so a submission in the same tick already waits for it.
+    // Set synchronously with the start, so a submission in the same tick is already refused.
+    compacting = true;
     const started: Promise<void> = run(context).then(attempted => attempted, () => true).then(attempted => {
-      if (running === started) running = undefined;
+      if (running === started) { running = undefined; compacting = false; }
       if (attempted) after?.(context);
     });
     running = started;
@@ -83,8 +91,11 @@ export const afterSettleCompaction = (
       if (pending) clearTimeout(pending.timer);
       pending = undefined;
     },
-    async idle() {
-      while (running) await running;
+    refusing() {
+      return running !== undefined && compacting;
+    },
+    compactionEnded() {
+      compacting = false;
     },
   };
 };

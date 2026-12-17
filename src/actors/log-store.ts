@@ -5,6 +5,7 @@ import { syncDirectoryChain } from "../core/atomic-write.js";
 import { detachedPreview } from "../core/preview.js";
 import type { FabricMeshConfig, FabricRetentionConfig } from "../config.js";
 import type { MeshStore } from "../mesh/store.js";
+import { WORKER_STDERR_FILE } from "../agents/worker-stderr.js";
 import { pruneActorSessionBackups } from "../storage/retention.js";
 import { openPrivateDir, writeArchiveFile, type PrivateDirectory } from "../storage/private-dir.js";
 import type { FabricActorMessage } from "./types.js";
@@ -160,6 +161,8 @@ export class ActorLogStore {
         // Every present entry must succeed. Missing optional files are not refusals; unreadable files, symlinks,
         // unsafe destination entries and I/O failures are. Never discharge custody after a best-effort copy.
         const files = ["events.jsonl", "session.jsonl", "steer.jsonl", "lifecycle.jsonl", "route-session.jsonl", "status.json", "reply.json", "task.txt", "relaunches.jsonl",
+          // The worker's own stderr is a run trace; retainRuns:false removes the run directory right after this copy.
+          WORKER_STDERR_FILE,
           ...fs.readdirSync(runDirectory).filter(file => supersededAttemptTrace.test(file))];
         for (const file of files) {
           const src = path.join(runDirectory, file);

@@ -441,10 +441,14 @@ jobs:
         with:
           node-version-file: package.json
       - name: Ratchet tests against the pull request base
+        # The base's copy of the script judges the pull request, so a pull request cannot change
+        # the check that judges it.
         env:
           PI_TEST_BASE: ${{ github.event.pull_request.base.sha }}
           PI_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/check-test-ratchet.mjs --base "$PI_TEST_BASE" --head "$PI_TEST_HEAD"
+        run: |
+          git show "$PI_TEST_BASE:scripts/check-test-ratchet.mjs" > "$RUNNER_TEMP/check-test-ratchet.mjs"
+          node "$RUNNER_TEMP/check-test-ratchet.mjs" --base "$PI_TEST_BASE" --head "$PI_TEST_HEAD"
   nats-state-conformance:
     if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || startsWith(github.head_ref, 'tmp-mergify/') || (github.event.action == 'ready_for_review' && !github.event.pull_request.draft)
     # StateBackend and authenticated real-broker suites share one clean large sandbox.

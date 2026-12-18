@@ -327,6 +327,9 @@ const senderIdentity = (from: unknown): MeshIdentity | undefined => {
   return { ...structuredClone(value), name } as MeshIdentity;
 };
 
+/** The longest a pending compaction may keep a followUp from Pi before it goes anyway. */
+export const COMPACTION_HOLD_CAP_MS = 120_000;
+
 /** Admission and batch bounds for followUps Fabric holds for a busy Main. */
 export const FOLLOW_UP_LIMITS = {
   senderItems: 50,
@@ -656,6 +659,23 @@ export class MainAgentController implements FabricMainAgentTarget {
     readonly meshRoot?: string,
     readonly peerSteerResume = false,
   ) {}
+
+  /** True while a compact.request intent waits for this session's next settle. */
+  compactionPending: (() => boolean) | undefined;
+
+  /**
+   * A requested compaction commits only at agent_settled, and Pi continues the run for every
+   * followUp queued at agent_before_settle, so a peer that keeps sending would hold it off for
+   * as long as it sends. Keep journalled Fabric followUps here instead, for that one boundary;
+   * Main's agent_settled release, after the compaction, hands them over in order. Never a
+   * steer, a principal's message or one already waiting COMPACTION_HOLD_CAP_MS or more.
+   */
+  #holdForCompaction(): boolean {
+    if (!this.#held.length || !this.#journal || this.compactionPending?.() !== true) return false;
+    const now = Date.now();
+    return this.#held.every(item => (item.deliverAs === undefined || item.deliverAs === "followUp") &&
+      !item.provenance?.principal && !this.#interrupts.has(item.id) && now - item.sentAt < COMPACTION_HOLD_CAP_MS);
+  }
 
   /** This Main's live drain owns non-retryable provider recovery (smarty-dev#8742). */
   ownsProviderRecovery(): boolean {
@@ -1985,6 +2005,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#context = ctx;
       this.#reconcile(event, !this.#suspended && (event.outcome === undefined || event.outcome === "completed"));
       if (this.#suspended || (event.outcome !== undefined && event.outcome !== "completed")) return;
+      if (this.#holdForCompaction()) return;
       this.#release(true);
     });
     // Only followUps that arrived after that boundary are left. Start a run for them only on a

@@ -981,6 +981,7 @@ export class FabricRuntimeState {
     );
     this.#mainAgent = mainAgent;
     mainAgent.compactionPending = () => this.#compact?.status().pending !== undefined;
+    mainAgent.compactionHoldExemptSenders = () => this.#config?.compaction.holdExemptSenders ?? [];
     // SMARTY_AGENT is the primary name (smarty-dev#11146). An unnamed interactive Main falls
     // back to Herdr with one-shot re-reads at 60 s and 5 min after start, best effort
     // (smarty-dev#11172). Print/JSON roots and children
@@ -1277,6 +1278,7 @@ export class FabricRuntimeState {
     }));
     this.#identity = identity;
     this.#compact = new CompactController({
+      hasDeferredInput: () => mainAgent.compactionYielded,
       onRequest: (intent) => void this.#publishCompactEvent("requested", intent),
       onCommit: (info) => void this.#publishCompactEvent(info.status, info),
     });

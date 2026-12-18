@@ -44,7 +44,9 @@ const configuredCompactionThreshold = (
 // input: a prompt submitted while agent_settled handlers run waits in Pi's settlement deferral or
 // follow-up queue, and the abort loses or strands it. Fabric's own compactions yield to such input.
 // Its turn runs first; the next settle compacts. Check and compact in one synchronous step.
-export const hostHoldsInput = (context: ExtensionContext): boolean => context.hasPendingMessages?.() === true;
+// Pi does not count triggered custom messages deferred behind agent_settled in hasPendingMessages().
+export const hostHoldsInput = (context: ExtensionContext, deferredInput = false): boolean =>
+  deferredInput || context.hasPendingMessages?.() === true;
 
 const runThresholdCompact = (
   context: ExtensionContext,
@@ -99,8 +101,9 @@ export const compactAtConfiguredThreshold = async (
   context: ExtensionContext,
   config: FabricConfig,
   onTrigger?: (trigger: AutoCompactionTrigger, committed: boolean) => void,
+  deferredInput = false,
 ): Promise<boolean> => {
-  if (hostHoldsInput(context)) return false;
+  if (hostHoldsInput(context, deferredInput)) return false;
   const trigger = autoCompactionTrigger(context, config);
   if (trigger === undefined) return false;
   const committed = await runThresholdCompact(context);

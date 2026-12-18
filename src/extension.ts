@@ -1290,6 +1290,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       state.config,
       (trigger: AutoCompactionTrigger, committed: boolean) =>
         state.compact.noteAutoCompaction(trigger, committed),
+      state.compact.hasDeferredInput,
     );
     await flushHostLifecycle("pi.agent_settled", event);
     if (settledCompleted(event, context)) {

@@ -418,6 +418,8 @@ export interface FabricCompactionPressureBands {
 
 interface FabricCompactionConfig {
   engine: FabricCompactionEngine;
+  /** Exact participant ids whose followUps take precedence over requested compaction. */
+  holdExemptSenders: string[];
   targetContextRatio: number;
   thresholds: Record<string, number>;
   tokenThresholds: Record<string, number>;
@@ -1142,6 +1144,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
   },
   compaction: {
     engine: "fabric",
+    holdExemptSenders: [],
     targetContextRatio: 0.65,
     thresholds: {},
     tokenThresholds: {},
@@ -2078,6 +2081,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
     },
     compaction: {
       engine: compactionEngineValue(compaction.engine, DEFAULT_FABRIC_CONFIG.compaction.engine),
+      holdExemptSenders: Array.isArray(compaction.holdExemptSenders)
+        ? [...new Set(compaction.holdExemptSenders
+            .filter((id): id is string => typeof id === "string")
+            .map(id => id.trim())
+            .filter(id => /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/.test(id)))].slice(0, 256)
+        : [...DEFAULT_FABRIC_CONFIG.compaction.holdExemptSenders],
       targetContextRatio: boundedFloat(
         compaction.targetContextRatio,
         DEFAULT_FABRIC_CONFIG.compaction.targetContextRatio,

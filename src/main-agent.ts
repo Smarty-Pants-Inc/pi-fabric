@@ -704,8 +704,9 @@ export class MainAgentController implements FabricMainAgentTarget {
    * A requested compaction commits only at agent_settled, and Pi continues the run for every
    * followUp queued at agent_before_settle, so a peer that keeps sending would hold it off for
    * as long as it sends. Keep journalled Fabric followUps here instead, for that one boundary;
-   * only ordinary session Main followUps qualify. A steer, interrupt, principal, bridge,
-   * exempt relay or old item ends the hold for the whole FIFO, even on late admission.
+   * only ordinary session Main followUps qualify, local or relayed by a bridge. A steer, interrupt,
+   * principal, non-session sender, exempt relay or old item ends the hold for the whole FIFO,
+   * even on late admission.
    * The age check at each decision cannot cancel a summary already running in Pi.
    */
   #holdForCompaction(): boolean {
@@ -718,7 +719,6 @@ export class MainAgentController implements FabricMainAgentTarget {
     const exempt = this.compactionHoldExemptSenders?.();
     return this.#held.every(item => (item.deliverAs === undefined || item.deliverAs === "followUp") &&
       item.from.kind === "main" && item.from.id.startsWith("session:") && !exempt?.includes(item.from.id) &&
-      item.from.verified !== "bridge" && item.provenance?.sender.verified !== "bridge" &&
       !item.provenance?.principal && !this.#interrupts.has(item.id) && now - item.sentAt < COMPACTION_HOLD_CAP_MS);
   }
 

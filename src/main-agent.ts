@@ -666,7 +666,8 @@ export class MainAgentController implements FabricMainAgentTarget {
   // "held": agent_before_settle kept the held followUps for a pending compaction, whatever that
   // compaction does (commit, no-op, failure). Its settle starts one run with the first batch
   // ("woken"); the rest keep their place at the front of the queue for that run's boundaries,
-  // ahead of anything newer. Cleared when that run (or any other) starts.
+  // ahead of anything newer. Cleared when that run (or any other) starts, or once Pi is idle
+  // and not settling without it (see #release), so a run that never starts strands nothing.
   #compactionHold: "held" | "woken" | undefined;
 
   /**
@@ -2952,13 +2953,22 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#wakeAfterPreflight();
       return;
     }
-    this.#stopWake();
     // After a compaction hold, one settle starts one run, with the first batch; the run that
     // starts takes the rest at its boundaries, still ahead of any newer followUp.
     // A halt or cancel starts no run: everything goes as passive context, as before.
     const waking = !closing && triggerTurn && !this.#halted && !this.#context?.signal?.aborted;
-    if (waking && this.#compactionHold === "woken") return;
-    const firstOnly = waking && this.#compactionHold === "held";
+    if (waking && this.#compactionHold === "woken") {
+      // Its run is still to come only while Pi settles or is busy. Pi defers the triggered batch
+      // until the settle handlers return, then starts its run at once (input admission, then the
+      // run flag), so there is no idle gap between. Idle and not settling means it never started:
+      // release as usual. Any armed idle wake keeps running until then.
+      const ctx = this.#context;
+      if (ctx && ((ctx as { isSettling?: () => boolean }).isSettling?.() === true || !ctx.isIdle() || promptPending(ctx))) return;
+      this.#compactionHold = undefined;
+    }
+    this.#stopWake();
+    // A provider hold sends this batch passively (#send), so it would start no run.
+    const firstOnly = waking && this.#compactionHold === "held" && !this.#providerHeld();
     const heldBefore = this.#held.length;
     const until = !closing && triggerTurn && !this.#halted && !this.#context?.signal?.aborted
       ? this.#providerReleaseUntil : undefined;

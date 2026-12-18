@@ -484,7 +484,13 @@ export class FabricUiController {
       target: FabricDashboardMessageTarget,
       message: string,
       delivery: "steer" | "followUp",
-    ): void => {
+    ): boolean => {
+      // Refused before the composer gives up the text: it stays open, the sender sends it again.
+      const refusal = target.kind === "main" ? this.state.userInputRefusal?.() : undefined;
+      if (refusal) {
+        context.ui.notify(refusal, "warning");
+        return false;
+      }
       const action =
         target.kind === "actor"
           ? "Message queued for actor"
@@ -495,6 +501,7 @@ export class FabricUiController {
         action,
         this.state.queueUserMessage(target.id, message, delivery),
       );
+      return true;
     };
     const onAgentStop = (agentId: string): void => {
       reportUpdate("Agent stopped", this.state.stopParticipant(agentId));

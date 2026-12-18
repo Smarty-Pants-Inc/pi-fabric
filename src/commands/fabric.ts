@@ -95,12 +95,39 @@ const resolvePrewalkModel = async (
   return context.ui.select("Prewalk executor model", keys);
 };
 
+// Pi refuses the task's prompt while it compacts, and the void send reports that only as an
+// extension error; while a turn runs, the prompt is refused too, or a queued task would leave this
+// arm to whichever prompt runs first. Refuse before taking the task, and keep it for the sender.
+const prewalkTaskRefusal = (state: FabricState, context: ExtensionContext): string | undefined =>
+  state.userInputRefusal?.() ??
+  (context.signal ? "Main is working on a turn. Nothing was sent; send it again when the turn ends." : undefined);
+
+const refusePrewalkTask = (
+  context: ExtensionContext, task: string, refusal: string,
+): FabricPrewalkRequestResultV1 => {
+  // The command is back in an empty editor; a draft typed meanwhile is never overwritten.
+  let restored = false;
+  try {
+    if (context.hasUI && !context.ui.getEditorText().trim()) {
+      context.ui.setEditorText(`/fabric prewalk ${task}`);
+      restored = true;
+    }
+  } catch { /* An older host without editor access: the notice still carries the refusal. */ }
+  const error = `Fabric prewalk was not armed. ${refusal}${restored ? " The command is back in the editor." : ""}`;
+  context.ui.notify(error, "warning");
+  return { ok: false, error };
+};
+
 const armPrewalk = async (
   state: FabricState,
   context: ExtensionContext,
   pi: ExtensionAPI,
   task = "",
 ): Promise<FabricPrewalkRequestResultV1> => {
+  if (task) {
+    const refusal = prewalkTaskRefusal(state, context);
+    if (refusal) return refusePrewalkTask(context, task, refusal);
+  }
   if (state.config.prewalk.enabled === false) {
     const error = "Fabric prewalk is disabled; re-enable with /fabric prewalk --enable or /fabric settings.";
     context.ui.notify(error, "error");
@@ -118,6 +145,11 @@ const armPrewalk = async (
   }
   const model = await resolvePrewalkModel(state, context);
   if (!model) return { ok: false, error: "Fabric prewalk was not armed." };
+  if (task) {
+    // Rechecked: a compaction or a turn can have started while the model was picked.
+    const refusal = prewalkTaskRefusal(state, context);
+    if (refusal) return refusePrewalkTask(context, task, refusal);
+  }
 
   await armFabricPrewalkSession(state, context, pi, {
     model,
@@ -134,9 +166,20 @@ const armPrewalk = async (
     "info",
   );
   // This is the principal's typed task, not a host-generated Fabric directive.
-  if (task) pi.sendUserMessage(task);
+  if (task) {
+    // Arming takes no user input, but recheck so the arm never outlives a refused task.
+    const refusal = prewalkTaskRefusal(state, context);
+    if (refusal) {
+      state.prewalk.cancel();
+      state.prewalkDrift.drop(context.sessionManager.getSessionId());
+      context.ui.setStatus("fabric-prewalk", undefined);
+      return refusePrewalkTask(context, task, refusal);
+    }
+    pi.sendUserMessage(task);
+  }
   return { ok: true };
 };
+
 
 export function registerFabricCommand(pi: ExtensionAPI, deps: FabricCommandDeps): void {
   const { state } = deps;

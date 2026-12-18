@@ -77,8 +77,9 @@ export interface InPlacePrewalkSettleOptions {
   compactOnReturn?: boolean;
   compact?: {
     request(intent: CompactRequestIntent): unknown;
-    maybeCommit(context: ExtensionContext): Promise<void>;
-    status?(): { pending?: unknown };
+    maybeCommit(context: ExtensionContext): Promise<unknown>;
+    status?(): { pending?: { requestedBy?: string } };
+    cancel?(): void;
   };
 }
 // A restarted process has no in-memory borrow record, yet the branch still
@@ -232,14 +233,19 @@ export const settleInPlacePrewalk = async (
     // provider cache-policy differences, so keep it small. An already-pending
     // intent (e.g. requested by the model) wins over ours. The commit is
     // best-effort; the controller records failures without throwing.
+    let requested = false;
     if (!options.compact.status?.().pending) {
       options.compact.request({
         reason: "in-place prewalk return",
         instructions: PREWALK_RETURN_COMPACTION_INSTRUCTIONS,
         requestedBy: "prewalk",
       });
+      requested = true;
     }
-    await options.compact.maybeCommit(context);
+    // Pi holding input defers the commit (its compact() would abort that input). This intent only
+    // made sense while the executor is active: retire it, and Main returns without the compaction.
+    if ((await options.compact.maybeCommit(context)) !== true && requested &&
+      options.compact.status?.().pending?.requestedBy === "prewalk") options.compact.cancel?.();
   }
   let restored: boolean;
   try {

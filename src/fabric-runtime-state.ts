@@ -600,11 +600,15 @@ export class FabricRuntimeState {
     targetId: string,
     message: string,
     delivery: FabricAgentMessageDelivery,
+    mainInputRefusal?: () => string | undefined,
   ): Promise<FabricAgentMessageResult> {
     if (!this.#mainAgent || !this.#agentsProvider) {
       throw new Error("Pi Fabric has not initialized");
     }
     if (this.#mainAgent.matches(targetId) && this.#mainAgent.local) {
+      // Refused before Pi sees it while Pi would refuse it; the caller keeps the text.
+      const refusal = mainInputRefusal?.();
+      if (refusal) throw new Error(refusal);
       return this.#mainAgent.deliverUser(message, delivery);
     }
     return this.#agentsProvider.routeMessage(targetId, message, undefined, delivery);

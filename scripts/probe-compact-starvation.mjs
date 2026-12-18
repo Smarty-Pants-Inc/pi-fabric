@@ -13,8 +13,9 @@
 //                a 22nd during the run they start. GREEN = all 22 answered once each, in order.
 //   steer:       21 follow-ups held as in overflow, then another session's steer arrives while
 //                the compaction summary is in flight. GREEN = all 21 answered once each, in order.
-//   late-arrival: B's follow-up is held, then a tool follow-up arrives in agent_settled before
-//                Fabric tries to commit. GREEN = both answered once, in order, before compaction.
+//   late-arrival: B's follow-ups are held, then a tool follow-up arrives in agent_settled before
+//                Fabric tries to commit. GREEN = all answered once, in order, before compaction.
+//                Use --followups 21 to put the late arrival in a separate batch.
 //   tool-sender: a fleet-tool Main publishes a followUp control to A's owner on the private mesh.
 //                GREEN = the bound tool's follow-up is answered once before compaction commits.
 //   exempt-sender: A exempts B's real session participant id via compaction.holdExemptSenders.
@@ -48,14 +49,14 @@ const inputFirst = ['late-arrival', 'tool-sender', 'exempt-sender'].includes(mod
 assert(cliArg && outArg && positional.length === 2, 'usage: PI_CLI OUT_DIR [--mode M] [--followups N] [--engine pi|fabric]');
 assert(inputFirst || ['starvation', 'durability', 'noop', 'overflow', 'steer', 'wallclock'].includes(mode), `unknown mode ${mode}`);
 assert(['pi', 'fabric'].includes(engine), `unknown engine ${engine}`);
-followUps ??= { starvation: 4, durability: 1, noop: 1, overflow: 22, steer: 21 }[mode];
-if (inputFirst || mode === 'wallclock' || mode === 'durability') followUps = 1;
-if (mode === 'late-arrival') followUps = 2;
-if (mode === 'overflow') followUps = 22;
-if (mode === 'steer') followUps = 21;
+if (mode === 'late-arrival') {
+  followUps ??= 2;
+  assert(followUps >= 2, 'late-arrival needs at least two follow-ups');
+} else if (mode === 'starvation' || mode === 'noop') followUps ??= mode === 'noop' ? 1 : 4;
+else followUps = mode === 'overflow' ? 22 : mode === 'steer' ? 21 : 1;
 assert(Number.isSafeInteger(followUps) && followUps >= 1 && followUps <= 22, '--followups must be 1..22');
 // A's gated tool calls: one per follow-up, except overflow (21 during the first, 1 during the second)
-// steer (all 21 during the first), and late-arrival (second during settlement).
+// steer (all 21 during the first), and late-arrival (last during settlement).
 const gates = mode === 'overflow' ? 2 : mode === 'steer' || mode === 'late-arrival' ? 1 : followUps;
 // Modes that hold the compaction summary open until the probe releases it.
 const holdsSummary = ['durability', 'steer', 'wallclock'].includes(mode);
@@ -279,7 +280,7 @@ try {
   let next = 1;
   for (let g = 1; g <= gates; g++) {
     await wait(`A waiting on gate ${g}`, () => a.events.some(e => e.type === 'tool_execution_start' && String(e.toolCallId).startsWith(`gate-${g}-`)), a);
-    const count = mode === 'overflow' ? (g === 1 ? 21 : 1) : mode === 'steer' ? 21 : 1;
+    const count = mode === 'late-arrival' ? followUps - 1 : mode === 'overflow' ? (g === 1 ? 21 : 1) : mode === 'steer' ? 21 : 1;
     if (mode === 'tool-sender') await sendTool(1);
     else await send(Array.from({ length: count }, (_, i) => next + i));
     next += count;
@@ -292,8 +293,8 @@ try {
     await wait('A settlement gate', () => exists(settling), a);
     assert.deepEqual(JSON.parse(fs.readFileSync(settling, 'utf8')), { settling: true, pending: false });
     assert(!a.events.some(e => e.type === 'compaction_start') && !journalItem(1).handed, 'first follow-up must be held before compaction');
-    await sendTool(2);
-    record({ type: 'late-admission', first: journalItem(1), second: journalItem(2) });
+    await sendTool(followUps);
+    record({ type: 'late-admission', first: journalItem(1), last: journalItem(followUps) });
     fs.writeFileSync(path.join(signals, 'settle-gate'), 'release');
   }
   if (mode === 'wallclock') {

@@ -61,6 +61,8 @@ export interface CompactStatus {
 }
 
 export interface CompactControllerHooks {
+  // A late Main handoff may be deferred by Pi without appearing in its pending count.
+  hasDeferredInput?: () => boolean;
   // Fired when a new intent is recorded (request replaces any pending one).
   onRequest?: (intent: CompactPendingIntent) => void;
   // Fired when the host settles a recorded intent: "committed" when pi
@@ -150,6 +152,8 @@ export class CompactController {
     };
   }
 
+  get hasDeferredInput(): boolean { return this.#hooks.hasDeferredInput?.() === true; }
+
   // Commit the pending intent at a safe boundary. Called and awaited from the
   // host `agent_settled` event so Pi cannot publish its public settled event
   // until the callback-based compaction API has completed or failed.
@@ -158,7 +162,7 @@ export class CompactController {
     const pending = this.#pending;
     if (!pending) return;
     // Admitted input goes first; the intent stays pending for the next settle (see hostHoldsInput).
-    if (hostHoldsInput(context)) return;
+    if (hostHoldsInput(context, this.hasDeferredInput)) return;
 
     const requestedBy = pending.requestedBy;
     const instructions = pending.preserve

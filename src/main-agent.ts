@@ -327,7 +327,7 @@ const senderIdentity = (from: unknown): MeshIdentity | undefined => {
   return { ...structuredClone(value), name } as MeshIdentity;
 };
 
-/** The longest a pending compaction may keep a followUp from Pi before it goes anyway. */
+/** Maximum age for entering or joining a compaction hold, not a timeout on Pi's summary. */
 export const COMPACTION_HOLD_CAP_MS = 120_000;
 
 /** Admission and batch bounds for followUps Fabric holds for a busy Main. */
@@ -664,10 +664,18 @@ export class MainAgentController implements FabricMainAgentTarget {
   /** True while a compact.request intent waits for this session's next settle. */
   compactionPending: (() => boolean) | undefined;
 
-  // agent_before_settle kept the held followUps for a pending compaction, whatever that
-  // compaction does (commit, no-op, failure). They stay together, in order, until Pi has left
-  // that settle (see #release). Cleared when a run starts or when they are released.
+  compactionHoldExemptSenders: (() => readonly string[]) | undefined;
+
   #compactionHold = false;
+  // Pi defers each triggered custom message during agent_settled to a separate run,
+  // invisible to hasPendingMessages(). Yield until the last batch reaches the session,
+  // not just until the first agent_start. Follow the originals across #held -> #sent.
+  readonly #compactionPriority = new WeakSet<HeldAgentMessage>();
+
+  get compactionYielded(): boolean {
+    return this.#held.some(item => this.#compactionPriority.has(item)) ||
+      this.#sent.some(item => this.#compactionPriority.has(item) && !this.#delivered.has(item.id));
+  }
 
   /**
    * Release compaction-held followUps once Pi has left the settle and is idle. If a run starts
@@ -696,15 +704,29 @@ export class MainAgentController implements FabricMainAgentTarget {
    * A requested compaction commits only at agent_settled, and Pi continues the run for every
    * followUp queued at agent_before_settle, so a peer that keeps sending would hold it off for
    * as long as it sends. Keep journalled Fabric followUps here instead, for that one boundary;
-   * Main's agent_settled release, after the compaction, hands them over in order. Never a
-   * steer, a principal's message or one already waiting COMPACTION_HOLD_CAP_MS or more.
-   * The cap is the entry's age at that boundary, not a deadline while the compaction runs.
+   * only ordinary session Main followUps qualify. A steer, interrupt, principal, bridge,
+   * exempt relay or old item ends the hold for the whole FIFO, even on late admission.
+   * The age check at each decision cannot cancel a summary already running in Pi.
    */
   #holdForCompaction(): boolean {
-    if (!this.#held.length || !this.#journal || this.compactionPending?.() !== true) return false;
+    return this.#held.length > 0 && !!this.#journal && this.compactionPending?.() === true &&
+      !this.compactionYielded && this.#holdEligible();
+  }
+
+  #holdEligible(): boolean {
     const now = Date.now();
+    const exempt = this.compactionHoldExemptSenders?.();
     return this.#held.every(item => (item.deliverAs === undefined || item.deliverAs === "followUp") &&
+      item.from.kind === "main" && item.from.id.startsWith("session:") && !exempt?.includes(item.from.id) &&
+      item.from.verified !== "bridge" && item.provenance?.sender.verified !== "bridge" &&
       !item.provenance?.principal && !this.#interrupts.has(item.id) && now - item.sentAt < COMPACTION_HOLD_CAP_MS);
+  }
+
+  #recheckCompactionHold(): void {
+    if (!this.#compactionHold || this.#holdEligible()) return;
+    this.#compactionHold = false;
+    this.#stopSettleWake();
+    for (const item of this.#held) this.#compactionPriority.add(item);
   }
 
   /** This Main's live drain owns non-retryable provider recovery (smarty-dev#8742). */
@@ -971,6 +993,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#admit(item);
       this.#held.push(item);
       try { this.#save(deliveryId !== undefined ? { commandId: deliveryId, messageId: item.id } : undefined); } catch (error) { this.#held.pop(); throw error; }
+      this.#recheckCompactionHold();
       return { queued: true, messageId: item.id, routed: "main", triggered: false, ...this.queueDepth(item.from.id) };
     }
     // A due probe takes the oldest held work first: a new delivery queues behind it.
@@ -993,6 +1016,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       try { this.#save(deliveryId !== undefined ? { commandId: deliveryId, messageId: item.id } : undefined); } catch (error) { this.#held.splice(index, 1); throw error; }
       const abort = !this.#interruptUsedThisTurn;
       this.#interrupts.add(item.id);
+      this.#recheckCompactionHold();
       // Same native cancellation path as Escape. Do not queue into Pi's aborted run:
       // agent_settled hands this message over only after all tool results are persisted.
       if (abort) {
@@ -1021,6 +1045,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         this.#held.pop();
         throw new Error(`Main could not record the followUp: ${error instanceof Error ? error.message : String(error)}`);
       }
+      this.#recheckCompactionHold();
       if (providerHeld) {
         this.#scheduleProviderWake();
         // Only a newly admitted, actionable delivery may advance a settled connection hold.
@@ -1142,6 +1167,7 @@ export class MainAgentController implements FabricMainAgentTarget {
     this.#admit(retained);
     this.#held.push(retained);
     try { this.#save(); } catch (error) { this.#held.pop(); throw error; }
+    this.#recheckCompactionHold();
     if (this.#context?.isIdle()) this.#release(true);
   }
 
@@ -1467,6 +1493,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#unverified.splice(this.#unverified.indexOf(item), 1);
     }
     this.#held.sort((a, b) => a.sentAt - b.sentAt);
+    this.#recheckCompactionHold();
     this.#trySave();
   }
 
@@ -1692,6 +1719,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         this.#held.push(item);
       }
     }
+    this.#recheckCompactionHold();
     if (uncertain) this.#notify(`Holding ${uncertain} Main message(s) after restart: delivery is uncertain. Check the session and any effects before resending.`,
       "warning", this.#context, "main-restart-hold");
     if (this.#readNativeCustody) this.#confirmNative();
@@ -1958,7 +1986,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         if (cancelled || (event.aborted && !operation)) this.#retainCancelledWork();
         // The compaction this settle held followUps for did nothing or failed: they stay held,
         // and the completed settle wakes Main for them (its provider and halt gates still apply).
-        else if (!this.#compactionHold) this.#release(false);
+        else if (!this.#compactionHold && !this.compactionYielded) this.#release(false);
       }
       // Terminal compaction failure cancels its deferred wake too; retiring an
       // operation alone must not cancel an unrelated preflight waiter.
@@ -2382,6 +2410,7 @@ export class MainAgentController implements FabricMainAgentTarget {
         delete item.handed;
       }
       this.#held.unshift(...rejected);
+      this.#recheckCompactionHold();
       this.#trySave();
     }
     this.#endProviderAttempt();

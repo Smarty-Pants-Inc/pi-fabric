@@ -280,6 +280,7 @@ describe("compaction config", () => {
       compaction: { engine: "pi", targetContextRatio: 0.7 },
     }).compaction;
     const defaults = {
+      holdExemptSenders: [],
       pressureBands: { warn: 0.6, urgent: 0.8 },
       outputReserveTokens: 0,
       repairOrphans: true,

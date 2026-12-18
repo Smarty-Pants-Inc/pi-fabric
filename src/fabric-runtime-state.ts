@@ -980,6 +980,7 @@ export class FabricRuntimeState {
       role === "project-agent" || role === "org-agent",
     );
     this.#mainAgent = mainAgent;
+    mainAgent.compactionPending = () => this.#compact?.status().pending !== undefined;
     // SMARTY_AGENT is the primary name (smarty-dev#11146). An unnamed interactive Main falls
     // back to Herdr with one-shot re-reads at 60 s and 5 min after start, best effort
     // (smarty-dev#11172). Print/JSON roots and children

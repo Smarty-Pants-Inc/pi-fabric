@@ -123,7 +123,7 @@ export class FabricDashboard implements Component, Focusable {
         target: FabricDashboardMessageTarget,
         message: string,
         delivery: FabricAgentMessageDelivery,
-      ) => void)
+      ) => boolean | void)
     | undefined;
   private readonly agentTranscript:
     | ((agent: FabricUiAgent, followLatest: boolean) => FabricAgentTranscript)
@@ -189,11 +189,12 @@ export class FabricDashboard implements Component, Focusable {
       onAgentFollowUp?: (agentId: string, message: string) => void;
       onAgentStop?: (agentId: string) => void;
       onConversation?: (id: string) => void;
+      /** false refuses the send before it is taken: the composer keeps the text. */
       onTargetMessage?: (
         target: FabricDashboardMessageTarget,
         message: string,
         delivery: FabricAgentMessageDelivery,
-      ) => void;
+      ) => boolean | void;
       agentTranscript?: (
         agent: FabricUiAgent,
         followLatest: boolean,
@@ -902,7 +903,7 @@ export class FabricDashboard implements Component, Focusable {
     if (!target || !this.canMessage(entity, delivery)) return;
     this.modal.openMessage(target, delivery, (message) => {
       if (this.onTargetMessage) {
-        this.onTargetMessage(target, message, delivery);
+        return this.onTargetMessage(target, message, delivery);
       } else if (target.kind === "agent") {
         if (delivery === "steer") this.onAgentSteer?.(target.id, message);
         else this.onAgentFollowUp?.(target.id, message);

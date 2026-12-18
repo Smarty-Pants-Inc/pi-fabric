@@ -55,6 +55,7 @@ import { registerLazyCompactionHook } from "./compaction/lazy-hook.js";
 import { registerLazyPerCallRouter } from "./agents/per-call-route-hook.js";
 import { COMPACTION_FAILED_ALARM, registerCompactionRecovery } from "./compaction/recovery.js";
 import { compactAtConfiguredThreshold, type AutoCompactionTrigger } from "./compaction/threshold.js";
+import { afterSettleCompaction, compactsAfterSettle, idleAfterSettle } from "./compaction/after-settle.js";
 import type { CompactionOwnerObserver } from "./compaction/owner.js";
 import { unregisteredRunnerNotice } from "./agents/runner-notice.js";
 import {
@@ -1040,6 +1041,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // for it here kept `pi -p` alive 14-98 s re-reading other agents' multi-hundred-MB sessions
   // (smarty-dev#2010). Abort it instead; every write is gated on current().
   const retireSessionTimers = (): void => {
+    settledCompaction.cancel();
     stopInboxWake();
     entropyStopping = true;
     clearEntropyRetry();
@@ -1302,6 +1304,36 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       }
     }
   });
+  // Resolves whether a compaction was started (requested or threshold), committed or not.
+  const compactSettled = async (context: ExtensionContext): Promise<boolean> => {
+    let attempted = (await state.compact.maybeCommit(context)) === true;
+    // After settlement a turn may have started while the requested compaction ran.
+    if (!state.initialized || (compactsAfterSettle(context) && !idleAfterSettle(context))) return attempted;
+    await compactAtConfiguredThreshold(
+      context,
+      state.config,
+      (trigger: AutoCompactionTrigger, committed: boolean) => {
+        attempted = true;
+        state.compact.noteAutoCompaction(trigger, committed);
+      },
+    );
+    return attempted;
+  };
+  const settledCompaction = afterSettleCompaction(async context => {
+    if (state.initialized) return compactSettled(context);
+    let attempted = false;
+    await compactAtConfiguredThreshold(context, state.config, () => { attempted = true; });
+    return attempted;
+  },
+  // Settlement's own inbox reconcile and wake ran before this compaction; a root inbox event that
+  // arrived while it made Pi busy found the wake gated. After a compaction that was started, one
+  // coalesced read through the watch, with its liveness, cancellation and idle gates.
+  context => { if (state.initialized && inboxWake.context === context) state.requestRootInboxWake(); });
+  state.setUserInputRefusal(() => settledCompaction.refusing()
+    ? "Main is compacting its context. Nothing was sent; send it again when the compaction ends."
+    : undefined);
+  pi.on("session_compact", () => settledCompaction.compactionEnded());
+  pi.on("session_compact_failed", () => settledCompaction.compactionEnded());
   const settle = async (event: unknown, context: ExtensionContext): Promise<void> => {
     // Only an owner cancel disarms future mailbox work. A provider error must not leave
     // addressed followUps waiting forever for a boundary that will never come (#4012).
@@ -1311,7 +1343,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     inboxWake.armed = !rootInboxRunSignal?.aborted && !context.signal?.aborted &&
       ["completed", "error"].includes(settledOutcome(event, context));
     if (!state.initialized) {
-      await compactAtConfiguredThreshold(context, state.config);
+      if (compactsAfterSettle(context)) settledCompaction.arm(context);
+      else await compactAtConfiguredThreshold(context, state.config);
       return;
     }
     const sessionId = context.sessionManager.getSessionId();
@@ -1337,16 +1370,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     }
     // Keep the completed widget mounted until a newer Fabric run replaces it.
     // Removing rows at settle would pull the editor and latest chat content upward.
-    // Pi's compact API is callback-based. Await the controller's Promise here
-    // so ExtensionRunner does not finish this handler (and Pi does not publish
-    // its public agent_settled event) before compaction settles.
-    await state.compact.maybeCommit(context);
-    await compactAtConfiguredThreshold(
-      context,
-      state.config,
-      (trigger: AutoCompactionTrigger, committed: boolean) =>
-        state.compact.noteAutoCompaction(trigger, committed),
-    );
+    // Pi's compact API is callback-based. Outside the TUI, await the compaction here
+    // so ExtensionRunner does not finish this handler (and Pi does not publish its
+    // public agent_settled event) before compaction settles. The TUI compacts after
+    // settlement, so a prompt typed meanwhile is submitted outside it (after-settle.ts).
+    if (compactsAfterSettle(context)) settledCompaction.arm(context);
+    else await compactSettled(context);
     await flushHostLifecycle("pi.agent_settled", event);
     if (settledCompleted(event, context)) {
       // Records addressed to this root past its processing cursor (smarty-dev#754 C4), same hook.

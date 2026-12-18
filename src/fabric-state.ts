@@ -96,6 +96,7 @@ export class FabricState {
   #activation: Promise<FabricRuntimeState> | undefined;
   #recordsWake: (() => Promise<void>) | undefined;
   #rootInboxWake: (() => Promise<void>) | undefined;
+  #userInputRefusal: (() => string | undefined) | undefined;
   #activationGeneration: number | undefined;
   #config: FabricConfig | undefined;
   #provisionalConfig: FabricConfig | undefined;
@@ -427,7 +428,19 @@ export class FabricState {
     return this.#current()?.participantInfos(options) ?? [];
   }
   queueUserMessage(targetId: string, message: string, delivery: FabricAgentMessageDelivery): Promise<FabricAgentMessageResult> {
-    return this.#required().queueUserMessage(targetId, message, delivery);
+    return this.#required().queueUserMessage(targetId, message, delivery, this.#userInputRefusal);
+  }
+  /**
+   * Why Main cannot take a human prompt from Fabric now, or undefined. While Fabric's post-settle
+   * compaction runs, Pi refuses an SDK prompt and pi.sendUserMessage() reports that only as an
+   * extension error, so Fabric refuses its own human input (dashboard, prewalk task) before it
+   * takes the text; the sender keeps it and sends it again after the compaction.
+   */
+  userInputRefusal(): string | undefined {
+    return this.#userInputRefusal?.();
+  }
+  setUserInputRefusal(refusal: (() => string | undefined) | undefined): void {
+    this.#userInputRefusal = refusal;
   }
   /** Main's live drain handles non-retryable provider errors itself (smarty-dev#8742). */
   mainOwnsProviderRecovery(): boolean {

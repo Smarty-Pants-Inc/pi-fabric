@@ -23,8 +23,12 @@ path reports its state.
 2. **Committed.** At a boundary it knows to be safe, the host forwards the
    intent to `ExtensionContext.compact()` for the host session, or to the
    child pi's `compact` RPC frame for a child. The host boundary is
-   `agent_settled`: the handler awaits Pi's callback completion or error
-   before Pi publishes its public settled event. For a child, the worker waits
+   `agent_settled`. Outside the interactive TUI, the handler awaits Pi's
+   callback completion or error before Pi publishes its public settled event.
+   In the TUI, the handler arms the commit and Fabric starts it once
+   settlement has ended and the session is idle, so a prompt typed during
+   the compaction is submitted outside settlement (see "Commit semantics").
+   For a child, the worker waits
    for the child's own `agent_settled`. It then sends a correlated compact
    request and keeps the RPC channel open until it observes both the response
    and `compaction_end`. The worker never sends compact while the child turn
@@ -167,9 +171,32 @@ not an automatically inferred conversational objective.
 
 #### Commit semantics
 
-- The host's `agent_settled` handler awaits `maybeCommit(context)`. It never
-  runs mid-turn or while a turn is in flight. The returned Promise settles on
-  `onComplete`, `onError`, a synchronous startup throw, or a pre-start abort.
+- Outside the interactive TUI, the host's `agent_settled` handler awaits
+  `maybeCommit(context)`. In the TUI (`ctx.mode === "tui"`), the handler only
+  arms it, and Fabric calls it after settlement ends, when the session is
+  idle with no prompt in preflight and no held input. The TUI submits a
+  prompt typed during a compaction at `compaction_end`; inside the settle
+  handler Pi would refuse that submit (`INPUT_ADMISSION_BUSY`) and the TUI
+  would keep holding it. A turn that starts first runs before the commit,
+  and its own settlement arms it again.
+- The commit never runs mid-turn or while a turn is in flight, and never while
+  Pi holds admitted or queued input (`ctx.hasPendingMessages()`): Pi's
+  `compact()` aborts admitted input first. That input's turn runs, and the
+  next settle commits. The returned Promise settles on `onComplete`,
+  `onError`, a synchronous startup throw, or a pre-start abort.
+- In the TUI, Fabric waits for the end of settlement or of a prompt's
+  preflight with a backoff (25 ms doubling to 1 s), for at most 120 s. It
+  never waits on input Pi retains while idle (for example a follow-up a
+  cancelled run left queued): the commit is parked until the next settlement.
+- Pi refuses an SDK prompt while a compaction runs. While Fabric's
+  post-settle compaction runs, Fabric refuses its own human input before it
+  takes the text: the dashboard composer to Main stays open with the message,
+  and a `/fabric prewalk <task>` is not armed and the command returns to an
+  empty editor. A prewalk task is refused the same way while a turn runs, so
+  its arm cannot pass to another prompt. The sender sends it again; nothing is
+  held or queued. After a post-settle compaction that started, Fabric
+  requests one root-inbox read, because an inbox event that arrived during it
+  found Pi busy.
 - The call is a no-op when nothing is pending. Reentrant calls share the
   in-flight Promise and never start a second compaction.
 - Fabric accepts a new `request()` during an in-flight commit, and that

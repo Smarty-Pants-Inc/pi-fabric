@@ -327,6 +327,9 @@ const senderIdentity = (from: unknown): MeshIdentity | undefined => {
   return { ...structuredClone(value), name } as MeshIdentity;
 };
 
+/** The longest a pending compaction may keep a followUp from Pi before it goes anyway. */
+export const COMPACTION_HOLD_CAP_MS = 120_000;
+
 /** Admission and batch bounds for followUps Fabric holds for a busy Main. */
 export const FOLLOW_UP_LIMITS = {
   senderItems: 50,
@@ -641,6 +644,7 @@ export class MainAgentController implements FabricMainAgentTarget {
   #bindingMutation: Promise<unknown> = Promise.resolve();
   #wake: ReturnType<typeof setInterval> | undefined;
   #preflightWake: ReturnType<typeof setInterval> | undefined;
+  #settleWake: ReturnType<typeof setInterval> | undefined;
   #operation: { kind: "compact" | "tree"; signal: AbortSignal | undefined } | undefined;
 
   constructor(
@@ -656,6 +660,52 @@ export class MainAgentController implements FabricMainAgentTarget {
     readonly meshRoot?: string,
     readonly peerSteerResume = false,
   ) {}
+
+  /** True while a compact.request intent waits for this session's next settle. */
+  compactionPending: (() => boolean) | undefined;
+
+  // agent_before_settle kept the held followUps for a pending compaction, whatever that
+  // compaction does (commit, no-op, failure). They stay together, in order, until Pi has left
+  // that settle (see #release). Cleared when a run starts or when they are released.
+  #compactionHold = false;
+
+  /**
+   * Release compaction-held followUps once Pi has left the settle and is idle. If a run starts
+   * first (a deferred peer steer, say), agent_start clears the hold and that run's boundaries
+   * hand the whole queue over in order. Only the hold ending, a release or close stop this
+   * waiter, so a deferred run that never starts strands nothing.
+   */
+  #wakeAfterSettle(): void {
+    if (this.#settleWake) return;
+    this.#settleWake = setInterval(() => {
+      const ctx = this.#context;
+      if (this.#contextRetired() || !ctx || !this.#compactionHold) { this.#stopSettleWake(); return; }
+      if ((ctx as { isSettling?: () => boolean }).isSettling?.() === true || !ctx.isIdle()) return;
+      this.#stopSettleWake();
+      this.#release(true);
+    }, 25);
+    this.#settleWake.unref?.();
+  }
+
+  #stopSettleWake(): void {
+    if (this.#settleWake) clearInterval(this.#settleWake);
+    this.#settleWake = undefined;
+  }
+
+  /**
+   * A requested compaction commits only at agent_settled, and Pi continues the run for every
+   * followUp queued at agent_before_settle, so a peer that keeps sending would hold it off for
+   * as long as it sends. Keep journalled Fabric followUps here instead, for that one boundary;
+   * Main's agent_settled release, after the compaction, hands them over in order. Never a
+   * steer, a principal's message or one already waiting COMPACTION_HOLD_CAP_MS or more.
+   * The cap is the entry's age at that boundary, not a deadline while the compaction runs.
+   */
+  #holdForCompaction(): boolean {
+    if (!this.#held.length || !this.#journal || this.compactionPending?.() !== true) return false;
+    const now = Date.now();
+    return this.#held.every(item => (item.deliverAs === undefined || item.deliverAs === "followUp") &&
+      !item.provenance?.principal && !this.#interrupts.has(item.id) && now - item.sentAt < COMPACTION_HOLD_CAP_MS);
+  }
 
   /** This Main's live drain owns non-retryable provider recovery (smarty-dev#8742). */
   ownsProviderRecovery(): boolean {
@@ -1906,7 +1956,9 @@ export class MainAgentController implements FabricMainAgentTarget {
         // A preceding hook can prevent us seeing the signal at all. Even a
         // passive send then rejects after the void extension call returns.
         if (cancelled || (event.aborted && !operation)) this.#retainCancelledWork();
-        else this.#release(false);
+        // The compaction this settle held followUps for did nothing or failed: they stay held,
+        // and the completed settle wakes Main for them (its provider and halt gates still apply).
+        else if (!this.#compactionHold) this.#release(false);
       }
       // Terminal compaction failure cancels its deferred wake too; retiring an
       // operation alone must not cancel an unrelated preflight waiter.
@@ -1985,6 +2037,8 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#context = ctx;
       this.#reconcile(event, !this.#suspended && (event.outcome === undefined || event.outcome === "completed"));
       if (this.#suspended || (event.outcome !== undefined && event.outcome !== "completed")) return;
+      this.#compactionHold = this.#holdForCompaction();
+      if (this.#compactionHold) return;
       this.#release(true);
     });
     // Only followUps that arrived after that boundary are left. Start a run for them only on a
@@ -2012,7 +2066,7 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#context = ctx;
       this.#wakeWhenIdle();
     });
-    on("agent_start", (_event, ctx) => { this.#context = ctx; this.#suspended = false; });
+    on("agent_start", (_event, ctx) => { this.#context = ctx; this.#suspended = false; this.#compactionHold = false; });
     this.#replay(startup);
     this.#resumeProviderAfterAttach();
     if (this.#held.length && context.isIdle()) this.#release(true);
@@ -2020,6 +2074,8 @@ export class MainAgentController implements FabricMainAgentTarget {
 
   /** Stop holding; any held followUps go to Pi's own followUp queue, as before the drain. */
   closeFollowUpDrain(): void {
+    this.#compactionHold = false;
+    this.#stopSettleWake();
     this.#tools.clear();
     this.#interrupts.clear();
     this.#bindingsLive = false;
@@ -2919,6 +2975,19 @@ export class MainAgentController implements FabricMainAgentTarget {
       this.#context && !this.#context.isIdle()) {
       this.#wakeAfterPreflight();
       return;
+    }
+    // FollowUps held for a compaction wake Main only once Pi has left that settle. While it
+    // settles, Pi defers each triggered message to a run of its own, run after run, so a later
+    // batch (or anything deferred between them, such as a peer steer) would run before or
+    // inside an earlier one. After the settle, the first batch starts the run and the rest
+    // queue behind it in order; if a deferred run starts first, its boundaries take the whole
+    // queue in order (agent_start clears the hold; #wakeAfterSettle then stops). A halt or cancel starts no
+    // run: everything goes as passive context, as before.
+    if (!closing && triggerTurn && !this.#halted && !this.#context?.signal?.aborted && this.#compactionHold) {
+      const ctx = this.#context;
+      if (ctx && (ctx as { isSettling?: () => boolean }).isSettling?.() === true) { this.#wakeAfterSettle(); return; }
+      this.#compactionHold = false;
+      this.#stopSettleWake();
     }
     this.#stopWake();
     const until = !closing && triggerTurn && !this.#halted && !this.#context?.signal?.aborted

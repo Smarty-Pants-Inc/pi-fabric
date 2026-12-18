@@ -11,6 +11,9 @@
 //                starts a run that answers it, once each, in order.
 //   overflow:    21 follow-ups (one more than a delivery batch) arrive during A's first tool call,
 //                a 22nd during the run they start. GREEN = all 22 answered once each, in order.
+//   steer:       21 follow-ups held as in overflow, then another session's steer arrives while
+//                the compaction summary is in flight. GREEN = all 21 answered once each, in order.
+// Order is by session entry, then by position inside a batched entry.
 // Usage: node scripts/probe-compact-starvation.mjs PI_CLI OUT_DIR [--mode M] [--followups N] [--engine pi|fabric]
 // OUT_DIR must not exist: every run keeps its own evidence. Build first (bun run build).
 import fs from 'node:fs';
@@ -31,15 +34,19 @@ for (let i = 2; i < process.argv.length; i++) {
   else positional.push(arg);
 }
 const [cliArg, outArg] = positional;
-assert(cliArg && outArg && positional.length === 2, 'usage: PI_CLI OUT_DIR [--mode starvation|durability|noop|overflow] [--followups N] [--engine pi|fabric]');
-assert(['starvation', 'durability', 'noop', 'overflow'].includes(mode), `unknown mode ${mode}`);
+assert(cliArg && outArg && positional.length === 2, 'usage: PI_CLI OUT_DIR [--mode starvation|durability|noop|overflow|steer] [--followups N] [--engine pi|fabric]');
+assert(['starvation', 'durability', 'noop', 'overflow', 'steer'].includes(mode), `unknown mode ${mode}`);
 assert(['pi', 'fabric'].includes(engine), `unknown engine ${engine}`);
-followUps ??= { starvation: 4, durability: 1, noop: 1, overflow: 22 }[mode];
+followUps ??= { starvation: 4, durability: 1, noop: 1, overflow: 22, steer: 21 }[mode];
 if (mode === 'durability') followUps = 1;
 if (mode === 'overflow') followUps = 22;
+if (mode === 'steer') followUps = 21;
 assert(Number.isSafeInteger(followUps) && followUps >= 1 && followUps <= 22, '--followups must be 1..22');
-// A's gated tool calls: one per follow-up, except overflow (21 during the first, 1 during the second).
-const gates = mode === 'overflow' ? 2 : followUps;
+// A's gated tool calls: one per follow-up, except overflow (21 during the first, 1 during the second)
+// and steer (all 21 during the first).
+const gates = mode === 'overflow' ? 2 : mode === 'steer' ? 1 : followUps;
+// Modes that hold the compaction summary open until the probe releases it.
+const holdsSummary = mode === 'durability' || mode === 'steer';
 const cli = path.resolve(cliArg), out = path.resolve(outArg);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bundle = path.join(root, 'dist/index.js');
@@ -182,6 +189,11 @@ const marker = k => new RegExp(`PROBE_FU_${k}(?!\\d)`);
 // Session entries that deliver follow-up k (the custom message Fabric hands to Pi).
 const followUpIndexes = (entries, k) => entries.flatMap((entry, index) =>
   ['custom_message', 'message'].includes(entry.type) && marker(k).test(JSON.stringify(entry)) ? [index] : []);
+// [entry index, offset inside that entry] of follow-up k's first delivery: orders items inside a batch too.
+const followUpPosition = (entries, k) => {
+  const index = followUpIndexes(entries, k)[0];
+  return index === undefined ? undefined : [index, JSON.stringify(entries[index]).search(marker(k))];
+};
 // Follow-up k was in the last message of some model call of A: A answered it.
 const answered = k => {
   const calls = path.join(signals, 'calls-a.jsonl');
@@ -193,7 +205,7 @@ const sessions = [];
 let failure, verdict;
 try {
   const summaryGate = path.join(signals, 'summary-gate');
-  const a = launch('a', [], mode === 'durability' ? { PROBE_SUMMARY_GATE: summaryGate } : {}); sessions.push(a);
+  const a = launch('a', [], holdsSummary ? { PROBE_SUMMARY_GATE: summaryGate } : {}); sessions.push(a);
   const b = launch('b'); sessions.push(b);
   await wait('A ready', () => fs.readdirSync(signals).some(f => f.startsWith('ready-a-')), a);
   await wait('B ready', () => fs.readdirSync(signals).some(f => f.startsWith('ready-b-')), b);
@@ -215,9 +227,16 @@ try {
   let next = 1;
   for (let g = 1; g <= gates; g++) {
     await wait(`A waiting on gate ${g}`, () => a.events.some(e => e.type === 'tool_execution_start' && String(e.toolCallId).startsWith(`gate-${g}-`)), a);
-    const count = mode === 'overflow' ? (g === 1 ? 21 : 1) : 1;
+    const count = mode === 'overflow' ? (g === 1 ? 21 : 1) : mode === 'steer' ? 21 : 1;
     await send(Array.from({ length: count }, (_, i) => next + i)); next += count;
     fs.writeFileSync(path.join(signals, `gate-${g}`), 'release');
+  }
+  if (mode === 'steer') {
+    // While the summary is in flight (Pi is settling), another session steers A.
+    await wait('A summary call', () => fs.readdirSync(signals).some(f => f === `summary-started-${a.child.pid}`), a, 30000);
+    record({ type: 'steer-sent', receipt: await guestB(b, `return await agents.steer({id:${JSON.stringify(aId)},message:'PROBE_STEER'});`) });
+    await wait('A admits PROBE_STEER', () => (exists(journal) && fs.readFileSync(journal, 'utf8').includes('PROBE_STEER')) || sessionHas('PROBE_STEER'), a);
+    fs.writeFileSync(summaryGate, 'release');
   }
   if (mode === 'durability') {
     // The summary call is in flight: the compaction started and the follow-up waits for it.
@@ -246,7 +265,8 @@ try {
     const compactions = entries.flatMap((e, i) => e.type === 'compaction' ? [i] : []);
     const positions = all.map(k => followUpIndexes(entries, k));
     const once = positions.every(p => p.length === 1);
-    const ordered = once && positions.every((p, i) => i === 0 || p[0] >= positions[i - 1][0]);
+    const exact = all.map(k => followUpPosition(entries, k));
+    const ordered = once && exact.every((p, i) => i === 0 || p[0] > exact[i - 1][0] || (p[0] === exact[i - 1][0] && p[1] > exact[i - 1][1]));
     const compactionEnd = a.events.filter(e => e.type === 'compaction_end').map(e => ({ aborted: e.aborted, error: e.errorMessage, committed: Boolean(e.result) }));
     const allAnswered = all.every(answered);
     verdict = { mode, engine, followUps, done, compactionEnd, compactionEntryIndexes: compactions,
@@ -255,8 +275,11 @@ try {
       eachDeliveredOnce: once, inOrder: ordered };
     const compactFirst = compactions.length > 0 && positions[0].length > 0 && compactions[0] < positions[0][0];
     if (mode === 'starvation') verdict.compactionBeforeFirstFollowUp = compactFirst;
+    // noop must show an attempted compaction that Pi declined, not merely no compaction entry.
+    const declined = compactionEnd.some(e => /Nothing to compact/.test(e.error ?? ''));
+    if (mode === 'noop') verdict.compactionDeclined = declined;
     const green = done && allAnswered && once && ordered && (mode !== 'starvation' || compactFirst) &&
-      (mode !== 'noop' || compactions.length === 0);
+      (mode !== 'noop' || (compactions.length === 0 && declined));
     verdict.result = green ? 'GREEN' : 'RED';
   }
   record({ type: 'verdict', ...verdict });

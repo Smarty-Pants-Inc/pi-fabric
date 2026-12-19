@@ -137,6 +137,7 @@ describe("host model-class admission", () => {
       fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
         class: process.env.PI_FABRIC_POLICY_CLASS,
         policySha256: process.env.PI_FABRIC_POLICY_SHA256,
+        identityClass: JSON.parse(fs.readFileSync(process.env.PI_FABRIC_RUN_IDENTITY, "utf8")).policyClass,
       }));
       await import(${JSON.stringify(new URL("./fixtures/fake-pi-model.mjs", import.meta.url).href)});
     `);
@@ -149,7 +150,8 @@ describe("host model-class admission", () => {
     } else {
       expect(result.status, result.error).toBe("completed");
       // The requested class, unsigned, reaches the child's own gate; never the parent's.
-      expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual({ class: "task-normal" });
+      // The run's read-only identity receipt names the same class, so a launcher can bind the label to this run.
+      expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual({ class: "task-normal", identityClass: "task-normal" });
     }
   });
 

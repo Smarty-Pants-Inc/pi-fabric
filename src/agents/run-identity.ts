@@ -16,6 +16,8 @@ export interface RunIdentity {
   mainAgentId?: string;
   meshRoot?: string;
   owner: { kind: "main" | "residency" | "actor" | "agent" | "process"; id: string };
+  /** The spawn's requested policyClass, so a child's own launcher can bind its PI_FABRIC_POLICY_CLASS to this run. */
+  policyClass?: string;
   supervisor: { pid: number; processStartTime?: string };
   createdAt: number;
 }

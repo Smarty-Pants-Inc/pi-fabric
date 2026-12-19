@@ -78,6 +78,44 @@ describe.skipIf(process.platform !== "linux")("registry open churn (smarty-dev#7
     expect((registry.read() as { actors: Array<{ id: string }> }).actors.map((actor) => actor.id)).toEqual([id]);
   });
 
+  // A durable resident whose dead Main left a stopped session row without stoppedAt migrated that row on every
+  // load, saved it unchanged (it does not own the row) and reloaded its own rename: ~16 byte-identical rewrites a second.
+  it("a resident does not rewrite a legacy stopped row it does not own", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-unowned-stop-"));
+    const actorRoot = path.join(root, "actors");
+    fs.mkdirSync(actorRoot);
+    const file = path.join(actorRoot, "actors.json");
+    const rootId = "session:unowned-stop";
+    settled(file, { format: 1, actors: [{ id: "c".repeat(32), name: "supervisor", rootId, project: root,
+      instructions: "Observe only", status: "stopped", residency: "session", runner: "pi", stopReason: "host-exit",
+      createdAt: Date.now() - 86_400_000, updatedAt: Date.now() - 3_600_000, messages: [] }] });
+    const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
+    const identity = { id: rootId, name: "main", kind: "main" as const, sessionId: "unowned-stop" };
+    const agents = new AgentManager(root, DEFAULT_FABRIC_CONFIG.agents, {
+      workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(root, "runs"),
+    });
+    const manager = new ActorManager("unowned-stop", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, enabled: true }, agents, () => {}, {
+      actorRoot, persistent: true, claimResidency: "durable", closeGraceMs: 0, meshRetentionSweepPath: false,
+    });
+    cleanups.push(async () => {
+      await manager.close();
+      await agents.close();
+      new ActorRegistryStore(actorRoot).releaseReadCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const before = fs.readFileSync(file, "utf8");
+    let last = fs.statSync(file).mtimeMs;
+    let rewrites = 0;
+    manager.list();
+    for (const started = Date.now(); Date.now() - started < 1_000;) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const mtime = fs.statSync(file).mtimeMs;
+      if (mtime !== last) { rewrites++; last = mtime; }
+    }
+    expect(rewrites).toBe(0);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+  });
+
   it("SessionActorOrphans parses a session registry once per generation, not on every list()", () => {
     const { root, mesh, identity } = managerOnRegistry();
     const sessions = path.join(root, "sessions");

@@ -10472,7 +10472,7 @@ export class ActorManager {
     const firstLoads: ManagedActor[] = [];
     const restoreInputs = new Map<string, ActorQueueRestoreInputs>();
     const restartedIds: string[] = [];
-    let migratedStoppedEpisode = false;
+    const migratedStoppedEpisodes: string[] = [];
     let parsed: unknown;
     try {
       parsed = this.#registry.read();
@@ -10548,7 +10548,7 @@ export class ActorManager {
         ? typeof source.stoppedAt === "number" && Number.isFinite(source.stoppedAt) && source.stoppedAt >= 0
           ? source.stoppedAt : this.#stoppedEpisodeAt(source, record.id)
         : undefined;
-      if (status === "stopped" && stoppedAt !== source.stoppedAt) migratedStoppedEpisode = true;
+      if (status === "stopped" && stoppedAt !== source.stoppedAt) migratedStoppedEpisodes.push(record.id);
       const delivery: FabricActorDelivery =
         record.delivery === "steer" ||
         record.delivery === "followUp" ||
@@ -10767,6 +10767,12 @@ export class ActorManager {
     this.#schedulePresenceRetry();
     // Persist each restart (running, no orphan marker) and each legacy stop-episode migration so peers and the next
     // load agree. Both keep the actor's id, definition, filters, topics, mailbox and the session's mesh cursor.
+    // Only a row this manager writes can persist its migration. A row it does not own (another residency's or
+    // lineage's) is saved as stored, so the rewrite would be byte-identical and its reload would migrate it again.
+    const migratedStoppedEpisode = migratedStoppedEpisodes.some(id => {
+      const actor = this.#actors.get(id);
+      return actor !== undefined && this.#ownershipDecision(id) && this.#slotCurrent(actor);
+    });
     if (restartedIds.length || migratedStoppedEpisode) this.#scheduleRegistrySave(true, 1);
     // After every own file, whose counters the predecessors' activations shift against.
     const claimed = new Set(firstLoads.filter(actor => this.#takeOverPredecessors(actor, restoreInputs.get(actor.id))).map(actor => actor.id));

@@ -3593,6 +3593,8 @@ export class AgentManager {
           ...(request.modelReason !== undefined ? ["--model-reason", request.modelReason] : []),
           ...(policyWarnings.length ? ["--model-policy-warnings", JSON.stringify(policyWarnings)] : []),
           ...(classAdmission ? ["--model-policy-receipt", modelPolicyReceiptPath(runDirectory)] : []),
+          ...(!classAdmission && typeof request.policyClass === "string" && request.policyClass
+            ? ["--policy-class", request.policyClass] : []),
           ...(thinking ? ["--thinking", thinking] : []),
           ...(serializedThinkingBounds ? ["--thinking-bounds", serializedThinkingBounds] : []),
           "--persist-session",

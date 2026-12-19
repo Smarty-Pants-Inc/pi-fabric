@@ -3488,6 +3488,7 @@ export class AgentManager {
           ...(request.actorId ? { actorId: request.actorId } : {}),
           ...(this.#mainAgentId ? { mainAgentId: this.#mainAgentId } : {}),
           ...(request.meshRoot ?? this.#meshRoot ? { meshRoot: request.meshRoot ?? this.#meshRoot! } : {}),
+          ...(typeof request.policyClass === "string" && request.policyClass ? { policyClass: request.policyClass } : {}),
           owner: this.#hostId?.startsWith("resident:")
             ? { kind: "residency", id: this.#hostId }
             : this.#spawner ?? { kind: "process", id: this.#identityId ?? String(process.pid) },

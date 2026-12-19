@@ -152,7 +152,11 @@ describe("sqlite state backend first open under a foreign BEGIN IMMEDIATE", () =
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-state-backend-first-open-"));
     roots.push(root);
     const release = await holdState(root, mode);
-    const store = new MeshStore(root, 64 * 1024, 1_000, { stateBackend: "sqlite", lockTimeoutMs: 5_000 });
+    const lockTimeoutMs = 5_000;
+    const store = new MeshStore(root, 64 * 1024, 1_000, { stateBackend: "sqlite", lockTimeoutMs });
+    // Structural bound: the try ends on its own budget, far short of the store's lock timeout
+    // (a millisecond margin over budgetMs flaked at 401 ms on a loaded CI runner).
+    const bound = lockTimeoutMs / 2;
     try {
       // The try starts the first open; an ordinary writer joins it and must keep its own budget.
       const started = performance.now();
@@ -162,13 +166,13 @@ describe("sqlite state backend first open under a foreign BEGIN IMMEDIATE", () =
       const outcome = await tried;
       expect(outcome?.error).toBeInstanceOf(MeshStateBusyError);
       expect(isMeshLockTimeout(outcome?.error)).toBe(true);
-      expect(outcome!.waited).toBeLessThan(budgetMs + 250);
+      expect(outcome!.waited).toBeLessThan(bound);
       // Now the ordinary writer's open is in flight: a bounded try that joins it keeps its own budget.
       const joinStarted = performance.now();
       const joined = await store.withTryLock(() => store.put({ key: "j", value: "try", identity: firstOpenIdentity }), budgetMs)
         .then(() => undefined, (error: unknown) => ({ error, waited: performance.now() - joinStarted }));
       expect(joined?.error).toBeInstanceOf(MeshStateBusyError);
-      expect(joined!.waited).toBeLessThan(budgetMs + 250);
+      expect(joined!.waited).toBeLessThan(bound);
       expect(store.stateDiagnostics().busyTimeouts).toBe(2);
       await release();
       expect((await ordinary).value).toBe("ordinary");

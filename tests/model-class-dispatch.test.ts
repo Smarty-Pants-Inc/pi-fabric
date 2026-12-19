@@ -92,7 +92,8 @@ it.each([
 
 it("does not change dispatch without the class table", async () => {
   const { result, trace, policyFacts } = await run("effort", false);
-  expect(policyFacts).toEqual({});
+  // The requested class reaches the child's own gate, unsigned; never the parent's.
+  expect(policyFacts).toEqual({ class: "task-normal" });
   expect(trace, result.error).toEqual([`${allowed}:low`]);
   expect(result.status).toBe("completed");
   expect(result.modelPolicy).toBeUndefined();

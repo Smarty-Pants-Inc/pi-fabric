@@ -496,6 +496,8 @@ export interface AgentWorkerOptions {
   protected?: boolean;
   /** Host-stamped model class admission for this worker attempt. */
   modelPolicy?: ModelClassAdmission;
+  /** The spawn's policyClass when no class table checked it; the child's own gate decides. */
+  requestedPolicyClass?: string;
   residentStartupProbe?: boolean;
   id: string;
   runner: FabricAgentRunner;

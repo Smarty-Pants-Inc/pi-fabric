@@ -97,6 +97,10 @@ export const parseWorkerOptions = (
       !modelPolicy.class || modelPolicy.class !== modelPolicy.row?.class)) {
     throw new Error("Invalid worker model policy receipt");
   }
+  const requestedPolicyClass = optional(args, "policy-class");
+  if (requestedPolicyClass !== undefined && (receipt || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(requestedPolicyClass))) {
+    throw new Error("Invalid worker policy class");
+  }
   const protection = optional(args, "protected");
   if (protection !== undefined && protection !== "true" && protection !== "false") {
     throw new Error("Invalid worker protection snapshot");
@@ -288,6 +292,7 @@ export const parseWorkerOptions = (
     ...(routeClassSource ? { routeClassSource } : {}),
     ...(protection !== undefined ? { protected: protection === "true" } : {}),
     ...(modelPolicy ? { modelPolicy } : {}),
+    ...(requestedPolicyClass ? { requestedPolicyClass } : {}),
     ...(thinking ? { thinking } : {}),
     ...(thinkingBounds ? { thinkingBounds } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),

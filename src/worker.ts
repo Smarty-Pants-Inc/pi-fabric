@@ -718,6 +718,9 @@ const main = async (): Promise<void> => {
   if (options.modelPolicy) {
     childEnvironment.PI_FABRIC_POLICY_CLASS = options.modelPolicy.class;
     childEnvironment.PI_FABRIC_POLICY_SHA256 = options.modelPolicy.policySha256;
+  } else if (options.requestedPolicyClass) {
+    // No table checked it: the class is the caller's label for the child's own gate, never a receipt (no SHA).
+    childEnvironment.PI_FABRIC_POLICY_CLASS = options.requestedPolicyClass;
   }
   if (options.actorId && options.bashTimeoutSeconds !== undefined &&
     Number.isInteger(options.bashTimeoutSeconds) && options.bashTimeoutSeconds >= 0) {

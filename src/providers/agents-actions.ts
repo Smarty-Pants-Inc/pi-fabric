@@ -43,7 +43,7 @@ const runProperties = {
       "Pi provider/id copied from agents.models({ runner: \"pi\" }), a configured models.aliases name, or a search term resolved to the closest authenticated model (recency from pi-model-sort breaks ties). Reuse returned keys; never infer version numbers from agent names. Exact keys win; near-miss IDs resolve to the closest visible model on the same provider. Handles report the canonical model. Without host model policy, Claude runtime values and Veda backend models/aliases are forwarded verbatim. Under active policy, Claude aliases must resolve through its native CLI catalog; Veda requires backend pi and an exact visible provider/model (unresolved aliases/defaults are refused).",
   },
   routeClass: { type: "string", pattern: "^[a-z][a-z0-9:-]{0,63}$", description: "Explicit class, never inferred from task text. model: auto supports bounded-lookup/status-groom on spawn and task:merge-additive, task:ci-test-fixture, task:exact-checks on spawn/run. Live requires trusted liveClasses opt-in and clear protection." },
-  policyClass: { type: "string", description: "Row of the host's model-policy class table (for example task-normal). Required when agents.modelPolicy.classTablePath is configured: the resolved model and thinking must be inside that row or a current exception of it. Ignored otherwise." },
+  policyClass: { type: "string", description: "Row of the host's model-policy class table (for example task-normal). Required when agents.modelPolicy.classTablePath is configured: the resolved model and thinking must be inside that row or a current exception of it. Otherwise unchecked, and passed to the child Pi as PI_FABRIC_POLICY_CLASS for its own launcher." },
   protected: { type: "boolean", description: "Trusted issue/PR protection snapshot, never task text: true for review/security/audit/named passes/needs-security-pass; false only for known-clear state. Omitted stays unknown and excluded from routing." },
   modelReason: {
     type: "string",
@@ -600,7 +600,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         routeClass: { type: "string", enum: ["status-groom"], description: "Per-activation shadow Choice for checks/grooming producing a status line or no-op; explicit model/thinking pins required." },
         protected: { type: "boolean", description: "Trusted protection snapshot; true for review/security/audit/needs-security-pass. Omitted excludes before Jev." },
         workItem: { ...runProperties.workItem, description: "Canonical GitHub issue or pull request URL for every activation. Defaults to the creator's item at creation." },
-        policyClass: { ...runProperties.policyClass, description: "Row of the host's model-policy class table for every activation of this actor, fixed at creation. Required when agents.modelPolicy.classTablePath is configured; ignored otherwise." },
+        policyClass: { ...runProperties.policyClass, description: "Row of the host's model-policy class table for every activation of this actor, fixed at creation. Required when agents.modelPolicy.classTablePath is configured; otherwise unchecked and passed to each run as PI_FABRIC_POLICY_CLASS." },
         residency: residencySchema,
         idempotencyKey: residentIdempotencyKeySchema,
         slotClaim: actorSlotClaimSchema,

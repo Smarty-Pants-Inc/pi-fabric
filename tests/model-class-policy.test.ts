@@ -148,7 +148,8 @@ describe("host model-class admission", () => {
       expect(fs.existsSync(observed)).toBe(false);
     } else {
       expect(result.status, result.error).toBe("completed");
-      expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual({});
+      // The requested class, unsigned, reaches the child's own gate; never the parent's.
+      expect(JSON.parse(fs.readFileSync(observed, "utf8"))).toEqual({ class: "task-normal" });
     }
   });
 

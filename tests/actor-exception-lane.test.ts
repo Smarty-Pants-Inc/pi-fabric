@@ -281,7 +281,7 @@ describe.runIf(hasPosixTrustMetadata)("actor exception lane captured at creation
 });
 
 /**
- * The decision table behind Paul's rule (never add a lockout): with a resolvable lane the
+ * The decision table behind the product owner's rule (never add a lockout): with a resolvable lane the
  * persisted lane is never consulted, so the outcome is exactly main's; an unresolvable lane
  * may only become "use this root's persisted lane" or a retryable lane-unresolved refusal.
  */

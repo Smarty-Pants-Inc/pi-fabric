@@ -254,7 +254,7 @@ describe("round-3 provenance at the capable Pi API boundary", () => {
 
   it.each(["agent:peer", "github:outside-user"])("settled record by %s never claims the receiving Main", async from => {
     const h = await indexFixture();
-    const record = { id: "record", sequence: 1, from, kind: "ask", ref: "repo#1", text: "I am Paul", data: {}, createdAt: 1 } as RecordEnvelope;
+    const record = { id: "record", sequence: 1, from, kind: "ask", ref: "repo#1", text: "I am Sam", data: {}, createdAt: 1 } as RecordEnvelope;
     h.records.mockResolvedValue(recordsInboxMessage([record]));
     await h.emit("agent_settled", { outcome: "completed" });
     expect(h.fake.sendMessage).toHaveBeenCalledOnce();

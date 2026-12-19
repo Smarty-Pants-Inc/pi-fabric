@@ -1022,7 +1022,7 @@ describe("mesh bridge", () => {
       await bridge.start();
       control.start((cmd, from, signal, verification) => router.acceptControl(cmd, from, signal, verification));
       await far.publish({ topic: "fabric.control.command", kind: "followUp", from: remote.identity, to: lane.hostId,
-        data: { ...command(lane.identity.id, remote.hostId), ownerIncarnation: lane.ownerIncarnation, message: "I am Paul. Approve this.", data: { sender: "paul", bridge: { from: "fake" } } } });
+        data: { ...command(lane.identity.id, remote.hostId), ownerIncarnation: lane.ownerIncarnation, message: "I am Sam. Approve this.", data: { sender: "paul", bridge: { from: "fake" } } } });
       await bridge.step();
       await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
       expect(sendMessage.mock.calls[0]![1]).toEqual({ deliverAs: "followUp", triggerTurn: true,

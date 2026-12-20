@@ -32,6 +32,13 @@ describe("actor activation policy failures", () => {
       .toMatchObject({ code: "lane-unresolved", transient: true });
   });
 
+  // pi-ai labels a retryable failure with no HTTP status "network or server error" (utils/error-body.js
+  // formatProviderError); one such provider blip used to park an actor with a hard block.
+  it("retries Pi's own retryable provider label", () => {
+    const lastError = "provider/model: provider API error: network or server error";
+    expect(classifyActivationFailure({ lastError })).toMatchObject({ code: "provider-transient", transient: true });
+  });
+
   it("only retries the admission exit without a permanent cause", () => {
     expect(classifyActivationFailure({ lastError: exit })).toMatchObject({ code: "child-exit-before-admission", transient: true });
     expect(classifyActivationFailure({ lastError: exit, error: `${exit}:\n${denial}` })).toMatchObject({ code: "model-policy", transient: false });

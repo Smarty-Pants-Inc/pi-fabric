@@ -5,6 +5,7 @@ import { windowsSecurityPowerShell } from "../storage/windows-powershell.js";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { syncDirectoryChain, writeJsonAtomic } from "../core/atomic-write.js";
+import { diagnostics } from "../core/diagnostics.js";
 import { addCloneFirstWorktree } from "./clone-first-worktree.js";
 import { executeFile } from "./transports/process-utils.js";
 import { fabricWorktreePath } from "./worktree-paths.js";
@@ -414,7 +415,7 @@ export const retainCleanupRoot = (
     writeJsonAtomic(move.receipt, { ...prepared, time: Date.now(), state: "held-in-place", originalRetained: true }, receiptOptions);
     const refusal = new CleanupCustodyDeferredError({ ...move, state: "held-in-place", originalRetained: true });
     refusal.message += "; root symlink (root-is-symlink), entry and referent untouched, NOT cleaned";
-    console.warn(`[pi-fabric] ${refusal.message}`); throw refusal;
+    diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] ${refusal.message}`); throw refusal;
   }
   try {
     // Revalidate created ancestors too; preflight metadata can become stale.
@@ -438,14 +439,14 @@ export const retainCleanupRoot = (
       } catch (copyError) {
         try { writeJsonAtomic(move.receipt, { ...prepared, time: Date.now(), ...status, error: String(copyError) }, receiptOptions); } catch { /* Keep immutable preparation and partial evidence. */ }
         const failure = new CleanupCustodyDeferredError(status, copyError);
-        console.warn(`[pi-fabric] ${failure.message}; ${String(copyError)}`); throw failure;
+        diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] ${failure.message}; ${String(copyError)}`); throw failure;
       }
       const deferred = new CleanupCustodyDeferredError(status, error);
-      console.warn(`[pi-fabric] ${deferred.message}; verified shadow only, NOT cleaned`); throw deferred;
+      diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] ${deferred.message}; verified shadow only, NOT cleaned`); throw deferred;
     }
     try { save("rename-failed", error); } catch { /* Durable prepared paths remain. */ }
     const refusal = new Error(`Cleanup custody refused${code ? ` (${code})` : ""}: ${source} -> ${move.destination}; no copy/delete fallback: ${String(error)}`, { cause: error });
-    console.warn(`[pi-fabric] ${refusal.message}`);
+    diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] ${refusal.message}`);
     throw refusal;
   }
   let originalHeld = false;
@@ -467,10 +468,10 @@ export const retainCleanupRoot = (
     const failure = Object.assign(new Error(`Cleanup entry retained at ${move.destination} (from ${source}); custody verification or receipt update failed: ${String(error)}`, { cause: error }),
       unproven ? { movedEntry: move, cleanupRootUnproven: true } : { retainedRoot: move });
     if (unproven) cleanupRootFailures.set(sourceKey, failure);
-    console.warn(`[pi-fabric] ${failure.message}; prepared receipt: ${path.join(container, "custody.prepared.json")}`);
+    diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] ${failure.message}; prepared receipt: ${path.join(container, "custody.prepared.json")}`);
     throw failure;
   }
-  console.warn(`[pi-fabric] cleanup retained whole root: ${source} -> ${move.destination}; receipt: ${move.receipt}`);
+  diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] cleanup retained whole root: ${source} -> ${move.destination}; receipt: ${move.receipt}`);
   return move;
 };
 
@@ -673,14 +674,14 @@ export class WorktreeManager {
     try {
       retainCleanupRoot(lease.path, this.#archives.get(id) ?? `${path.dirname(lease.path)}.trace-archive`, id);
       this.#leases.delete(id); this.#archives.delete(id);
-      console.warn(`[pi-fabric] cleanup ${id}: ${deferred}`);
+      diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] cleanup ${id}: ${deferred}`);
     } catch (error) {
       // A post-move receipt failure ends path ownership too: a retry must not
       // capture a new canonical occupant. A pre-move refusal keeps the lease.
       if (error instanceof Error && "cleanupRootUnproven" in error) this.#cleanupFailures.set(id, error);
       else if (error instanceof Error && "retainedRoot" in error) { this.#leases.delete(id); this.#archives.delete(id); }
       // Automatic rollback catches exceptions; keep refusal and Git debt visible.
-      console.warn(`[pi-fabric] worktree cleanup refused for ${id}: ${String(error)}; ${deferred}`);
+      diagnostics.warn("src/agents/worktree-manager.ts", `[pi-fabric] worktree cleanup refused for ${id}: ${String(error)}; ${deferred}`);
       throw error;
     }
     return true;

@@ -9,6 +9,7 @@
 import { Console } from "node:console";
 import fs from "node:fs";
 import path from "node:path";
+import { diagnostics } from "../core/diagnostics.js";
 import { alphaModeEnabled } from "../guards/alpha-mode.js";
 import type { SqliteConnection, SqliteOpener } from "./state-sqlite.js";
 import { windowsStateAclRefusal } from "./windows-state-acl.js";
@@ -429,7 +430,7 @@ const assertPrivateAncestors = (root: string): void => {
     // Normal mesh children must stay quiet; use the existing opt-in debug switch for this process-once notice.
     if (process.env.PI_FABRIC_DEBUG && !warnedAncestorAlpha) {
       warnedAncestorAlpha = true;
-      console.warn("[pi-fabric] FABRIC_MESH_STATE_ANCESTOR_ALPHA: skipping mesh SQLite state ancestor ownership/write checks because alpha mode is enabled. "
+      diagnostics.warn("src/mesh/state-gate.ts", "[pi-fabric] FABRIC_MESH_STATE_ANCESTOR_ALPHA: skipping mesh SQLite state ancestor ownership/write checks because alpha mode is enabled. "
         + "State-path privacy, file types, pinned-open identity and locks remain enforced. Set SMARTY_ALPHA=0 with no "
         + "~/.config/smarty/bash-guard.disabled file to restore ancestor checks.");
     }

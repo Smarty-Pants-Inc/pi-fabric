@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import fs from "node:fs";
+import { diagnostics } from "../core/diagnostics.js";
 import type { MeshIdentity, MeshStateEntry, MeshStore } from "../mesh/store.js";
 import { hostLeasePath, readHostLeaseCurrent, readHostLeases, removeHostLeaseIf, sameHostLeaseVersion, writeHostLease,
   TRANSPORT_HOST_LEASE_TTL_MS, type FabricHostLease } from "./host-leases.js";
@@ -244,7 +245,7 @@ export class NatsLocalProjection {
       } catch (error) {
         if (this.#closed) return;
         const code = object(error) ? error.code : undefined;
-        console.warn(`[fabric:nats:local-projection] ${JSON.stringify({
+        diagnostics.warn("src/topology/nats-local-projection.ts", `[fabric:nats:local-projection] ${JSON.stringify({
           outcome: this.#initialReadyResolved ? "retry" : "failed", bucket,
           code: typeof code === "string" || typeof code === "number" ? code : "UNKNOWN",
           message: error instanceof Error ? error.message : String(error),

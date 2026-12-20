@@ -149,7 +149,7 @@ const archiveTemp = (dir: string, expected: Pick<fs.BigIntStats, "dev" | "ino" |
     retainCleanupRoot(dir, path.join(path.dirname(dir), ".pi-fabric-trace-archive"), path.basename(dir),
       "Landlock fallback TMPDIR", undefined, expected);
   } catch (error) {
-    console.warn(`[pi-fabric] Landlock TMPDIR archive failed for ${dir}: ${code(error) ?? String(error)}; no delete fallback`);
+    diagnostics.warn("src/core/landlock.ts", `[pi-fabric] Landlock TMPDIR archive failed for ${dir}: ${code(error) ?? String(error)}; no delete fallback`);
     throw error;
   }
   fs.rmSync(`${dir}${LEDGER}`, { force: true });

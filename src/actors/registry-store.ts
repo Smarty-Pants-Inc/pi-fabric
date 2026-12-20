@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { AtomicFileWriter, renameAtomic, syncDirectoryChain, writeFileAtomic } from "../core/atomic-write.js";
+import { diagnostics } from "../core/diagnostics.js";
 import { ActorRegistryPayloads } from "./registry-payloads.js";
 
 const ACTOR_REGISTRY_LOCK_TIMEOUT_MS = 5_000;
@@ -329,7 +330,7 @@ export class ActorRegistryStore {
     // Once per failed update episode, at the throw site, not once per retry. Fixed labels
     // explain the validation without logging registry contents, credentials or actor prose.
     const expire = (): never => {
-      console.warn(`[pi-fabric] actor registry update vetoed: operation=${label}; validations=${[...refusals].join(",") || "deadline"}; budgetMs=${ACTOR_REGISTRY_VETO_RETRY_MS}`);
+      diagnostics.warn("src/actors/registry-store.ts", `[pi-fabric] actor registry update vetoed: operation=${label}; validations=${[...refusals].join(",") || "deadline"}; budgetMs=${ACTOR_REGISTRY_VETO_RETRY_MS}`);
       throw new ActorRegistryUpdateVetoedError([...refusals].at(-1) ?? "deadline");
     };
     const live = (): void => { if (this.#now() >= retryUntil) expire(); };

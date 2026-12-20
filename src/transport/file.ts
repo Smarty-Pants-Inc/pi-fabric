@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { diagnostics } from "../core/diagnostics.js";
 import type { MeshEvent, MeshPublishInput } from "../mesh/event-log.js";
 import type { MeshStore } from "../mesh/store.js";
 import type { PlacementTerminalRecord } from "../placement/terminal.js";
@@ -350,7 +351,7 @@ export class FileTransport implements FabricTransport {
                   }
                 },
                 term: async reason => {
-                  if (!stopped() && !settled) console.warn(`[pi-fabric] file control delivery terminated: ${reason}`);
+                  if (!stopped() && !settled) diagnostics.warn("src/transport/file.ts", `[pi-fabric] file control delivery terminated: ${reason}`);
                   await acknowledge();
                 },
               };

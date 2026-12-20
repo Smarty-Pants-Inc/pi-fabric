@@ -256,7 +256,7 @@ const appendStartRecord = async (meshRoot: string, record: Record<string, unknow
     await writeDecision(path.join(meshRoot, "router"), `${JSON.stringify(record)}\n`);
   } catch {
     // A read-only/full mesh must not change or fail a spawn.
-    console.warn("[pi-fabric] spawn router decision log unavailable");
+    diagnostics.warn("src/agents/spawn-router.ts", "[pi-fabric] spawn router decision log unavailable");
   }
 };
 
@@ -476,7 +476,7 @@ export const routeAgentCreation = async (options: {
   try {
     await issueAdmission(decisionId, admission, options.kind,
       admissionRequest && { ...admissionRequest, ...selected }, admissionCwd);
-  } catch { console.warn("[pi-fabric] spawn router admission unavailable"); }
+  } catch { diagnostics.warn("src/agents/spawn-router.ts", "[pi-fabric] spawn router admission unavailable"); }
   const decision = {
     ts: new Date().toISOString(), decisionId, kind: "decision", spawnKind: request.kind, mode, commandDigest,
     decision: options.explicit ? "explicit" : selected ? "enforce" : "default",

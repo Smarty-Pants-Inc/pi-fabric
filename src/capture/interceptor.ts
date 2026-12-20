@@ -8,6 +8,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_FABRIC_CONFIG, type FabricToolCaptureConfig } from "../config.js";
+import { diagnostics } from "../core/diagnostics.js";
 import { CapturedToolCatalog } from "./catalog.js";
 
 type ToolCaptureListener = (tools: RegisteredTool[], runner: ExtensionRunner) => RegisteredTool[];
@@ -86,7 +87,7 @@ const isExtensionRunnerConstructor = (value: unknown): value is ExtensionRunnerC
 const logImportFailure = (file: string, error: unknown): void => {
   // Reading the stack releases V8 CallSiteInfo receivers before the cached Error outlives this Main.
   const diagnostic = error instanceof Error ? error.stack ?? error.message : String(error);
-  console.warn(`[pi-fabric] skipped runner import ${file}: ${diagnostic}`);
+  diagnostics.warn("src/capture/interceptor.ts", `[pi-fabric] skipped runner import ${file}: ${diagnostic}`);
 };
 export const bundleExtensionRunnerConstructors = async (
   bundleDir: string,

@@ -13,7 +13,9 @@ let driver: string;
 
 const DRIVER = `
 import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/fixture-mode.ts"))};
-import { configureFabricDiagnostics, diagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { configureFabricDiagnostics, diagnostics, flushFabricDiagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { MeshStore } from ${JSON.stringify(path.resolve("src/mesh/store.ts"))};
+import { ParticipantDirectory } from ${JSON.stringify(path.resolve("src/topology/participant-directory.ts"))};
 const [mode, fakeCli] = process.argv.slice(2);
 if (fakeCli) process.argv[1] = fakeCli;
 if (mode === "fixture") {
@@ -35,6 +37,23 @@ if (mode === "fixture") {
   configureFabricDiagnostics("principal-session");
   setDiagnosticsTerminalOwned(mode === "tui-warning");
   diagnostics.warn("src/topology/bridge-alarms.ts", "TUI-MARKER fabric.alarm.mesh-outage");
+} else if (mode === "tui-lease-late") {
+  configureFabricDiagnostics("principal-session");
+  setDiagnosticsTerminalOwned(true);
+  const identity = { id: "session:late", name: "late", kind: "main" };
+  const directory = new ParticipantDirectory(new MeshStore(process.cwd(), 65536, 1000), {
+    enabled: true, identity, hostId: identity.id, rootId: identity.id,
+    heartbeatMs: 100, leaseMs: 200, reapDeadHosts: false, random: () => 0.5,
+  });
+  directory.registerSource(() => [{ format: 1, id: identity.id, kind: "root", rootId: identity.id,
+    ownerHostId: identity.id, ownerIdentityId: identity.id, name: "late", status: "running", runner: "pi",
+    transport: "host", capabilities: ["followUp"], controlProtocol: "v1", startedAt: 1, updatedAt: 1 }]);
+  await directory.start();
+  // Block the event loop past the lease so the real heartbeat timer fires late.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450);
+  await new Promise(resolve => setImmediate(resolve));
+  await directory.close();
+  await flushFabricDiagnostics();
 }
 `;
 
@@ -113,6 +132,16 @@ describe("principal diagnostics across process.exit", () => {
     expect(result.stderr).not.toContain("TUI-MARKER");
     expect(records(result.file)).toEqual([{ at: expect.any(String), level: "warning",
       source: "src/topology/bridge-alarms.ts", message: "TUI-MARKER fabric.alarm.mesh-outage" }]);
+  });
+
+  it("a TUI Main's host lease late warning goes to the private log, never onto the terminal", () => {
+    const result = run("tui-lease-late", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("host lease renewal");
+    expect(result.stderr).toBe("");
+    expect(records(result.file)).toContainEqual({ at: expect.any(String), level: "warning",
+      source: "src/topology/participant-directory.ts",
+      message: expect.stringMatching(/^\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)$/) });
   });
 
   it("counterexample: a headless non-principal Main keeps its warning on stderr for its journal", () => {

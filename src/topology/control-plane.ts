@@ -1763,7 +1763,9 @@ export class FabricControlPlane {
         if (event.topic === ACK_TOPIC && event.from.id === this.identity.id) acknowledgements.push(event);
         if (event.topic === CONTROL_TOPIC && event.to === this.options.hostId) commands.set(event.sequence, event);
       }
-      if (allResolved() || tail.events.length < 100 || tail.nextOffset === offset) break;
+      // A short page is not EOF: a page also stops at its byte bound. Follow an advancing cursor while
+      // evidence is unresolved; the event bound above still caps the scan.
+      if (allResolved() || tail.nextOffset === offset) break;
       offset = tail.nextOffset;
     }
     for (const record of required) {

@@ -370,6 +370,9 @@ export class ResidentHost {
   #wakeRecoveryPending: Promise<void> | undefined;
   #wakeRecoveryIgnored = 0;
   #wakeCapacityWarned = false;
+  // Deduplicate repeated idle-check warnings until the saved state or watcher failure changes.
+  #wakeConfigMismatchState: string | undefined;
+  #wakeWatchDisabledWarning: string | undefined;
   #wakeWatchSupported: boolean | undefined;
   #activeActor = { at: Number.NEGATIVE_INFINITY, active: true };
   // Accepted policy overlay of config.json, keyed by file identity (smarty-dev#6729).
@@ -1954,6 +1957,7 @@ export class ResidentHost {
       this.#wakeWatchSupported = true;
       this.#wakeWatchReprobeUsed = false;
       this.#wakeWatchNeedsReprobe = false;
+      this.#wakeWatchDisabledWarning = undefined;
       return true;
     } catch (error) {
       if (this.#closed) return false; // host close retired its pending native proof
@@ -1968,7 +1972,11 @@ export class ResidentHost {
         return false;
       }
       this.#wakeWatchSupported = false;
-      diagnostics.warn("src/residency/host.ts", `[pi-fabric] resident dormancy disabled for ${this.config.residencyRoot}: ${String(error)}`);
+      const disabled = String(error);
+      if (this.#wakeWatchDisabledWarning !== disabled) {
+        this.#wakeWatchDisabledWarning = disabled;
+        diagnostics.warn("src/residency/host.ts", `[pi-fabric] resident dormancy disabled for ${this.config.residencyRoot}: ${disabled}`);
+      }
       return false;
     }
   }
@@ -1976,8 +1984,17 @@ export class ResidentHost {
   /** Dormancy may release the owner only when delivery can relaunch this exact generation. */
   #hasWakeConfig(): boolean {
     const saved = readWakeJson<ResidentHostConfig>(path.join(this.config.residencyRoot, "config.json"));
-    if (residentWakeConfigMatches(saved, this.config)) return true;
-    diagnostics.warn("src/residency/host.ts", `[pi-fabric] resident dormancy disabled: restart config differs or is unreadable for ${this.config.residencyRoot}`);
+    if (residentWakeConfigMatches(saved, this.config)) {
+      this.#wakeConfigMismatchState = undefined;
+      return true;
+    }
+    const state = saved === undefined
+      ? "unreadable"
+      : createHash("sha256").update(canonicalResidentWakeConfig(saved)).digest("hex");
+    if (this.#wakeConfigMismatchState !== state) {
+      this.#wakeConfigMismatchState = state;
+      diagnostics.warn("src/residency/host.ts", `[pi-fabric] resident dormancy disabled: restart config differs or is unreadable for ${this.config.residencyRoot}`);
+    }
     return false;
   }
 

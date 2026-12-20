@@ -19,7 +19,6 @@ import {
   readFabricPrewalkRequestV1,
   type FabricPrewalkRequestResultV1,
 } from "../protocol.js";
-import { awaitPeerSettle, buildPeerCards } from "../topology/peer-settle.js";
 
 export interface FabricCommandDeps {
   state: FabricState;
@@ -172,6 +171,7 @@ export function registerFabricCommand(pi: ExtensionAPI, deps: FabricCommandDeps)
           request.respond({ ok: false, error: stalled.message });
           return;
         }
+        const { buildPeerCards } = await import("../topology/peer-settle.js");
         request.respond({ ok: true, cards: buildPeerCards(state.peerInfos()) });
       } catch (error) {
         request.respond({
@@ -191,6 +191,7 @@ export function registerFabricCommand(pi: ExtensionAPI, deps: FabricCommandDeps)
           request.respond({ ok: false, error: "Fabric mesh is disabled; peers cannot be observed" });
           return;
         }
+        const { awaitPeerSettle } = await import("../topology/peer-settle.js");
         request.respond(await awaitPeerSettle({
           poll: () => state.peerInfos(),
           stalled: () => state.writeStalled?.(),

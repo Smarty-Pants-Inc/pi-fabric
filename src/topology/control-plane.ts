@@ -1724,7 +1724,37 @@ export class FabricControlPlane {
   #readFileReleaseAcknowledgements(localOutcomes: readonly { value: unknown }[]): MeshEvent[] {
     const acknowledgements: MeshEvent[] = [];
     const commands = new Map<number, MeshEvent>();
-    let offset = 0, read = 0;
+    const required: FabricControlSeenRecord[] = [];
+    let oldestSequence = Infinity;
+    for (const entry of localOutcomes) {
+      const record = controlSeenRecord(entry.value);
+      if (!record?.acceptance) throw new Error("Control disk readback has a claim without a confirmed outcome");
+      if (record.sequence === undefined || !Number.isSafeInteger(record.sequence) || record.sequence < 1) {
+        throw new Error("Control outcome input disk readback is unavailable; retain A");
+      }
+      required.push(record);
+      oldestSequence = Math.min(oldestSequence, record.sequence);
+    }
+    if (required.length === 0) return acknowledgements;
+    const start = typeof this.mesh.cursorAfterSequence === "function"
+      ? this.mesh.cursorAfterSequence(oldestSequence - 1, 10_000)
+      : 0;
+    if (start === undefined) throw new Error("Control ACK disk readback exceeds bounded receipt scan; retain A");
+    const commandFor = (record: FabricControlSeenRecord): FabricControlCommand | undefined => {
+      const input = commands.get(record.sequence!);
+      const command = input && commandFromEvent(input);
+      return command && command.commandId === record.commandId && command.targetId === record.targetId ? command : undefined;
+    };
+    const acknowledgementFor = (record: FabricControlSeenRecord, command: FabricControlCommand): MeshEvent | undefined =>
+      acknowledgements.find(event => event.to === command.replyTo && isObject(event.data) && event.data.commandId === record.commandId &&
+        event.data.targetId === record.targetId && event.data.ownerIncarnation === record.ownerIncarnation && event.data.accepted === record.acceptance!.accepted &&
+        ["result", "error", "messageId", "notRun"].every(key =>
+          JSON.stringify((event.data as Record<string, unknown>)[key]) === JSON.stringify((record.acceptance as unknown as Record<string, unknown>)[key])));
+    const allResolved = (): boolean => required.every(record => {
+      const command = commandFor(record);
+      return !!command && !!acknowledgementFor(record, command);
+    });
+    let offset = start, read = 0;
     for (;;) {
       const tail = this.mesh.tail(offset, 100);
       read += tail.events.length;
@@ -1733,23 +1763,15 @@ export class FabricControlPlane {
         if (event.topic === ACK_TOPIC && event.from.id === this.identity.id) acknowledgements.push(event);
         if (event.topic === CONTROL_TOPIC && event.to === this.options.hostId) commands.set(event.sequence, event);
       }
-      if (tail.events.length < 100 || tail.nextOffset === offset) break;
+      // A short page is not EOF: a page also stops at its byte bound. Follow an advancing cursor while
+      // evidence is unresolved; the event bound above still caps the scan.
+      if (allResolved() || tail.nextOffset === offset) break;
       offset = tail.nextOffset;
     }
-    for (const entry of localOutcomes) {
-      const record = controlSeenRecord(entry.value);
-      if (!record?.acceptance) throw new Error("Control disk readback has a claim without a confirmed outcome");
-      const acceptance = record.acceptance;
-      const input = record.sequence === undefined ? undefined : commands.get(record.sequence);
-      const command = input && commandFromEvent(input);
-      if (!command || command.commandId !== record.commandId || command.targetId !== record.targetId) {
-        throw new Error("Control outcome input disk readback is unavailable; retain A");
-      }
-      const ack = acknowledgements.find(event => event.to === command.replyTo && isObject(event.data) && event.data.commandId === record.commandId &&
-        event.data.targetId === record.targetId && event.data.ownerIncarnation === record.ownerIncarnation && event.data.accepted === acceptance.accepted &&
-        ["result", "error", "messageId", "notRun"].every(key =>
-          JSON.stringify((event.data as Record<string, unknown>)[key]) === JSON.stringify((acceptance as unknown as Record<string, unknown>)[key])));
-      if (!ack) throw new Error("Control outcome ACK disk readback is unavailable; retain A");
+    for (const record of required) {
+      const command = commandFor(record);
+      if (!command) throw new Error("Control outcome input disk readback is unavailable; retain A");
+      if (!acknowledgementFor(record, command)) throw new Error("Control outcome ACK disk readback is unavailable; retain A");
     }
     return acknowledgements;
   }

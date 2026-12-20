@@ -177,6 +177,59 @@ describe.skipIf(process.platform !== "linux")("explicit graceful resident drain 
     } finally { await f.close(); }
   });
 
+  it("exits an idle resident after a confirmed control command with more than 10,000 unrelated retained events", async () => {
+    const retainedEvents = 10_001;
+    const f = await fixture(retainedEvents);
+    try {
+      expect(f.mesh.lastEventSequence()).toBe(retainedEvents);
+      expect(f.mesh.read({ topic: "fabric.control.command" })).toEqual([]);
+      expect(f.mesh.read({ topic: "fabric.control.ack" })).toEqual([]);
+      f.host.actors.pauseForRelease();
+      const actor = await f.host.actors.create({ name: "drain-history-target", instructions: "Never execute in this fixture",
+        residency: "durable", delivery: "mailbox", tools: [] });
+      const confirmed = await f.host.control.request(f.host.hostId, actor.id, "followUp", { message: "recorded before drain" }, f.host.hostId);
+      expect(confirmed).toMatchObject({ acknowledged: true });
+      const recent = f.mesh.read({ limit: 500 });
+      expect(recent.filter(event => event.topic === "fabric.control.command")).toHaveLength(1);
+      expect(recent.filter(event => event.topic === "fabric.control.ack")).toHaveLength(1);
+
+      const client = new ResidentActorClient(f.config.meshRoot, f.config.rootId, 2_000);
+      const response = await client.releaseDrain({ ...f.intent, exit: true });
+      expect(response).toMatchObject({ ok: true, drain: { phase: "held" } });
+      const receipt = await f.terminal(response.drain!);
+      expect(receipt.code, receipt.reason).toBe("DRAIN_EXITED");
+      expect(receipt).toMatchObject({ outcome: "exited", admissionHeld: true, checkpointReadback: true });
+      const state = (receipt.checkpoint as { control: { state: { localOutcomes: unknown[]; acknowledgements: unknown[] } } }).control.state;
+      expect(state.localOutcomes).toHaveLength(1);
+      expect(state.acknowledgements).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+
+  it("reads release evidence past byte-limited short pages between two confirmed commands", async () => {
+    const f = await fixture(60);
+    try {
+      f.host.actors.pauseForRelease();
+      const actor = await f.host.actors.create({ name: "drain-short-pages", instructions: "Never execute in this fixture",
+        residency: "durable", delivery: "mailbox", tools: [] });
+      const request = (message: string) => f.host.control.request(f.host.hostId, actor.id, "followUp", { message }, f.host.hostId);
+      expect(await request("first recorded before drain")).toMatchObject({ acknowledged: true });
+      // About 4.8 MiB of unrelated events between the two pairs: read from the first command, a 4 MiB page
+      // ends after fewer than 100 events, well before the second command and its ACK.
+      const from = f.intent.caller.identity;
+      for (let i = 0; i < 70; i++) await f.mesh.publish({ topic: "test.unrelated", from, data: { pad: "x".repeat(70 * 1024) } });
+      expect(await request("second recorded before drain")).toMatchObject({ acknowledged: true });
+
+      const client = new ResidentActorClient(f.config.meshRoot, f.config.rootId, 2_000);
+      const response = await client.releaseDrain({ ...f.intent, exit: true });
+      expect(response).toMatchObject({ ok: true, drain: { phase: "held" } });
+      const receipt = await f.terminal(response.drain!);
+      expect(receipt.code, receipt.reason).toBe("DRAIN_EXITED");
+      const state = (receipt.checkpoint as { control: { state: { localOutcomes: unknown[]; acknowledgements: unknown[] } } }).control.state;
+      expect(state.localOutcomes).toHaveLength(2);
+      expect(state.acknowledgements).toHaveLength(2);
+    } finally { await f.close(); }
+  });
+
   it.each([
     ["missing command", "Control outcome input disk readback is unavailable; retain A"],
     ["missing ACK", "Control outcome ACK disk readback is unavailable; retain A"],

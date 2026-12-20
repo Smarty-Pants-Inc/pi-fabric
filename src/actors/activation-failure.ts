@@ -78,7 +78,8 @@ const PROVIDER_TRANSIENT: readonly (readonly [why: string, pattern: RegExp])[] =
   ["model stream disconnect",
     /premature(?:ly)? clos(?:e|ed)|stream[^\n]{0,80}(?:disconnect|clos(?:e|ed)|ended before|ended without|interrupted)|\bstream(?:ing)?[ _-]?error\b|other side closed|socket hang up|socket connection was closed|websocket (?:error|closed)|http2 request did not get a response|(?:^|[:·]\s*)terminated\b/im],
   ["network failure",
-    /fetch failed|network[ _]?error|connection (?:reset|closed|lost|error|refused)|\bECONNRESET\b|\bECONNREFUSED\b|\bEPIPE\b|\bENETUNREACH\b|\bEHOSTUNREACH\b|\bENOTFOUND\b|\bEAI_AGAIN\b|getaddrinfo/i],
+    // "network or server error": pi-ai's label for a retryable failure with no HTTP status (formatProviderError).
+    /fetch failed|network[ _]?error|network or server error|connection (?:reset|closed|lost|error|refused)|\bECONNRESET\b|\bECONNREFUSED\b|\bEPIPE\b|\bENETUNREACH\b|\bEHOSTUNREACH\b|\bENOTFOUND\b|\bEAI_AGAIN\b|getaddrinfo/i],
   ["timeout", TIMEOUT],
 ];
 

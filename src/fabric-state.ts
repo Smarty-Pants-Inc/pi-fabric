@@ -102,7 +102,8 @@ export class FabricState {
   #kernelReloadRequired = false;
   #placementProbeLine: string | undefined;
 
-  #roleGrant: ParticipantRoleGrant | undefined;
+  // One instance for the session: bootstrap binds the launch grant into it, and the runtime must share it.
+  #roleGrant: Promise<ParticipantRoleGrant> | undefined;
   #cwd: string | undefined;
   #generation = 0;
   #everActivated = false;
@@ -249,8 +250,8 @@ export class FabricState {
     this.#cwd = context.cwd;
     // Bind at session_start, not first tool use: an idle /new must not consume the launch grant.
     if (!this.#managedHost) {
-      this.#roleGrant ??= await loadParticipantRoleGrant();
-      this.#roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
+      const roleGrant = await (this.#roleGrant ??= loadParticipantRoleGrant());
+      roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
     }
     // A failed config load must not leak the previous session's configuration
     // into this one: clear before the read so bootstrapped stays false and
@@ -755,7 +756,7 @@ export class FabricState {
 
   async #createRuntime(): Promise<FabricRuntimeState> {
     const module = await (this.#options.runtimeLoader?.() ?? import("./fabric-runtime-state.js"));
-    const roleGrant = this.#roleGrant ??= await loadParticipantRoleGrant();
+    const roleGrant = await (this.#roleGrant ??= loadParticipantRoleGrant());
     return new module.FabricRuntimeState(
       this.pi,
       this.capturedTools,

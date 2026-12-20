@@ -10,6 +10,7 @@ export {
   logDiagnostic,
   flushFabricDiagnostics,
   diagnostics,
+  diagnosticsReachStderr,
   notifyDiagnostic,
   notifyPrincipalDiagnosticOnce,
   resetPrincipalDiagnosticTurn,

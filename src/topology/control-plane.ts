@@ -1820,7 +1820,7 @@ export class FabricControlPlane {
       // Close must let Main finish teardown. This is not a release receipt or an ACK retry:
       // keep the durable result and failure flag, without logging private acceptance/message bodies.
       try {
-        diagnostics.warn("src/topology/control-plane.ts", `[pi-fabric] Control close has unsettled acknowledgement obligations: ${obligations.join("; ")}. ` +
+        diagnostics.consoleWarn("src/topology/control-plane.ts", `[pi-fabric] Control close has unsettled acknowledgement obligations: ${obligations.join("; ")}. ` +
           "Saved outcomes were committed; close does not discard them. Next start can re-publish retained commands' saved outcomes without repeating handlers. Checkpoint/release remains refused.");
       } catch { /* A diagnostic sink must not interrupt runtime teardown. */ }
     }
@@ -2688,7 +2688,7 @@ export class FabricControlPlane {
         Object.keys(data).length !== fields.length || fields.some(field => !Object.hasOwn(data, field)) ||
         data.version !== 1 || data.accepted !== false || data.errorCode !== RELAY_DESTINATION_UNAVAILABLE ||
         data.error !== "Relay destination unavailable" || data.retryable !== true) {
-      try { diagnostics.warn("src/topology/control-plane.ts", "[pi-fabric] Dropped invalid or unauthorized NATS operator relay refusal"); } catch {}
+      try { diagnostics.consoleWarn("src/topology/control-plane.ts", "[pi-fabric] Dropped invalid or unauthorized NATS operator relay refusal"); } catch {}
       return;
     }
     this.#clearPending(data.commandId as string);

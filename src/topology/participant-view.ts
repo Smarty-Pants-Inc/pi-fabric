@@ -430,7 +430,7 @@ export class KvParticipantDirectory implements ParticipantView {
       this.#failedWatches.set(bucket, failureCode);
       if (!alreadyReported && failureCode !== "FABRIC_TRANSPORT_UNAVAILABLE") {
         try {
-          diagnostics.warn("src/topology/participant-view.ts", `[fabric:participants:kv-watch] ${JSON.stringify({ outcome: "failed", code: failureCode, bucket, attempt })}`);
+          diagnostics.consoleWarn("src/topology/participant-view.ts", `[fabric:participants:kv-watch] ${JSON.stringify({ outcome: "failed", code: failureCode, bucket, attempt })}`);
         } catch { /* diagnostic only */ }
       }
       // A connected broker need never reconnect. Retry even a failed/ended watch,

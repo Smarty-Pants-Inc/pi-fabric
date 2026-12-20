@@ -11,7 +11,7 @@ export const bashProcessEnvironment = (environment: NodeJS.ProcessEnv = process.
     ? { PI_FABRIC_LANDLOCK_WRITES: environment.PI_FABRIC_LANDLOCK_WRITES } : {}),
 });
 import { retryDelayMs } from "./retry-backoff.js";
-import { diagnostics } from "./diagnostics.js";
+import { diagnostics, diagnosticsReachStderr } from "./diagnostics.js";
 import { randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import fs from "node:fs";
@@ -908,10 +908,12 @@ let journalMirrorFailures = 0;
 export const meshJournalMirrorFailures = (): number => journalMirrorFailures;
 
 /** Pane stderr is not necessarily journal-backed (smarty-dev#9657). Only probe at alarm time. */
-const mirrorMeshJournalLine = (line: string): void => {
+const mirrorMeshJournalLine = (line: string, stderrCarried: boolean): void => {
   if (process.platform !== "linux" || journalToolUnavailable) return;
   const stream = process.env.JOURNAL_STREAM;
-  if (stream && /^\d+:\d+$/.test(stream)) {
+  // Journal-backed stderr already holds the line only if it was written there: a diverted diagnostic
+  // (a TUI-owned terminal or a principal) needs the independent copy, without writing to the pane.
+  if (stderrCarried && stream && /^\d+:\d+$/.test(stream)) {
     try {
       const stat = fs.fstatSync(2, { bigint: true });
       if (stream === `${stat.dev}:${stat.ino}`) return;
@@ -941,7 +943,7 @@ export const emitMeshJournalAlarm = (alarm: Parameters<typeof meshJournalAlarmLi
   diagnostic = meshDiagnostic): void => {
   const line = meshJournalAlarmLine(alarm);
   diagnostic(line);
-  mirrorMeshJournalLine(line);
+  mirrorMeshJournalLine(line, diagnostic !== meshDiagnostic || diagnosticsReachStderr());
 };
 
 /** A log-safe description of a deferred write (pi-fabric#893 round 3). Only a typed WAL-cap refusal selects the

@@ -87,7 +87,7 @@ const isExtensionRunnerConstructor = (value: unknown): value is ExtensionRunnerC
 const logImportFailure = (file: string, error: unknown): void => {
   // Reading the stack releases V8 CallSiteInfo receivers before the cached Error outlives this Main.
   const diagnostic = error instanceof Error ? error.stack ?? error.message : String(error);
-  diagnostics.warn("src/capture/interceptor.ts", `[pi-fabric] skipped runner import ${file}: ${diagnostic}`);
+  diagnostics.consoleWarn("src/capture/interceptor.ts", `[pi-fabric] skipped runner import ${file}: ${diagnostic}`);
 };
 export const bundleExtensionRunnerConstructors = async (
   bundleDir: string,

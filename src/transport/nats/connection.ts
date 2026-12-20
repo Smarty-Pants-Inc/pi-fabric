@@ -327,7 +327,7 @@ const verifyIdentity = async (nc: NatsConnection, timeoutMs: number, auth: Retur
   if (!current && !legacy) throw new NatsAuthorizationError(MISMATCH);
   if (!current && !warnedLegacyPermissions) {
     warnedLegacyPermissions = true;
-    diagnostics.warn("src/transport/nats/connection.ts", NATS_KV_FLOW_CONTROL_WARNING);
+    diagnostics.consoleWarn("src/transport/nats/connection.ts", NATS_KV_FLOW_CONTROL_WARNING);
   }
   return value;
 };

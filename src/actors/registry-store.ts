@@ -330,7 +330,7 @@ export class ActorRegistryStore {
     // Once per failed update episode, at the throw site, not once per retry. Fixed labels
     // explain the validation without logging registry contents, credentials or actor prose.
     const expire = (): never => {
-      diagnostics.warn("src/actors/registry-store.ts", `[pi-fabric] actor registry update vetoed: operation=${label}; validations=${[...refusals].join(",") || "deadline"}; budgetMs=${ACTOR_REGISTRY_VETO_RETRY_MS}`);
+      diagnostics.consoleWarn("src/actors/registry-store.ts", `[pi-fabric] actor registry update vetoed: operation=${label}; validations=${[...refusals].join(",") || "deadline"}; budgetMs=${ACTOR_REGISTRY_VETO_RETRY_MS}`);
       throw new ActorRegistryUpdateVetoedError([...refusals].at(-1) ?? "deadline");
     };
     const live = (): void => { if (this.#now() >= retryUntil) expire(); };

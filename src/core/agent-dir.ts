@@ -213,8 +213,18 @@ const log = (level: "warning" | "error", source: string, args: unknown[]): void 
   try { enqueue(level, source, format(...args)); } catch {}
 };
 
+/** Whether a diagnostics.warn/error line is written to this process's stderr (not diverted to the private log). */
+export const diagnosticsReachStderr = (): boolean => !divertDiagnostics();
+
 export const diagnostics = {
   warn: (source: string, ...args: unknown[]): void => log("warning", source, args),
+  /** A warning that used to be a direct console.warn. It keeps that stderr destination (a headless resident's
+   * captured child log, a journal-backed stderr, a CI log) and is diverted only while an interactive TUI owns
+   * the terminal, where a raw write would land outside the frame and never be repainted. */
+  consoleWarn: (source: string, ...args: unknown[]): void => {
+    if (!terminalOwnedByUi) { console.warn(...args); return; }
+    try { enqueue("warning", source, format(...args)); } catch {}
+  },
   error: (source: string, ...args: unknown[]): void => log("error", source, args),
   stderr: (source: string, text: string): void => {
     if (divertDiagnostics()) log("warning", source, [text]);

@@ -815,7 +815,7 @@ class NatsTransportImpl implements FabricTransport {
     let attempt = 0;
     let recoveryCode = "FABRIC_NATS_INBOX_ENDED";
     const diagnostic = (code: string, outcome: string): void => {
-      try { diagnostics.warn("src/transport/nats/inbox.ts", `[pi-fabric] NATS inbox code=${code} host=${JSON.stringify(this.self.hostId)} durable=${JSON.stringify(consumerPolicy.durable)} stream=${JSON.stringify(this.#stream)} attempt=${attempt} outcome=${outcome}`); } catch {}
+      try { diagnostics.consoleWarn("src/transport/nats/inbox.ts", `[pi-fabric] NATS inbox code=${code} host=${JSON.stringify(this.self.hostId)} durable=${JSON.stringify(consumerPolicy.durable)} stream=${JSON.stringify(this.#stream)} attempt=${attempt} outcome=${outcome}`); } catch {}
     };
     try {
       while (!lifetime.aborted) {

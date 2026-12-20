@@ -245,7 +245,7 @@ export class NatsLocalProjection {
       } catch (error) {
         if (this.#closed) return;
         const code = object(error) ? error.code : undefined;
-        diagnostics.warn("src/topology/nats-local-projection.ts", `[fabric:nats:local-projection] ${JSON.stringify({
+        diagnostics.consoleWarn("src/topology/nats-local-projection.ts", `[fabric:nats:local-projection] ${JSON.stringify({
           outcome: this.#initialReadyResolved ? "retry" : "failed", bucket,
           code: typeof code === "string" || typeof code === "number" ? code : "UNKNOWN",
           message: error instanceof Error ? error.message : String(error),

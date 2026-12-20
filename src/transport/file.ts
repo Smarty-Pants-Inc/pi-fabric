@@ -351,7 +351,7 @@ export class FileTransport implements FabricTransport {
                   }
                 },
                 term: async reason => {
-                  if (!stopped() && !settled) diagnostics.warn("src/transport/file.ts", `[pi-fabric] file control delivery terminated: ${reason}`);
+                  if (!stopped() && !settled) diagnostics.consoleWarn("src/transport/file.ts", `[pi-fabric] file control delivery terminated: ${reason}`);
                   await acknowledge();
                 },
               };

@@ -266,7 +266,7 @@ export class NatsKvStore implements TransportKv {
     let retryDelay = 0;
     let retryCode = "";
     const diagnostic = (outcome: string, code = retryCode): void => {
-      diagnostics.warn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome, code, bucket: this.#policy.bucket, attempt: retryAttempt })}`);
+      diagnostics.consoleWarn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome, code, bucket: this.#policy.bucket, attempt: retryAttempt })}`);
     };
     const stop = (): void => { releaseReconnect?.(); wakeRetry?.(); endEpoch?.(); };
     const pauseUntilReconnect = (): void => {
@@ -388,7 +388,7 @@ export class NatsKvStore implements TransportKv {
               if (signal.aborted || closed) return;
               if (!WATCH_STORAGE_FALLBACK_WARNED.has(this.#policy.bucket)) {
                 WATCH_STORAGE_FALLBACK_WARNED.add(this.#policy.bucket);
-                diagnostics.warn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome: "file-storage-fallback",
+                diagnostics.consoleWarn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome: "file-storage-fallback",
                   code: `JS_API_${error.apiError().err_code}`, bucket: this.#policy.bucket })}`);
               }
               const fileOptions = { ...options, mem_storage: false };

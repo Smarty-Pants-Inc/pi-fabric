@@ -16,6 +16,9 @@ import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/
 import { configureFabricDiagnostics, diagnostics, flushFabricDiagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
 import { MeshStore } from ${JSON.stringify(path.resolve("src/mesh/store.ts"))};
 import { ParticipantDirectory } from ${JSON.stringify(path.resolve("src/topology/participant-directory.ts"))};
+import childProcess from "node:child_process";
+import fsSync from "node:fs";
+import { emitMeshJournalAlarm } from ${JSON.stringify(path.resolve("src/core/atomic-write.ts"))};
 const [mode, fakeCli] = process.argv.slice(2);
 if (fakeCli) process.argv[1] = fakeCli;
 if (mode === "fixture") {
@@ -37,9 +40,20 @@ if (mode === "fixture") {
   configureFabricDiagnostics("principal-session");
   setDiagnosticsTerminalOwned(mode === "tui-warning");
   diagnostics.warn("src/topology/bridge-alarms.ts", "TUI-MARKER fabric.alarm.mesh-outage");
-} else if (mode === "tui-lease-late") {
+} else if (mode === "tui-journal-alarm" || mode === "headless-journal-alarm") {
+  // stderr IS the journal (JOURNAL_STREAM names fd 2). Record, never run, the independent journal writer.
+  const stat = fsSync.fstatSync(2, { bigint: true });
+  process.env.JOURNAL_STREAM = stat.dev + ":" + stat.ino;
+  const mirrored = [];
+  childProcess.execFile = (file, args) => { mirrored.push([file, ...args].join(" ")); return { unref() {}, stdin: { on() {}, end() {} } }; };
   configureFabricDiagnostics("principal-session");
-  setDiagnosticsTerminalOwned(true);
+  setDiagnosticsTerminalOwned(mode === "tui-journal-alarm");
+  emitMeshJournalAlarm({ label: "mesh bridge test", state: "outage", sinceMs: 1, durationMs: 5, reason: "JOURNAL-MARKER" });
+  await flushFabricDiagnostics();
+  process.stdout.write("MIRRORED " + JSON.stringify(mirrored) + "\\n");
+} else if (mode === "tui-lease-late" || mode === "resident-lease-late") {
+  // A headless resident host never binds a diagnostics session and owns no terminal.
+  if (mode === "tui-lease-late") { configureFabricDiagnostics("principal-session"); setDiagnosticsTerminalOwned(true); }
   const identity = { id: "session:late", name: "late", kind: "main" };
   const directory = new ParticipantDirectory(new MeshStore(process.cwd(), 65536, 1000), {
     enabled: true, identity, hostId: identity.id, rootId: identity.id,
@@ -142,6 +156,29 @@ describe("principal diagnostics across process.exit", () => {
     expect(records(result.file)).toContainEqual({ at: expect.any(String), level: "warning",
       source: "src/topology/participant-directory.ts",
       message: expect.stringMatching(/^\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)$/) });
+  });
+
+  it("a principal's headless resident keeps the host lease late warning on its captured stderr", () => {
+    const result = run("resident-lease-late");
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)/);
+    expect(fs.existsSync(result.file)).toBe(false);
+  });
+
+  it("a TUI Main with journal-backed stderr still sends the mesh alarm to the journal, off the pane", () => {
+    const result = run("tui-journal-alarm", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("JOURNAL-MARKER");
+    expect(result.stdout).toContain("/usr/bin/systemd-cat --identifier");
+    expect(records(result.file)).toContainEqual(expect.objectContaining({ level: "warning",
+      message: expect.stringContaining("JOURNAL-MARKER") }));
+  });
+
+  it("counterexample: a headless Main's journal-backed stderr carries the alarm once, with no second copy", () => {
+    const result = run("headless-journal-alarm", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("JOURNAL-MARKER");
+    expect(result.stdout).toContain("MIRRORED []");
   });
 
   it("counterexample: a headless non-principal Main keeps its warning on stderr for its journal", () => {

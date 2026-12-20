@@ -1259,7 +1259,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
       // A trailing five-minute window, pruned also when serializing a lease after silence.
       this.#renewalLateness = this.#renewalLateness.filter(sample => ranAt - sample.at <= ParticipantDirectory.#renewalLatenessWindowMs);
       this.#renewalLateness.push({ at: ranAt, lateMs: this.#renewalLateMs });
-      if (this.#renewalLateMs > this.#leaseMs) console.warn(
+      if (this.#renewalLateMs > this.#leaseMs) diagnostics.consoleWarn("src/topology/participant-directory.ts",
         `[fabric] host lease renewal ${this.options.hostId} ran ${this.#renewalLateMs} ms late (TTL ${this.#leaseMs} ms)`,
       );
       // Arm before work so suspend/close during the tick can cancel its successor.

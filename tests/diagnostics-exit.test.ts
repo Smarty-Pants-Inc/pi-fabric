@@ -13,7 +13,13 @@ let driver: string;
 
 const DRIVER = `
 import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/fixture-mode.ts"))};
-import { configureFabricDiagnostics, diagnostics } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { configureFabricDiagnostics, diagnostics, flushFabricDiagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { MeshStore } from ${JSON.stringify(path.resolve("src/mesh/store.ts"))};
+import { ParticipantDirectory } from ${JSON.stringify(path.resolve("src/topology/participant-directory.ts"))};
+import { readHostLease } from ${JSON.stringify(path.resolve("src/topology/host-leases.ts"))};
+import childProcess from "node:child_process";
+import fsSync from "node:fs";
+import { emitMeshJournalAlarm } from ${JSON.stringify(path.resolve("src/core/atomic-write.ts"))};
 const [mode, fakeCli] = process.argv.slice(2);
 if (fakeCli) process.argv[1] = fakeCli;
 if (mode === "fixture") {
@@ -30,6 +36,44 @@ if (mode === "fixture") {
 } else if (mode === "warning") {
   configureFabricDiagnostics("principal-session");
   diagnostics.warn("src/nonfatal.ts", "NONFATAL-MARKER private warning");
+} else if (mode === "tui-warning" || mode === "headless-warning") {
+  // A non-principal Main: the session_start wiring marks the terminal as owned only in TUI mode.
+  configureFabricDiagnostics("principal-session");
+  setDiagnosticsTerminalOwned(mode === "tui-warning");
+  diagnostics.warn("src/topology/bridge-alarms.ts", "TUI-MARKER fabric.alarm.mesh-outage");
+} else if (mode === "tui-journal-alarm" || mode === "headless-journal-alarm") {
+  // stderr IS the journal (JOURNAL_STREAM names fd 2). Record, never run, the independent journal writer.
+  const stat = fsSync.fstatSync(2, { bigint: true });
+  process.env.JOURNAL_STREAM = stat.dev + ":" + stat.ino;
+  const mirrored = [];
+  childProcess.execFile = (file, args) => { mirrored.push([file, ...args].join(" ")); return { unref() {}, stdin: { on() {}, end() {} } }; };
+  configureFabricDiagnostics("principal-session");
+  setDiagnosticsTerminalOwned(mode === "tui-journal-alarm");
+  emitMeshJournalAlarm({ label: "mesh bridge test", state: "outage", sinceMs: 1, durationMs: 5, reason: "JOURNAL-MARKER" });
+  await flushFabricDiagnostics();
+  process.stdout.write("MIRRORED " + JSON.stringify(mirrored) + "\\n");
+} else if (mode === "tui-lease-late" || mode === "resident-lease-late") {
+  // A headless resident host never binds a diagnostics session and owns no terminal.
+  if (mode === "tui-lease-late") { configureFabricDiagnostics("principal-session"); setDiagnosticsTerminalOwned(true); }
+  const identity = { id: "session:late", name: "late", kind: "main" };
+  const directory = new ParticipantDirectory(new MeshStore(process.cwd(), 65536, 1000), {
+    enabled: true, identity, hostId: identity.id, rootId: identity.id,
+    heartbeatMs: 100, leaseMs: 200, reapDeadHosts: false, random: () => 0.5,
+  });
+  directory.registerSource(() => [{ format: 1, id: identity.id, kind: "root", rootId: identity.id,
+    ownerHostId: identity.id, ownerIdentityId: identity.id, name: "late", status: "running", runner: "pi",
+    transport: "host", capabilities: ["followUp"], controlProtocol: "v1", startedAt: 1, updatedAt: 1 }]);
+  await directory.start();
+  // Block the event loop past the lease so the real heartbeat timer fires late.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450);
+  // Close only after the late renewal is observable: its lease carries the lateness the warning reported.
+  const deadline = Date.now() + 10000;
+  while (!((readHostLease(process.cwd(), identity.id)?.renewalMaxLateMs ?? 0) > 200)) {
+    if (Date.now() > deadline) { process.stdout.write("NO-LATE-RENEWAL\\n"); process.exit(2); }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await directory.close();
+  await flushFabricDiagnostics();
 }
 `;
 
@@ -59,6 +103,11 @@ const run = (mode: string, extraEnv: Record<string, string> = {}, cli?: string) 
   const file = path.join(agentDir, "fabric", "diagnostics", "principal-session.jsonl");
   return { ...child, agentDir, file };
 };
+
+// The lease-late children delete their lease on close: they keep the harness's deletion guard (NODE_OPTIONS
+// --import), whose one install banner on stderr is not a diagnostic.
+const guarded = { NODE_OPTIONS: process.env.NODE_OPTIONS ?? "" };
+const withoutGuardBanner = (stderr: string) => stderr.replace(/^hosted-only \([^)\n]*\): push and let CI run it\n/m, "");
 
 const records = (file: string) => fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
 
@@ -100,6 +149,56 @@ describe("principal diagnostics across process.exit", () => {
     const last = records(result.file).at(-1);
     expect(last).toEqual({ at: expect.any(String), level: "error", source: "src/fatal.ts",
       message: "FATAL-MARKER diverted immediately before exit" });
+  });
+
+  it("a TUI Main's warning goes to the private log, never onto the terminal it does not repaint", () => {
+    const result = run("tui-warning", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("TUI-MARKER");
+    expect(records(result.file)).toEqual([{ at: expect.any(String), level: "warning",
+      source: "src/topology/bridge-alarms.ts", message: "TUI-MARKER fabric.alarm.mesh-outage" }]);
+  });
+
+  it("a TUI Main's host lease late warning goes to the private log, never onto the terminal", () => {
+    const result = run("tui-lease-late", { SMARTY_ROLE: "project-agent", ...guarded });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("host lease renewal");
+    expect(withoutGuardBanner(result.stderr)).toBe("");
+    expect(records(result.file)).toContainEqual({ at: expect.any(String), level: "warning",
+      source: "src/topology/participant-directory.ts",
+      message: expect.stringMatching(/^\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)$/) });
+  });
+
+  it("a principal's headless resident keeps the host lease late warning on its captured stderr", () => {
+    const result = run("resident-lease-late", guarded);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)/);
+    expect(fs.existsSync(result.file)).toBe(false);
+  });
+
+  it("a TUI Main with journal-backed stderr still sends the mesh alarm to the journal, off the pane", () => {
+    const result = run("tui-journal-alarm", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("JOURNAL-MARKER");
+    // The independent journal writer exists only on Linux; elsewhere nothing is invoked.
+    if (process.platform === "linux") expect(result.stdout).toContain("/usr/bin/systemd-cat --identifier");
+    else expect(result.stdout).toContain("MIRRORED []");
+    expect(records(result.file)).toContainEqual(expect.objectContaining({ level: "warning",
+      message: expect.stringContaining("JOURNAL-MARKER") }));
+  });
+
+  it("counterexample: a headless Main's journal-backed stderr carries the alarm once, with no second copy", () => {
+    const result = run("headless-journal-alarm", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("JOURNAL-MARKER");
+    expect(result.stdout).toContain("MIRRORED []");
+  });
+
+  it("counterexample: a headless non-principal Main keeps its warning on stderr for its journal", () => {
+    const result = run("headless-warning", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("TUI-MARKER");
+    expect(fs.existsSync(result.file)).toBe(false);
   });
 
   it("counterexample: a nonfatal principal Main warning diverts to the log, not stderr", () => {

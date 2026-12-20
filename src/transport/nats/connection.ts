@@ -8,6 +8,7 @@ import { AuthorizationError, PermissionViolationError, connect, type NodeConnect
 import { pathBMachines } from "../../mesh/nats-auth/mint.js";
 import { legacyRoleTemplateWithPathB, PATH_B_OPERATOR_MACHINE_PATTERN, roleTemplateWithPathB } from "../../mesh/nats-auth/permissions.js";
 import { validateMachine } from "./subjects.js";
+import { diagnostics } from "../../core/diagnostics.js";
 import { TransportUnavailableError } from "../types.js";
 
 /** Persistent identity/scope verification failure. The connection is closed, not retried. */
@@ -326,7 +327,7 @@ const verifyIdentity = async (nc: NatsConnection, timeoutMs: number, auth: Retur
   if (!current && !legacy) throw new NatsAuthorizationError(MISMATCH);
   if (!current && !warnedLegacyPermissions) {
     warnedLegacyPermissions = true;
-    console.warn(NATS_KV_FLOW_CONTROL_WARNING);
+    diagnostics.consoleWarn("src/transport/nats/connection.ts", NATS_KV_FLOW_CONTROL_WARNING);
   }
   return value;
 };

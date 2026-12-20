@@ -219,6 +219,47 @@ describe("resident dormancy (smarty-dev#6782 / #2264)", () => {
     } finally { await host.close(); vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("warns once while the restart config mismatch state is unchanged, and again only after a change or a match", async () => {
+    const { root, config, host } = fixture();
+    const configPath = path.join(config.residencyRoot, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, fabricExtensionPath: path.resolve("other-release/index.js") }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const opens = vi.spyOn(fs, "openSync");
+    const configReads = () => opens.mock.calls.filter(([file]) => String(file) === configPath).length;
+    const mismatchWarnings = () => warn.mock.calls.filter(([line]) =>
+      String(line).includes("restart config differs or is unreadable")).length;
+    const driveIdleCheck = async (id: string, instructions: string) => {
+      const before = configReads();
+      await host.actors.setInstructions(id, instructions);
+      await until(() => configReads() > before);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    try {
+      await host.start();
+      const actor = await host.actors.create({ name: "stable-restart-mismatch", instructions: "wait", residency: "durable" });
+      await until(() => mismatchWarnings() > 0);
+      expect(host.actors.status(actor.id).status).toBe("idle");
+      // Five further event-owned idle checks keep the same differing restart config.
+      for (let n = 0; n < 5; n++) await driveIdleCheck(actor.id, `unchanged mismatch ${n}`);
+      expect(mismatchWarnings()).toBe(1);
+      // A new differing saved config is a new state and warns once more.
+      fs.writeFileSync(configPath, JSON.stringify({ ...config, actorRoot: path.join(root, "other-actors") }));
+      await driveIdleCheck(actor.id, "new mismatch state");
+      await until(() => mismatchWarnings() === 2);
+      await driveIdleCheck(actor.id, "same new mismatch state");
+      expect(mismatchWarnings()).toBe(2);
+      // Matching the host config returns true and resets the warning state.
+      fs.writeFileSync(configPath, JSON.stringify(config));
+      await host.actors.setInstructions(actor.id, "matching restart config");
+      await until(() => host.actors.status(actor.id).status === "dormant");
+      expect(mismatchWarnings()).toBe(2);
+      // Differing again after a match warns again.
+      fs.writeFileSync(configPath, JSON.stringify({ ...config, fabricExtensionPath: path.resolve("third-release/index.js") }));
+      await host.actors.create({ name: "differs-again", instructions: "wait", residency: "durable" });
+      await until(() => mismatchWarnings() === 3);
+    } finally { vi.restoreAllMocks(); await host.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("closes the proven native watcher with its host and re-proves for the next owner", async () => {
     const { root, config, host } = fixture();
     const watch = fs.watch;

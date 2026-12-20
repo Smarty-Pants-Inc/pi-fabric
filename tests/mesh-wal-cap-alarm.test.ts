@@ -2,6 +2,7 @@ import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { STATE_BACKEND_FACTORIES } from "../src/mesh/state-backend.js";
 import { StateFile } from "../src/mesh/state-file.js";
@@ -14,7 +15,22 @@ import { parse9729 } from "./helpers/alarm-contract.js";
 const roots: string[] = [];
 // pi-fabric#893 round 3: an alarm needs an explicit recipient (here a configured one).
 const CHIEF = "session:0a1b2c3d-0000-4000-8000-00000000c0f5";
-beforeEach(() => { vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", CHIEF); });
+// Safety gate, as in mesh-background: every case gets an inert journal child that records the command and its
+// stdin. A synthetic WAL-cap outage never reaches the live host journal.
+const journal: { command: string; stdin: string }[] = [];
+beforeEach(() => {
+  vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", CHIEF);
+  journal.length = 0;
+  vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[]) => {
+    const record = { command: [file, ...args].join(" "), stdin: "" };
+    journal.push(record);
+    const child = new childProcess.ChildProcess();
+    const stdin = new PassThrough();
+    stdin.on("data", (chunk: Buffer) => { record.stdin += chunk.toString("utf8"); });
+    child.stdin = stdin;
+    return child;
+  }) as typeof childProcess.execFile);
+});
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
@@ -73,18 +89,15 @@ describe("mesh WAL-cap alarm (smarty-dev#7451 item 6)", () => {
     vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", "");
     const stat = fs.fstatSync(2, { bigint: true });
     vi.stubEnv("JOURNAL_STREAM", `${stat.dev}:${stat.ino}`);
-    const journal: string[] = [];
-    vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[]) => {
-      journal.push([file, ...args].join(" "));
-      return { unref() {}, stdin: { on() {}, end() {} } } as unknown as childProcess.ChildProcess;
-    }) as typeof childProcess.execFile);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const { store } = cappedStore();
     setDiagnosticsTerminalOwned(true);
     try {
       await expect(store.put({ key: "a/b", value: 1, identity })).rejects.toMatchObject({ code: "FABRIC_MESH_STATE_WAL_CAP" });
     } finally { setDiagnosticsTerminalOwned(false); }
-    expect(journal).toEqual([expect.stringMatching(/^\/usr\/bin\/systemd-cat --identifier /)]);
+    expect(journal.map(({ command }) => command)).toEqual([expect.stringMatching(/^\/usr\/bin\/systemd-cat --identifier /)]);
+    await vi.waitFor(() => expect(journal[0]!.stdin).toMatch(/\n$/));
+    expect(parse9729(journal[0]!.stdin.trim())).toMatchObject({ label: "mesh state writes", state: "outage", readerCount: 1 });
     expect(warn.mock.calls.filter(([line]) => String(line).includes("WAL cap"))).toHaveLength(0);
     expect(store.read({ topic: MESH_WAL_CAP_ALARM_TOPIC })).toHaveLength(0);
   });

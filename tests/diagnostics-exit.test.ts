@@ -16,6 +16,7 @@ import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/
 import { configureFabricDiagnostics, diagnostics, flushFabricDiagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
 import { MeshStore } from ${JSON.stringify(path.resolve("src/mesh/store.ts"))};
 import { ParticipantDirectory } from ${JSON.stringify(path.resolve("src/topology/participant-directory.ts"))};
+import { readHostLease } from ${JSON.stringify(path.resolve("src/topology/host-leases.ts"))};
 import childProcess from "node:child_process";
 import fsSync from "node:fs";
 import { emitMeshJournalAlarm } from ${JSON.stringify(path.resolve("src/core/atomic-write.ts"))};
@@ -65,7 +66,12 @@ if (mode === "fixture") {
   await directory.start();
   // Block the event loop past the lease so the real heartbeat timer fires late.
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450);
-  await new Promise(resolve => setImmediate(resolve));
+  // Close only after the late renewal is observable: its lease carries the lateness the warning reported.
+  const deadline = Date.now() + 10000;
+  while (!((readHostLease(process.cwd(), identity.id)?.renewalMaxLateMs ?? 0) > 200)) {
+    if (Date.now() > deadline) { process.stdout.write("NO-LATE-RENEWAL\\n"); process.exit(2); }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   await directory.close();
   await flushFabricDiagnostics();
 }
@@ -97,6 +103,11 @@ const run = (mode: string, extraEnv: Record<string, string> = {}, cli?: string) 
   const file = path.join(agentDir, "fabric", "diagnostics", "principal-session.jsonl");
   return { ...child, agentDir, file };
 };
+
+// The lease-late children delete their lease on close: they keep the harness's deletion guard (NODE_OPTIONS
+// --import), whose one install banner on stderr is not a diagnostic.
+const guarded = { NODE_OPTIONS: process.env.NODE_OPTIONS ?? "" };
+const withoutGuardBanner = (stderr: string) => stderr.replace(/^hosted-only \([^)\n]*\): push and let CI run it\n/m, "");
 
 const records = (file: string) => fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
 
@@ -149,17 +160,17 @@ describe("principal diagnostics across process.exit", () => {
   });
 
   it("a TUI Main's host lease late warning goes to the private log, never onto the terminal", () => {
-    const result = run("tui-lease-late", { SMARTY_ROLE: "project-agent" });
+    const result = run("tui-lease-late", { SMARTY_ROLE: "project-agent", ...guarded });
     expect(result.status).toBe(0);
     expect(result.stderr).not.toContain("host lease renewal");
-    expect(result.stderr).toBe("");
+    expect(withoutGuardBanner(result.stderr)).toBe("");
     expect(records(result.file)).toContainEqual({ at: expect.any(String), level: "warning",
       source: "src/topology/participant-directory.ts",
       message: expect.stringMatching(/^\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)$/) });
   });
 
   it("a principal's headless resident keeps the host lease late warning on its captured stderr", () => {
-    const result = run("resident-lease-late");
+    const result = run("resident-lease-late", guarded);
     expect(result.status).toBe(0);
     expect(result.stderr).toMatch(/\[fabric\] host lease renewal session:late ran \d+ ms late \(TTL 200 ms\)/);
     expect(fs.existsSync(result.file)).toBe(false);

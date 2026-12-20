@@ -247,13 +247,15 @@ export class FabricState {
 
   async bootstrap(context: ExtensionContext): Promise<void> {
     if (!this.#managedHost) configureFabricDiagnostics(context.sessionManager?.getSessionId?.() ?? "");
-    // Only the first load awaits, and it does so before this bootstrap changes any state.
-    const roleGrant = this.#managedHost ? undefined : this.#roleGrant ?? await this.#loadRoleGrant();
     this.#shutDown = false;
     const generation = ++this.#generation;
     this.#cwd = context.cwd;
     // Bind at session_start, not first tool use: an idle /new must not consume the launch grant.
-    roleGrant?.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
+    // Only the first load awaits; a rebootstrap (session switch) stays synchronous up to its teardown.
+    if (!this.#managedHost) {
+      const roleGrant = this.#roleGrant ?? await this.#loadRoleGrant();
+      roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
+    }
     // A failed config load must not leak the previous session's configuration
     // into this one: clear before the read so bootstrapped stays false and
     // presentation falls back to the safe default until a load succeeds.

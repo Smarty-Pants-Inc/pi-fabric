@@ -167,7 +167,9 @@ try {
         const start = process.hrtime.bigint();
         // Pause one holder once roughly 300 commits (20 writers x 15) are done.
         if (pauseMarker && writer === "writer-0" && i === 15) {
-          fs.writeFileSync(pauseMarker, String(process.pid), { flag: "wx" });
+          // Publish the pid atomically: the parent never reads a created-but-empty marker.
+          fs.writeFileSync(pauseMarker + ".tmp", String(process.pid), { flag: "wx" });
+          fs.renameSync(pauseMarker + ".tmp", pauseMarker);
           process.kill(process.pid, "SIGSTOP");
         }
         Atomics.wait(sleepCell, 0, 0, i % 5 + 1);
@@ -239,6 +241,13 @@ async function runFileFifoReal1s(pauseHolder: boolean): Promise<void> {
       const stoppedPid = Number(fs.readFileSync(pauseMarker, "utf8"));
       expect(pids).toContain(stoppedPid);
       expect(Number(fs.readFileSync(path.join(root, ".lock", "owner"), "utf8").split("\n")[1])).toBe(stoppedPid);
+      // Time the pause from the holder's observed stop (state T), not from the marker.
+      const stopStart = performance.now();
+      const stopState = () => { try { return fs.readFileSync(`/proc/${stoppedPid}/stat`, "utf8").split(") ")[1]?.[0]; } catch { return undefined; } };
+      while (stopState() !== "T") {
+        if (performance.now() - stopStart > 5000) throw new Error("paused holder did not stop");
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
       const pauseStart = performance.now();
       while (performance.now() - pauseStart < PAUSE_MS) await new Promise(resolve => setTimeout(resolve, 10));
       process.kill(stoppedPid, "SIGCONT");
@@ -280,7 +289,11 @@ async function runFileFifoReal1s(pauseHolder: boolean): Promise<void> {
     // wait window cover clearly less than the 1s budget; a paused holder makes holds cover the whole budget.
     const lostTime: string[] = [];
     for (const timeout of timeouts) {
-      const overtakenBy = intervals.filter(interval => interval.arrivedAt > timeout.arrivedAt && interval.start < timeout.timedOutAt);
+      // A 1s budget leaves the ticket queue at 80% (src/mesh/lock-queue.ts: budgets under 2s fall back to plain
+      // contention), so only a later arrival that started holding before that point overtook a queued waiter.
+      const ticketPhaseEnd = timeout.arrivedAt + BigInt(Math.floor(BUDGET_MS * 0.8)) * 1_000_000n;
+      const overtakeDeadline = ticketPhaseEnd < timeout.timedOutAt ? ticketPhaseEnd : timeout.timedOutAt;
+      const overtakenBy = intervals.filter(interval => interval.arrivedAt > timeout.arrivedAt && interval.start < overtakeDeadline);
       let overlapNs = 0n;
       for (const interval of intervals) {
         const start = interval.start > timeout.arrivedAt ? interval.start : timeout.arrivedAt;
@@ -309,5 +322,6 @@ async function runFileFifoReal1s(pauseHolder: boolean): Promise<void> {
 it("FILE FIFO real 1s regression: 20 processes each commit 100 exclusive acquisitions under the real 1s budget",
   () => runFileFifoReal1s(false), 60000);
 
-it("FILE FIFO real 1s regression: a paused holder is not lock unfairness",
+// SIGSTOP/SIGCONT and /proc are Linux-only here; the ordinary 20 x 100 case above runs everywhere.
+it.skipIf(process.platform !== "linux")("FILE FIFO real 1s regression: a paused holder is not lock unfairness",
   () => runFileFifoReal1s(true), 60000);

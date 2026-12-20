@@ -503,11 +503,23 @@ interface SuccessfulScan {
   elapsedMs: number;
   maxCheckGapMs: number;
   checkTurns: number;
+  resumedCancellation?: CancellationRecord;
 }
 
-async function runSuccessfulScan(fixture: Fixture): Promise<SuccessfulScan> {
+async function runSuccessfulScan(fixture: Fixture, stopAfterPages?: number, cancelResumed = false): Promise<SuccessfulScan> {
   const side = new StoreBridgeSide(fixture.store, PEER);
-  const observer = observeNative(fixture);
+  let cancellationArmed = false;
+  let cancellationScheduled = false;
+  let cancellationTriggered = false;
+  let fencePromise: Promise<void> | undefined;
+  const scheduleFence = (): void => {
+    if (!cancellationArmed || cancellationScheduled) return;
+    cancellationScheduled = true;
+    setImmediate(() => { cancellationTriggered = true; fencePromise = side.fence(); });
+  };
+  const observer = observeNative(fixture, cancelResumed ? {
+    onSourceStat: file => { if (file.startsWith(`${fixture.archive}${path.sep}`)) scheduleFence(); },
+  } : {});
   const pages: PageRecord[] = [];
   const ids: string[] = [];
   const memory = process.memoryUsage();
@@ -518,9 +530,10 @@ async function runSuccessfulScan(fixture: Fixture): Promise<SuccessfulScan> {
   let previousNative = observer.snapshot();
   let native!: NativeSnapshot;
   let memoryAfter!: { rss: number; heapUsed: number };
-  const maxAttempts = Math.ceil(fixture.topicCount / PAGE_POSITIONS) + 2;
+  let resumedCancellation: CancellationRecord | undefined;
+  const maxPages = stopAfterPages ?? Math.ceil(fixture.topicCount / PAGE_POSITIONS) + 2;
   try {
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = 0; attempt < maxPages; attempt++) {
       const timing = await withCheckPhaseHeartbeat(() => side.bridgedIds(cursor));
       elapsedMs += timing.elapsedMs;
       maxCheckGapMs = Math.max(maxCheckGapMs, timing.maxCheckGapMs);
@@ -533,20 +546,50 @@ async function runSuccessfulScan(fixture: Fixture): Promise<SuccessfulScan> {
       pages.push({ page, ...(cost ? { cost } : {}), timing, native: nativeDelta(currentNative, previousNative) });
       previousNative = currentNative;
       if (page.done) break;
+      if (pages.length >= maxPages) break;
       if (page.through <= cursor) { failure = new Error("Recovery page did not advance"); break; }
       cursor = page.through;
+    }
+    const finalMemory = process.memoryUsage();
+    memoryAfter = { rss: finalMemory.rss, heapUsed: finalMemory.heapUsed };
+    native = observer.snapshot();
+    if (cancelResumed && pages.length > 0) {
+      const primeCost = addCosts(pages.flatMap(record => record.cost ? [record.cost] : []));
+      const primeTiming: TimedResult<{ ids: string[]; through: number; done: boolean }> = {
+        value: pages.at(-1)!.page,
+        elapsedMs,
+        maxCheckGapMs,
+        checkTurns,
+      };
+      const cancelNativeBefore = observer.snapshot();
+      const after = pages.at(-1)!.page.through;
+      cancellationArmed = true;
+      const timing = await withCheckPhaseHeartbeat(() => side.bridgedIds(after));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (fencePromise) await fencePromise;
+      const cost = copyCost(side.recoveryReadCost);
+      const cancelFailure = errorRecord(timing.error);
+      resumedCancellation = { kind: "resumed-validation", triggered: cancellationTriggered,
+        pageReturned: timing.value !== undefined,
+        ...(cancelFailure ? { error: cancelFailure } : {}), ...(cost ? { cost } : {}),
+        native: nativeDelta(observer.snapshot(), cancelNativeBefore), timing,
+        ...(primeCost ? { priorCost: primeCost } : {}), primeTiming, primeMaxCheckGapMs: maxCheckGapMs,
+        fenceSettled: fencePromise !== undefined };
     }
   } catch (error) {
     failure ??= error;
   } finally {
-    const finalMemory = process.memoryUsage();
-    memoryAfter = { rss: finalMemory.rss, heapUsed: finalMemory.heapUsed };
-    native = observer.snapshot();
+    if (!memoryAfter) {
+      const finalMemory = process.memoryUsage();
+      memoryAfter = { rss: finalMemory.rss, heapUsed: finalMemory.heapUsed };
+    }
+    if (!native) native = observer.snapshot();
     observer.restore();
     await observer.closeLeakedHandles();
   }
   return { pages, ids, ...(failure !== undefined ? { failure } : {}), native, memoryBefore, memoryAfter,
-    elapsedMs, maxCheckGapMs, checkTurns };
+    elapsedMs, maxCheckGapMs, checkTurns,
+    ...(resumedCancellation ? { resumedCancellation } : {}) };
 }
 
 interface CancellationRecord {
@@ -600,42 +643,6 @@ async function runInitialDiscoveryCancellation(fixture: Fixture): Promise<Cancel
     native, timing, fenceSettled: fencePromise !== undefined };
 }
 
-async function runResumedValidationCancellation(fixture: Fixture): Promise<CancellationRecord> {
-  const side = new StoreBridgeSide(fixture.store, PEER);
-  const primeTiming = await withCheckPhaseHeartbeat(() => side.bridgedIds(0));
-  const priorCost = copyCost(side.recoveryReadCost);
-  const after = primeTiming.value?.through ?? 0;
-  let scheduled = false;
-  let fencePromise: Promise<void> | undefined;
-  let triggered = false;
-  const scheduleFence = (): void => {
-    if (scheduled) return;
-    scheduled = true;
-    setImmediate(() => { triggered = true; fencePromise = side.fence(); });
-  };
-  const observer = observeNative(fixture, {
-    onSourceStat: file => { if (file.startsWith(`${fixture.archive}${path.sep}`)) scheduleFence(); },
-  });
-  let timing!: CancellationRecord["timing"];
-  let cost: RecoveryReadCost | undefined;
-  let native!: NativeSnapshot;
-  try {
-    timing = await withCheckPhaseHeartbeat(() => side.bridgedIds(after));
-    await new Promise<void>(resolve => setImmediate(resolve));
-    if (fencePromise) await fencePromise;
-    cost = copyCost(side.recoveryReadCost);
-    native = observer.snapshot();
-  } finally {
-    observer.restore();
-    await observer.closeLeakedHandles();
-  }
-  const failure = errorRecord(timing.error);
-  return { kind: "resumed-validation", triggered, pageReturned: timing.value !== undefined,
-    ...(failure ? { error: failure } : {}), ...(cost ? { cost } : {}),
-    ...(priorCost ? { priorCost } : {}), native, timing, primeTiming, primeMaxCheckGapMs: primeTiming.maxCheckGapMs,
-    fenceSettled: fencePromise !== undefined };
-}
-
 const expectedIds = (count: number): string[] => Array.from({ length: count }, (_, index) => eventIdFor(index + 1));
 const costParseTotal = (cost: RecoveryReadCost): number =>
   cost.archiveParseAttempts + cost.liveParseAttempts + cost.probeParseAttempts + cost.metadataParseAttempts;
@@ -666,6 +673,8 @@ function emitEvidence(fixture: Fixture, scan: SuccessfulScan, initial: Cancellat
   const second = scan.pages[1];
   const aggregate = addCosts(scan.pages.flatMap(record => record.cost ? [record.cost] : []));
   const memory = scan.memoryAfter;
+  const expectedPages = Math.ceil(fixture.topicCount / PAGE_POSITIONS);
+  const partial = scan.pages.length < expectedPages;
   console.log(`EVIDENCE ${JSON.stringify({ kind: "first-page", topics: fixture.topicCount,
     positions: first?.cost?.events ?? 0, ids: first?.page.ids.length ?? 0, through: first?.page.through ?? null,
     done: first?.page.done ?? null, elapsedMs: first?.timing.elapsedMs ?? null,
@@ -685,6 +694,7 @@ function emitEvidence(fixture: Fixture, scan: SuccessfulScan, initial: Cancellat
   }
   console.log(`EVIDENCE ${JSON.stringify({ kind: "aggregate", topics: fixture.topicCount,
     positions: scan.ids.length, pages: scan.pages.length, done: scan.pages.at(-1)?.page.done ?? false,
+    ...(partial ? { coverage: "partial", stoppedAfterPages: scan.pages.length } : {}),
     elapsedMs: scan.elapsedMs, maxSliceMs: aggregate.maxSliceMs, maxCheckGapMs: scan.maxCheckGapMs,
     checkTurns: scan.checkTurns, rssBefore: scan.memoryBefore.rss, rssAfter: memory.rss,
     heapUsedBefore: scan.memoryBefore.heapUsed, heapUsedAfter: memory.heapUsed,
@@ -697,14 +707,16 @@ function emitEvidence(fixture: Fixture, scan: SuccessfulScan, initial: Cancellat
       primeElapsedMs: resumed.primeTiming?.elapsedMs ?? null, primeMaxCheckGapMs: resumed.primeMaxCheckGapMs ?? null,
       elapsedMs: resumed.timing.elapsedMs, maxCheckGapMs: resumed.timing.maxCheckGapMs,
       priorCost: resumed.priorCost ?? null, cost: resumed.cost ?? null, native: resumed.native } :
-      { status: "not-applicable-single-page-day" } })}`);
+      fixture.topicCount > PAGE_POSITIONS
+        ? { status: "omitted-complete-coverage-case", reason: "resumed-validation cancellation is proved at the 100000-topic scale case" }
+        : { status: "not-applicable-single-page-day" } })}`);
 }
 
 afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 }, 300_000);
 
-for (const topicCount of [100_000, 3_321]) {
+for (const topicCount of [100_000, 20_001, 3_321]) {
 // GitHub-hosted quarantine through 2026-12-14; auto-expires after that UTC date. Extended by org Dec 8
 // so the trace-loss fix can merge; the class moves to Boat runners by Dec 15 and this line goes.
 // https://github.com/Smarty-Pants-Inc/smarty-dev/issues/20555
@@ -713,11 +725,12 @@ it.skipIf(topicCount === 100_000 && (
 ))(`measures native recovery over a ${topicCount}-topic one-row archive day`, async () => {
   const fixture = createFixture(topicCount);
   const initialCancellation = await runInitialDiscoveryCancellation(fixture);
-  const resumedCancellation = topicCount > PAGE_POSITIONS
-    ? await runResumedValidationCancellation(fixture)
-    : undefined;
   // The clean scan is a fresh-side positive control after cancellation and proves complete coverage.
-  const scan = await runSuccessfulScan(fixture);
+  // The 100k scale case keeps its first 3 pages as the slice-budget proof; complete coverage is proved at 20,001.
+  // Its resumed-validation cancellation reuses the cached stage from that scan instead of priming a second 100k archive pass.
+  const scanPageLimit = topicCount === 100_000 ? 3 : undefined;
+  const scan = await runSuccessfulScan(fixture, scanPageLimit, topicCount === 100_000);
+  const resumedCancellation = topicCount === 100_000 ? scan.resumedCancellation : undefined;
 
   // Emit positive cardinality, page, slice, memory and native-work evidence before assertions.
   emitEvidence(fixture, scan, initialCancellation, resumedCancellation);
@@ -725,10 +738,18 @@ it.skipIf(topicCount === 100_000 && (
   const expected = expectedIds(topicCount);
   const expectedPages = Math.ceil(topicCount / PAGE_POSITIONS);
   expect(scan.failure).toBeUndefined();
-  expect(scan.pages).toHaveLength(expectedPages);
-  expect(scan.ids).toHaveLength(topicCount);
-  expect(new Set(scan.ids).size).toBe(topicCount);
-  expect(scan.ids).toEqual(expected);
+  expect(scan.pages).toHaveLength(scanPageLimit ?? expectedPages);
+  if (scanPageLimit !== undefined) {
+    expect(scan.ids).toHaveLength(scanPageLimit * PAGE_POSITIONS);
+    expect(new Set(scan.ids).size).toBe(scan.ids.length);
+    expect(scan.ids).toEqual(expected.slice(0, scan.ids.length));
+    expect(scan.pages.at(-1)?.page.done).toBe(false);
+  } else {
+    expect(scan.ids).toHaveLength(topicCount);
+    expect(new Set(scan.ids).size).toBe(topicCount);
+    expect(scan.ids).toEqual(expected);
+    expect(scan.pages.at(-1)?.page.done).toBe(true);
+  }
   expect(BRIDGE_PROTOCOL_VERSION).toBe(2);
   expect(fixture.requiredTopic > topicFor(0)).toBe(true);
   expect(scan.pages[0]?.page.ids[0]).toBe("requiredID");

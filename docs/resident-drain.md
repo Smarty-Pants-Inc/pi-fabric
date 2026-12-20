@@ -25,7 +25,9 @@ fabric-resident-drain \
   --target-release <absolute-new-package-root>
 ```
 
-All four arguments are required. The mesh root has no implicit fleet default.
+All four arguments are required for the default drain and `--exit`; `--resume`
+requires `--resident` and `--mesh-root` (the release selectors and `--drain`
+are optional there). The mesh root has no implicit fleet default.
 Release arguments name retained package directories, not abbreviated Git SHAs or
 mutable profile selectors. An expected-release mismatch or unverifiable owner
 refuses before any transition. An older host without the immutable birth-bound
@@ -68,10 +70,37 @@ uncorrelated terminal evidence reports `needs-operator`, not successful service.
    is normal recovery, not a launch performed by the drain CLI. Verify B's
    release identity and the same actor IDs, topics and accepted queue entries
    before declaring service restored. Do not launch A again in parallel.
+6. If `--exit` ended `needs-operator` with `admissionHeld:true` while A is still
+   alive and still owns the residency, do not start another resident. Restore
+   admission on that same A with `--resume`:
+   ```sh
+   fabric-resident-drain --resume \
+     --resident <resident-directory-or-unique-hex-prefix> \
+     --mesh-root <absolute-mesh-root> \
+     --expected-release <absolute-old-package-root> \
+     --target-release <absolute-new-package-root>
+   ```
+   The CLI dispatches `resumeDrain` only when the durable receipt is terminal
+   `phase:"needs-operator", outcome:"needs-operator", admissionHeld:true`; the
+   receipt's resident PID, process start time, token and launcher still match
+   the live `owner.json`; the loaded release matches; and no successor
+   generation or active release transaction owns the residency. On success it
+   returns exit code zero with `phase:"resumed", outcome:"resumed"` and a
+   correlated durable receipt with `admissionHeld:false` and `resumedAt`; A
+   accepts new work again and queued actor input executes once. Otherwise it
+   refuses nonzero with a typed code and leaves the hold intact. `--resume`
+   never launches, signals or replaces a process. With `--resume`,
+   `--expected-release`, `--target-release` and `--drain <receipt-id>` are
+   optional selectors/cross-checks; `--drain` selects one receipt instead of
+   the latest eligible hold, and `--resume` cannot be combined with `--exit`.
+   If A is gone or another generation already owns the residency, use ordinary
+   recovery to B as in step 5 instead.
 
 After `--exit` holds admission, a checkpoint/close failure or deadline reports
 `needs-operator` and keeps admission held; it does not resume A or authorize a
-competing launch. This differs from the default reversible drain's timeout.
+competing launch. If the original A is still the live owner, use the explicit
+`--resume` step above; otherwise ordinary recovery is the path to B. This
+differs from the default reversible drain's timeout.
 
 A separately launched successor does not invalidate proof that A stopped; it
 also does not turn this CLI's success into a B-readiness attestation. A manual

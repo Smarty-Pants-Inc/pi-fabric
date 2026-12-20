@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { ResidentActorClient } from "./residency/actor-client.js";
-import { RESIDENT_DRAIN_ABI, residentDrainReceiptPath, type ResidentDrainIntent, type ResidentDrainReceipt as EndpointDrainReceipt } from "./residency/drain.js";
+import { RESIDENT_DRAIN_ABI, residentDrainReceiptPath, type ResidentDrainIntent, type ResidentDrainResumeIntent, type ResidentDrainReceipt as EndpointDrainReceipt } from "./residency/drain.js";
 import { assertHandoverTopology, mainGenerationCurrent, mainGenerationPath, residentLaunchSpec,
   type ResidentMainGeneration, type ResidentLaunchSpec } from "./residency/handover.js";
 import { hostLeasePath, readHostLeaseCurrent } from "./topology/host-leases.js";
@@ -16,7 +16,7 @@ import { ContainmentUnavailableError, type AttemptLaunchReceipt } from "./reside
 import { readResidentLaunchAttestation } from "./residency/launch-attestation.js";
 import { residentGenerationExitPath, residentGenerationsPath, type ResidentGenerationExit } from "./residency/generation-exit.js";
 
-const usage = "Usage: fabric-resident-drain --resident <id-or-prefix-or-directory> --mesh-root <DIR> --expected-release <REAL_OLD_ROOT> --target-release <REAL_NEW_ROOT> [--exit]";
+const usage = "Usage: fabric-resident-drain --resident <id-or-prefix-or-directory> --mesh-root <DIR> --expected-release <REAL_OLD_ROOT> --target-release <REAL_NEW_ROOT> [--exit | --resume [--drain <ID>]]";
 const help = `${usage}
 
 Fail-closed cooperative drain; this command cannot switch a resident.
@@ -33,7 +33,16 @@ Before --exit, reload the active owning Main onto the target release and confirm
 config.json selects it. --target-release does not update desired config. The
 CLI does not launch or verify the target; the active Main's ordinary recovery or
 a later ensureHost/wake uses the desired release through the existing launch path.
-All four flags are required. No environment or live-mesh default is used.
+With --resume, restore admission on the same still-live resident A only when its
+durable receipt is terminal needs-operator with admissionHeld:true, owner.json
+still matches the receipt's resident pid/process birth/token/host and launcher,
+and no successor generation owns the residency. The result is a correlated
+"resumed" receipt with admissionHeld:false; otherwise a typed refusal leaves the
+hold intact. --resume does not start or signal any process. --expected-release,
+--target-release and --drain are optional with --resume; when supplied they must
+match the receipt/owner, and --drain selects one receipt ID instead of the latest
+eligible terminal hold. --resume and --exit are mutually exclusive.
+All four flags are required without --resume. No environment or live-mesh default is used.
 Release roots must be absolute, canonical, existing directories (no symlink aliases).
 The expected release is checked against immutable owner.json launch fields, never
 against the desired release in mutable config.json. Legacy owners without releaseRoot,
@@ -144,7 +153,8 @@ const RECEIPT_GRACE_MS = 1_000;
 
 /** Explicit in-process test seam; no CLI flag or environment can replace authority. */
 export interface ResidentDrainDependencies {
-  client?: (meshRoot: string, rootId: string, timeoutMs: number) => Pick<ResidentActorClient, "releaseDrain">;
+  client?: (meshRoot: string, rootId: string, timeoutMs: number) =>
+    Pick<ResidentActorClient, "releaseDrain"> & Partial<Pick<ResidentActorClient, "resumeDrain">>;
   timeoutMs?: number;
 }
 
@@ -263,6 +273,8 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
   let observed: ResidentDrainReceipt["observed"];
   let dispatched = false;
   let exitRequested = false;
+  let resumeRequested = false;
+  let drainSelector: string | undefined;
   const privateTokens = new Set<string>();
   const publicPath = (file: string | null): string | null => file === null ? null :
     path.relative(path.resolve(values["--mesh-root"] ?? process.cwd()), path.resolve(file)) || ".";
@@ -307,8 +319,23 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
     }
     for (let index = 0; index < argv.length; index++) {
       if (argv[index] === "--exit") {
-        if (exitRequested) refuse("INVALID_ARGUMENTS", usage);
+        if (exitRequested || resumeRequested) refuse("INVALID_ARGUMENTS", `--exit cannot be repeated or combined with --resume. ${usage}`);
         exitRequested = true;
+        continue;
+      }
+      if (argv[index] === "--resume") {
+        if (resumeRequested || exitRequested) refuse("INVALID_ARGUMENTS", `--resume cannot be repeated or combined with --exit. ${usage}`);
+        resumeRequested = true;
+        continue;
+      }
+      if (argv[index] === "--drain") {
+        const id = argv[index + 1];
+        if (drainSelector !== undefined || !id?.trim() || id.startsWith("-") ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+          refuse("INVALID_ARGUMENTS", `--drain requires one drain operation ID. ${usage}`);
+        }
+        drainSelector = id;
+        index++;
         continue;
       }
       const option = argv[index] as Option;
@@ -319,9 +346,16 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
       values[option] = value;
       index++;
     }
-    if (options.some(option => values[option] === undefined)) refuse("INVALID_ARGUMENTS", `All four flags are required. ${usage}`);
-    expected = realReleaseRoot(values["--expected-release"]!, "--expected-release");
-    target = realReleaseRoot(values["--target-release"]!, "--target-release");
+    if (drainSelector !== undefined && !resumeRequested) refuse("INVALID_ARGUMENTS", `--drain is only valid with --resume. ${usage}`);
+    if (resumeRequested) {
+      if (values["--resident"] === undefined || values["--mesh-root"] === undefined) {
+        refuse("INVALID_ARGUMENTS", `--resume requires --resident and --mesh-root. ${usage}`);
+      }
+    } else if (options.some(option => values[option] === undefined)) {
+      refuse("INVALID_ARGUMENTS", `All four flags are required. ${usage}`);
+    }
+    if (values["--expected-release"] !== undefined) expected = realReleaseRoot(values["--expected-release"], "--expected-release");
+    if (values["--target-release"] !== undefined) target = realReleaseRoot(values["--target-release"], "--target-release");
     if (process.platform !== "linux") refuse("PROCESS_IDENTITY_UNAVAILABLE", "Drain preflight requires birth-bound Linux process identity");
     let meshRoot: string;
     try { meshRoot = fs.realpathSync(values["--mesh-root"]!); }
@@ -368,10 +402,224 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
       if (error instanceof Refusal) throw error;
       return refuse("RESIDENT_IDENTITY_MISMATCH", `Cannot verify resident mesh binding: ${message(error)}`);
     }
+    if (resumeRequested) {
+      const shape = (r: EndpointDrainReceipt | undefined): r is EndpointDrainReceipt => {
+        if (!r || typeof r !== "object" || r.abi !== RESIDENT_DRAIN_ABI || typeof r.id !== "string" ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r.id) ||
+            r.rootId !== config.rootId || !r.owner || typeof r.owner.pid !== "number" ||
+            typeof r.owner.processStartTime !== "string" || typeof r.owner.token !== "string" ||
+            typeof r.owner.hostId !== "string" || !r.launcher ||
+            typeof r.launcher.pid !== "number" || typeof r.launcher.processStartTime !== "string" ||
+            typeof r.launcher.token !== "string" || typeof r.launcher.entry !== "string" ||
+            typeof r.launcher.runtime !== "string" || !r.previous ||
+            typeof r.previous.releaseRoot !== "string" || typeof r.previous.digest !== "string" ||
+            !r.target || typeof r.target.releaseRoot !== "string" || typeof r.target.digest !== "string" ||
+            !r.main || typeof r.main.rootId !== "string" || typeof r.main.sessionId !== "string" ||
+            typeof r.phase !== "string" || typeof r.outcome !== "string" ||
+            typeof r.code !== "string" || typeof r.reason !== "string" ||
+            typeof r.terminal !== "boolean" || typeof r.admissionHeld !== "boolean" ||
+            !Number.isSafeInteger(r.at) || !Number.isSafeInteger(r.deadlineAt)) return false;
+        return true;
+      };
+      const eligible = (r: EndpointDrainReceipt): boolean => r.terminal === true &&
+        r.phase === "needs-operator" && r.outcome === "needs-operator" && r.admissionHeld === true;
+      const readReceipt = (id: string): EndpointDrainReceipt | undefined => {
+        const file = residentDrainReceiptPath(resident!, id);
+        try { return readOwnedJson<EndpointDrainReceipt>(file, ownerProbe); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw error;
+        }
+      };
+      let selected: EndpointDrainReceipt | undefined;
+      if (drainSelector !== undefined) {
+        let candidate: EndpointDrainReceipt | undefined;
+        try { candidate = readReceipt(drainSelector); }
+        catch { return refuse("DRAIN_RECEIPT_INVALID", "Selected drain receipt is unreadable or not exclusively owned"); }
+        if (!candidate) return refuse("DRAIN_RECEIPT_NOT_FOUND", "Selected drain receipt does not exist");
+        if (!shape(candidate)) return refuse("DRAIN_RECEIPT_INVALID", "Selected drain receipt is malformed");
+        if (!eligible(candidate)) return refuse("DRAIN_RESUME_NOT_ELIGIBLE", "Selected receipt is not a terminal needs-operator hold with admissionHeld:true");
+        selected = candidate;
+      } else {
+        let files: string[] = [];
+        try { files = fs.readdirSync(resident).filter(name => /^drain-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/i.test(name)); }
+        catch (error) { return refuse("DRAIN_RECEIPT_INVALID", `Cannot scan resident drain receipts: ${message(error)}`); }
+        let sawReceipt = false;
+        for (const file of files) {
+          const id = file.slice("drain-".length, -".json".length);
+          let candidate: EndpointDrainReceipt | undefined;
+          try { candidate = readReceipt(id); } catch { continue; }
+          if (!shape(candidate)) continue;
+          sawReceipt = true;
+          if (eligible(candidate) && (!selected || candidate.at > selected.at)) selected = candidate;
+        }
+        if (!selected) {
+          return refuse(sawReceipt ? "DRAIN_RESUME_NOT_ELIGIBLE" : "DRAIN_RECEIPT_NOT_FOUND",
+            sawReceipt ? "No durable terminal needs-operator hold with admissionHeld:true is available to resume"
+              : "No durable resident drain receipt exists to resume");
+        }
+      }
+      const heldReceipt: EndpointDrainReceipt = selected;
+      const sameOwnerFields = (current: ResidentHostOwner, receipt: EndpointDrainReceipt): boolean =>
+        current.pid === receipt.owner.pid && current.processStartTime === receipt.owner.processStartTime &&
+        current.token === receipt.owner.token && current.hostId === receipt.owner.hostId;
+      if (!sameOwnerFields(owner, heldReceipt)) {
+        const liveSuccessor = typeof owner.pid === "number" && typeof owner.processStartTime === "string" &&
+          exactBirth(owner.pid, owner.processStartTime) &&
+          (owner.pid !== heldReceipt.owner.pid || owner.processStartTime !== heldReceipt.owner.processStartTime);
+        return refuse(liveSuccessor ? "SUCCESSOR_GENERATION_PRESENT" : "RESIDENT_OWNER_MISMATCH",
+          liveSuccessor ? "A different live resident generation owns the residency; the former resident is not resumed"
+            : "Current owner identity does not match the terminal drain receipt; the former resident is not resumed");
+      }
+      const launchAttestation = owner.launchAttestation === undefined ? undefined :
+        readResidentLaunchAttestation(resident, owner.launchAttestation);
+      const launcher = owner.handover?.launcher;
+      if (!owner.releaseRoot || !owner.fabricExtensionPath || !owner.configDigest || !launcher) {
+        return refuse("MISSING_LAUNCH_ATTESTATION", "Missing immutable releaseRoot, fabricExtensionPath, configDigest or handover launcher identity");
+      }
+      if (typeof owner.processStartTime !== "string" || !/^\d+$/.test(owner.processStartTime)) {
+        return refuse("RESIDENT_BIRTH_MISSING", "Resident owner has no valid Linux process birth; PID-only identity is insufficient");
+      }
+      if (!exactBirth(owner.pid, owner.processStartTime)) {
+        return refuse("RESIDENT_OWNER_MISMATCH", "Resident PID is not the exact live process recorded by owner.json");
+      }
+      if (owner.handover?.abi !== "fabric-resident-1" || !/^[0-9a-f]{64}$/.test(owner.configDigest) ||
+          typeof launcher.token !== "string" || !launcher.token.trim() ||
+          typeof launcher.processStartTime !== "string" || !/^\d+$/.test(launcher.processStartTime) ||
+          !Number.isSafeInteger(launcher.pid) || launcher.pid <= 0 ||
+          launcher.entry !== path.join(owner.releaseRoot, "dist/residency/pi-entry.js") ||
+          owner.fabricExtensionPath !== path.join(owner.releaseRoot, "dist/index.js") ||
+          typeof launcher.runtime !== "string" || !launcher.runtime) {
+        return refuse("MISSING_LAUNCH_ATTESTATION", "Malformed configDigest or handover launcher identity");
+      }
+      if (!exactBirth(launcher.pid, launcher.processStartTime)) {
+        return refuse("LAUNCHER_BIRTH_MISMATCH", "Handover launcher PID is not its exact recorded live Linux birth");
+      }
+      try {
+        if (!realFile(owner.fabricExtensionPath) || !realFile(launcher.entry) || !realFile(launcher.runtime)) {
+          return refuse("MISSING_LAUNCH_ATTESTATION", "Immutable launch entry/extension/runtime must be canonical existing files");
+        }
+      } catch (error) {
+        if (error instanceof Refusal) throw error;
+        return refuse("MISSING_LAUNCH_ATTESTATION", `Cannot verify immutable launch files: ${message(error)}`);
+      }
+      if (owner.drain?.abi !== RESIDENT_DRAIN_ABI || !Array.isArray(owner.commands) ||
+          !owner.commands.includes("releaseDrain") || !owner.commands.includes("resumeDrain") || owner.requestFence !== 1) {
+        return refuse("DRAIN_ADMISSION_PROTOCOL_UNAVAILABLE",
+          "Loaded resident does not advertise the resumeDrain capability; no admission was changed");
+      }
+      const launcherMatches = (candidate: ResidentHostOwner["handover"] extends { launcher: infer L } | undefined ? L : never): boolean =>
+        ["pid", "processStartTime", "token", "entry", "runtime"].every(key =>
+          (candidate as unknown as Record<string, unknown>)[key] ===
+          (launcher as unknown as Record<string, unknown>)[key]);
+      if (!heldReceipt.launcher || !launcherMatches(heldReceipt.launcher as unknown as NonNullable<ResidentHostOwner["handover"]>["launcher"])) {
+        return refuse("DRAIN_RECEIPT_MISMATCH", "Terminal receipt launcher identity does not match the current owner launcher");
+      }
+      let previous: ResidentLaunchSpec;
+      try {
+        const loaded = readOwnedJson<ResidentHostConfig>(path.join(resident, `launch-${owner.configDigest}.json`), ownerProbe);
+        previous = residentLaunchSpec(loaded, launcher.entry, launcher.runtime);
+        if (previous.digest !== owner.configDigest || previous.releaseRoot !== owner.releaseRoot ||
+            loaded.rootId !== config.rootId || loaded.meshRoot !== meshRoot || loaded.residencyRoot !== resident) {
+          throw new Error("Immutable loaded snapshot does not match owner/config/topology");
+        }
+      } catch { return refuse("LOADED_SNAPSHOT_INVALID", "Immutable loaded launch snapshot/artifact cannot be verified against the owner digest"); }
+      if ((expected !== null && expected !== previous.releaseRoot) ||
+          (target !== null && target !== heldReceipt.target.releaseRoot) ||
+          JSON.stringify(heldReceipt.previous) !== JSON.stringify(previous) ||
+          heldReceipt.rootId !== config.rootId ||
+          heldReceipt.main.rootId !== config.rootId || heldReceipt.main.sessionId !== config.sessionId) {
+        return refuse("DRAIN_RECEIPT_MISMATCH", "Terminal receipt does not correlate with the current owner, loaded snapshot and selectors");
+      }
+      expected = previous.releaseRoot;
+      target = heldReceipt.target.releaseRoot;
+      let authority: ReturnType<typeof owningMain>;
+      try { authority = owningMain(meshRoot, resident, previous, target, ownerProbe); }
+      catch { return refuse("MAIN_AUTHORITY_UNAVAILABLE", "No current birth-bound local owning Main generation, root participant and session lease"); }
+      const liveOwnerMatches = (current: ResidentHostOwner | undefined): boolean => {
+        if (!current || current.releaseRoot !== previous.releaseRoot || current.configDigest !== previous.digest ||
+            current.fabricExtensionPath !== owner.fabricExtensionPath || !sameOwnerFields(current, heldReceipt) ||
+            current.handover?.abi !== "fabric-resident-1" || !launcherMatches(current.handover.launcher) ||
+            JSON.stringify(current.launchAttestation) !== JSON.stringify(owner.launchAttestation) ||
+            exactBirth(owner.pid, owner.processStartTime!) !== true ||
+            exactBirth(launcher.pid, launcher.processStartTime) !== true ||
+            current.requestFence !== 1 || current.drain?.abi !== RESIDENT_DRAIN_ABI) return false;
+        return Array.isArray(current.commands) && current.commands.includes("resumeDrain");
+      };
+      const intent: ResidentDrainResumeIntent = { caller: authority.caller, drainId: heldReceipt.id,
+        expected: { releaseRoot: previous.releaseRoot, configDigest: previous.digest,
+          owner: { pid: owner.pid, processStartTime: owner.processStartTime, token: owner.token, hostId: owner.hostId },
+          launcher } };
+      const timeoutMs = dependencies.timeoutMs ?? DRAIN_TIMEOUT_MS;
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > DRAIN_TIMEOUT_MS) {
+        return refuse("INVALID_ARGUMENTS", "Resume deadline must be finite and bounded");
+      }
+      const requestTimeoutMs = Math.min(timeoutMs, REQUEST_TIMEOUT_MS);
+      const currentOwner = readOwnedJson<ResidentHostOwner>(path.join(resident, "owner.json"), ownerProbe);
+      if (!liveOwnerMatches(currentOwner)) {
+        return refuse("RESIDENT_IDENTITY_MISMATCH", "Resident owner/capability changed before resume dispatch; no request was sent");
+      }
+      const currentMain = owningMain(meshRoot, resident, previous, target, ownerProbe);
+      if (JSON.stringify(currentMain.caller) !== JSON.stringify(authority.caller)) {
+        return refuse("MAIN_AUTHORITY_UNAVAILABLE", "Owning Main changed before resume dispatch; no request was sent");
+      }
+      const correlated = (receipt: EndpointDrainReceipt | undefined): receipt is EndpointDrainReceipt =>
+        shape(receipt) && receipt.id === heldReceipt.id && receipt.rootId === heldReceipt.rootId &&
+        receipt.owner.pid === heldReceipt.owner.pid && receipt.owner.processStartTime === heldReceipt.owner.processStartTime &&
+        receipt.owner.token === heldReceipt.owner.token && receipt.owner.hostId === heldReceipt.owner.hostId &&
+        receipt.launcher.pid === heldReceipt.launcher.pid && receipt.launcher.processStartTime === heldReceipt.launcher.processStartTime &&
+        receipt.launcher.token === heldReceipt.launcher.token && receipt.launcher.entry === heldReceipt.launcher.entry &&
+        receipt.launcher.runtime === heldReceipt.launcher.runtime &&
+        JSON.stringify(receipt.previous) === JSON.stringify(heldReceipt.previous) &&
+        JSON.stringify(receipt.target) === JSON.stringify(heldReceipt.target) &&
+        JSON.stringify(receipt.main) === JSON.stringify(heldReceipt.main);
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), requestTimeoutMs);
+      try {
+        const client = dependencies.client?.(meshRoot, config.rootId, requestTimeoutMs) ??
+          new ResidentActorClient(meshRoot, config.rootId, requestTimeoutMs);
+        if (typeof client.resumeDrain !== "function") {
+          return refuse("DRAIN_ADMISSION_PROTOCOL_UNAVAILABLE", "Client does not implement resumeDrain; no request was sent");
+        }
+        dispatched = true;
+        const response = await client.resumeDrain(intent, abort.signal);
+        const drain = response.drain;
+        if (!correlated(drain) || typeof drain.code !== "string" || !drain.reason.trim()) {
+          throw new Error("Resident returned no correlated resume receipt");
+        }
+        if (drain.terminal === true && drain.phase === "refused" && drain.outcome === "refused") {
+          const after = readOwnedJson<ResidentHostOwner>(path.join(resident, "owner.json"), ownerProbe);
+          if (!liveOwnerMatches(after)) throw new Error("Resident owner changed while refusing operator resume");
+          emit({ ...receipt(false, drain.code, "Resident refused to resume admission; the terminal hold remains in place."),
+            phase: "refused", outcome: "refused", unchanged: false, transitionAttempted: true,
+            drain: publicDrain(drain), rollback: { status: "not-attempted", reason: "terminal-hold-retained" } });
+          return 1;
+        }
+        if (!response.ok) throw new Error("Resident rejected resume without a correlated terminal refusal");
+        if (drain.phase !== "resumed" || drain.outcome !== "resumed" || drain.terminal !== true ||
+            drain.admissionHeld !== false || !Number.isSafeInteger(drain.resumedAt) ||
+            drain.resumedAt! < started || drain.resumedAt! > Date.now() || !/^[A-Z][A-Z0-9_]{0,79}$/.test(drain.code)) {
+          throw new Error("Unexpected or incomplete resumed receipt");
+        }
+        let durable: EndpointDrainReceipt;
+        try { durable = readOwnedJson<EndpointDrainReceipt>(residentDrainReceiptPath(resident, heldReceipt.id), ownerProbe); }
+        catch { throw new Error("Resumed receipt durable readback is unavailable"); }
+        if (!correlated(durable) || JSON.stringify(durable) !== JSON.stringify(drain)) {
+          throw new Error("Resumed receipt durable readback differs from the host response");
+        }
+        const after = readOwnedJson<ResidentHostOwner>(path.join(resident, "owner.json"), ownerProbe);
+        if (!liveOwnerMatches(after)) throw new Error("Resident owner changed during resume; no successor generation is authorized");
+        emit({ ...receipt(true, drain.code, "Resident admission restored on the same live resident; no target launch was authorized."),
+          phase: "resumed", outcome: "resumed", unchanged: false, transitionAttempted: true,
+          drain: publicDrain(durable), rollback: { status: "not-attempted", reason: "same-resident-admission-restored" } });
+        return 0;
+      } finally { clearTimeout(timer); }
+    }
+    if (expected === null || target === null) return refuse("INVALID_ARGUMENTS", `All four flags are required. ${usage}`);
     // Check both immutable loaded-path fields before the capability check so a
     // legacy owner can still prove a mismatch. Never use config.fabricExtensionPath.
-    if ((owner.releaseRoot !== undefined && owner.releaseRoot !== expected) ||
-        (owner.fabricExtensionPath !== undefined && owner.fabricExtensionPath !== path.join(expected, "dist/index.js"))) {
+    if (!resumeRequested && ((owner.releaseRoot !== undefined && owner.releaseRoot !== expected) ||
+        (owner.fabricExtensionPath !== undefined && owner.fabricExtensionPath !== path.join(expected!, "dist/index.js")))) {
       refuse("EXPECTED_RELEASE_MISMATCH", "Immutable owner releaseRoot/fabricExtensionPath does not match --expected-release");
     }
     // Optional only for existing uncontained cooperative hosts. An advertised

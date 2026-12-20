@@ -10,12 +10,14 @@ import { ParticipantDirectory } from "../src/topology/participant-directory.js";
 import { ResidentHost } from "../src/residency/host.js";
 import { ResidentActorClient } from "../src/residency/actor-client.js";
 import { processStartTime } from "../src/residency/process-identity.js";
-import { mainGenerationPath, residentLaunchSpec, type ResidentMainGeneration } from "../src/residency/handover.js";
+import { mainGenerationPath, residentLaunchSpec, writeLaunchSnapshot, type ResidentMainGeneration } from "../src/residency/handover.js";
 import { readResidentDrainReceipt, residentDrainReceiptPath, type ResidentDrainIntent, type ResidentDrainReceipt } from "../src/residency/drain.js";
 import { readResidentGenerationExit, residentGenerationExitPath } from "../src/residency/generation-exit.js";
 import { residentRoot, type ResidentCommand, type ResidentCommandResponse, type ResidentHostConfig, type ResidentHostOwner } from "../src/residency/protocol.js";
 import type { AttemptContainment } from "../src/residency/attempt-containment-contract.js";
 import { residentDrainTemp } from "./helpers/resident-drain-temp.js";
+import { getAgentRunner, registerAgentRunner, type FabricWorkerRunner } from "../src/runners.js";
+import { main as residentDrainCli, type ResidentDrainReceipt as CliDrainReceipt } from "../src/resident-drain-cli.js";
 
 // Keep: data safety and the host/file-command trust boundary. No worker/target is
 // launched or signalled. All product deletion is guarded inside the private temp.
@@ -391,6 +393,104 @@ describe.skipIf(process.platform !== "linux")("explicit graceful resident drain 
       expect(resume).not.toHaveBeenCalled(); expect(close).not.toHaveBeenCalled(); expect(f.idle).not.toHaveBeenCalled();
       await expect(f.host.actors.create({ name: "still-held", instructions: "Never run", residency: "durable" })).rejects.toThrow(/held/);
     } finally { await f.close(); }
+  });
+
+  it("resumes a live needs-operator exit hold through the CLI and executes one queued actor input exactly once", async () => {
+    const f = await fixture();
+    const launches: Array<{ files: { logFile: string; statusFile: string }; sessionFile?: string }> = [];
+    const moduleFile = path.join(f.root, "drain-resume-runner.mjs");
+    fs.writeFileSync(moduleFile, "export {};\n", { mode: 0o600 });
+    const runner: FabricWorkerRunner = {
+      id: "drain-resume-proof", kind: "worker", label: "Drain resume proof",
+      capabilities: { ...getAgentRunner("veda")!.capabilities, imageInput: false, persistentSessions: true },
+      residentModule: moduleFile,
+      launch(context) {
+        const file = path.join(context.runDirectory, "resume-proof-context.json");
+        fs.writeFileSync(file, JSON.stringify(context));
+        launches.push({ files: { logFile: context.files.logFile, statusFile: context.files.statusFile },
+          ...(context.sessionFile ? { sessionFile: context.sessionFile } : {}) });
+        return { workerPath: path.resolve("tests/fixtures/persistent-custom-runner-worker.mjs"), workerArguments: [file] };
+      },
+    };
+    const unregister = registerAgentRunner(runner);
+    const invoke = async (argv: string[]) => {
+      const lines: string[] = [];
+      const code = await residentDrainCli(argv, { out: text => lines.push(text) }, undefined, { timeoutMs: 1_000 });
+      expect(lines).toHaveLength(1);
+      return { code, result: JSON.parse(lines[0]!) as CliDrainReceipt };
+    };
+    const argv = ["--resident", f.config.residencyRoot, "--mesh-root", f.config.meshRoot,
+      "--expected-release", path.join(f.root, "A"), "--target-release", path.join(f.root, "B")];
+    try {
+      writeLaunchSnapshot(f.config.residencyRoot, f.previous);
+      f.host.actors.pauseForRelease(); // activation-only: accepted queue stays queued, no worker starts
+      const actor = await f.host.actors.create({ name: "resume-proof", instructions: "Acknowledge", residency: "durable",
+        delivery: "mailbox", tools: [], runner: runner.id });
+      const queuedId = f.host.actors.tell(actor.id, "queued until resumed").messageId;
+      expect(f.host.actors.status(actor.id)).toMatchObject({ queued: 1 });
+      expect(f.host.actors.messages(actor.id).filter(message => message.direction === "out")).toEqual([]);
+      const checkpoint = vi.spyOn(f.host.actors, "releaseCheckpointReceipt")
+        .mockImplementation(() => { throw new Error("fixture checkpoint disk mismatch"); });
+      const response = await f.drain();
+      const held = await f.terminal(response.drain!);
+      expect(held).toMatchObject({ phase: "needs-operator", outcome: "needs-operator", admissionHeld: true, terminal: true });
+      checkpoint.mockRestore();
+      expect(f.host.actors.releaseAdmissionHeld).toBe(true);
+
+      // RED baseline: no existing CLI action returns the still-live held resident to service.
+      const refused = await invoke(argv);
+      expect(refused.code).not.toBe(0);
+      expect(refused.result).toMatchObject({ ok: false, phase: "refused", outcome: "refused", code: "DRAIN_BUSY" });
+      expect(f.host.actors.releaseAdmissionHeld).toBe(true);
+      expect(f.host.actors.status(actor.id)).toMatchObject({ queued: 1 });
+      expect(launches).toEqual([]);
+
+      // A receipt whose resident birth no longer matches the live owner refuses typed.
+      const receiptPath = residentDrainReceiptPath(f.config.residencyRoot, held.id);
+      const rawReceipt = fs.readFileSync(receiptPath, "utf8");
+      const tampered = JSON.parse(rawReceipt) as ResidentDrainReceipt;
+      fs.writeFileSync(receiptPath, JSON.stringify({ ...tampered,
+        owner: { ...tampered.owner, pid: tampered.owner.pid + 1, processStartTime: "1" } }));
+      const mismatched = await invoke([...argv, "--resume", "--drain", held.id]);
+      expect(mismatched.code).not.toBe(0);
+      expect(mismatched.result).toMatchObject({ ok: false, code: "SUCCESSOR_GENERATION_PRESENT" });
+      expect(f.host.actors.releaseAdmissionHeld).toBe(true);
+      fs.writeFileSync(receiptPath, rawReceipt);
+
+      const output = new Promise<string>(resolveOutput => {
+        let unsubscribe = () => {};
+        const check = () => {
+          const out = f.host.actors.messages(actor.id).filter(message => message.direction === "out");
+          if (out.length) { unsubscribe(); resolveOutput(out[0]!.text ?? ""); }
+        };
+        unsubscribe = f.host.actors.subscribe(check);
+        check();
+      });
+      const resumed = await invoke([...argv, "--resume"]);
+      expect(resumed.code).toBe(0);
+      expect(resumed.result).toMatchObject({ ok: true, phase: "resumed", outcome: "resumed", code: "DRAIN_RESUMED",
+        unchanged: false, transitionAttempted: true,
+        drain: { id: held.id, terminal: true, admissionHeld: false, resumedAt: expect.any(Number) } });
+      expect(await output).toBe("ACK 1: resume-proof");
+      expect(readResidentDrainReceipt(f.config.residencyRoot, held.id)).toMatchObject({ phase: "resumed", outcome: "resumed",
+        code: "DRAIN_RESUMED", admissionHeld: false, terminal: true, resumedAt: expect.any(Number) });
+      expect(f.host.actors.releaseAdmissionHeld).toBe(false);
+      expect(f.host.actors.messages(actor.id).filter(message => message.direction === "out").map(message => message.text))
+        .toEqual(["ACK 1: resume-proof"]);
+      expect(f.host.actors.messages(actor.id).filter(message => message.direction === "in").map(message => message.id)).toEqual([queuedId]);
+      expect(f.host.actors.status(actor.id)).toMatchObject({ queued: 0 });
+      expect(launches).toHaveLength(1);
+      const context = launches[0]!;
+      const workerLog = fs.readFileSync(context.files.logFile, "utf8").trim().split("\n").map(line => JSON.parse(line) as { type?: string });
+      expect(workerLog.filter(entry => entry.type === "message_end")).toHaveLength(1);
+      expect(JSON.parse(fs.readFileSync(context.sessionFile!, "utf8"))).toBe(1);
+
+      // A resumed terminal receipt is no longer eligible; a second resume refuses typed without touching A.
+      const again = await invoke([...argv, "--resume", "--drain", held.id]);
+      expect(again.code).not.toBe(0);
+      expect(again.result).toMatchObject({ ok: false, code: "DRAIN_RESUME_NOT_ELIGIBLE" });
+      expect(launches).toHaveLength(1);
+    } finally { unregister(); await f.close(); }
   });
 
   it("bounds checkpoint grace without reopening admission or allowing a late exit", async () => {

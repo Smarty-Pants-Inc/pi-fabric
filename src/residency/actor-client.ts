@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readCallerWorkItem } from "../agents/child-env.js";
 import { parseWorkItem } from "../agents/work-item.js";
 import { requireActorRunner } from "../agents/runner-registry.js";
-import type { ResidentDrainIntent } from "./drain.js";
+import type { ResidentDrainIntent, ResidentDrainResumeIntent } from "./drain.js";
 import { ResidentRequestExpiredError } from "./request-expiry.js";
 import { FabricModelClassDeniedError, FabricModelDeniedError } from "../core/model-policy.js";
 import { ActorSessionResetCancelledError } from "../actors/session-reset-error.js";
@@ -192,15 +192,22 @@ export class ResidentActorClient {
       requestId: randomUUID(), rootId: this.#rootId, createdAt: Date.now() }, signal);
   }
 
+  /** Restore admission on the same live resident whose terminal drain receipt still holds it. */
+  async resumeDrain(intent: ResidentDrainResumeIntent, signal?: AbortSignal): Promise<ResidentCommandResponse> {
+    return this.#send({ ...intent, format: RESIDENT_ACTOR_COMMAND_FORMAT, operation: "resumeDrain",
+      requestId: randomUUID(), rootId: this.#rootId, createdAt: Date.now() }, signal);
+  }
+
   async #send(command: ResidentCommand, signal?: AbortSignal, onDispatched?: () => void): Promise<ResidentCommandResponse> {
     // Do not pull the optional handover/artifact engine into idle proxy startup.
-    const drainProtocol = command.operation === "releaseDrain" ? await import("./drain.js") : undefined;
+    const drainProtocol = command.operation === "releaseDrain" || command.operation === "resumeDrain"
+      ? await import("./drain.js") : undefined;
     if (!this.isLive()) throw new Error("Root resident host is not live");
     const owner = readJson<ResidentHostOwner>(this.#ownerPath);
     if (!owner) throw new Error("Root resident host is not live");
     assertResidentCommandSupported(owner, command.operation);
     assertResidentDropQueuedSupported(owner, command);
-    if (command.operation === "releaseDrain") {
+    if (command.operation === "releaseDrain" || command.operation === "resumeDrain") {
       if (owner.drain?.abi !== drainProtocol!.RESIDENT_DRAIN_ABI) throw new ResidentCommandUnsupportedError("The loaded resident lacks cooperative drain support; no request was dispatched");
       const expected = command.expected;
       if (owner.releaseRoot !== expected.releaseRoot || owner.configDigest !== expected.configDigest ||
@@ -208,7 +215,7 @@ export class ResidentActorClient {
           owner.pid !== expected.owner.pid || owner.processStartTime !== expected.owner.processStartTime ||
           owner.token !== expected.owner.token || owner.hostId !== expected.owner.hostId ||
           owner.handover?.abi !== "fabric-resident-1" || !drainProtocol!.sameDrainLauncher(owner.handover.launcher, expected.launcher)) {
-        throw new Error("Resident drain owner/launch fence changed; no request was dispatched");
+        throw new Error(`Resident ${command.operation === "resumeDrain" ? "resume" : "drain"} owner/launch fence changed; no request was dispatched`);
       }
     }
     if (owner.requestFence !== 1) {
@@ -284,6 +291,20 @@ export class ResidentActorClient {
                   drainProtocol!.sameDrainLauncher(drain.launcher, command.expected.launcher) &&
                   drain.previous?.releaseRoot === command.expected.releaseRoot && drain.previous.digest === command.expected.configDigest &&
                   JSON.stringify(drain.target) === JSON.stringify(command.target) && JSON.stringify(drain.main) === JSON.stringify(command.main)) {
+                dispatched = false; // a later outer abort must not abandon this known pre-effect refusal
+                return response;
+              }
+            }
+            if (command.operation === "resumeDrain") {
+              const drain = response.drain;
+              if (drain?.abi === drainProtocol!.RESIDENT_DRAIN_ABI && drain.rootId === command.rootId &&
+                  drain.id === command.drainId &&
+                  drain.phase === "refused" && drain.outcome === "refused" && drain.terminal === true &&
+                  typeof drain.admissionHeld === "boolean" &&
+                  Number.isFinite(drain.at) && Number.isFinite(drain.deadlineAt) && typeof drain.code === "string" && typeof drain.reason === "string" &&
+                  drainProtocol!.sameDrainOwner(drain.owner, command.expected.owner) &&
+                  drainProtocol!.sameDrainLauncher(drain.launcher, command.expected.launcher) &&
+                  drain.previous?.releaseRoot === command.expected.releaseRoot && drain.previous.digest === command.expected.configDigest) {
                 dispatched = false; // a later outer abort must not abandon this known pre-effect refusal
                 return response;
               }

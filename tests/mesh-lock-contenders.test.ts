@@ -150,10 +150,10 @@ it.each(["file", "sqlite"] as const)("16 real %s-state contenders preserve CAS c
 const FILE_FIFO_REAL_1S_CHILD = `
 const fs = await import("node:fs");
 const { MeshStore, isMeshLockTimeout } = await import(process.argv[1]);
-const [root, writer] = process.argv.slice(2);
+const [root, writer, pauseMarker] = process.argv.slice(2);
 const store = new MeshStore(root, 65536, 1000, { stateBackend: "file", lockTimeoutMs: 1000 });
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
-const report = { pid: process.pid, writer, completed: 0, typedTimeouts: 0, intervals: [] };
+const report = { pid: process.pid, writer, completed: 0, typedTimeouts: 0, intervals: [], timeouts: [] };
 const go = new Promise(resolve => process.stdin.once("data", resolve));
 process.stdout.write("ready " + process.pid + "\\n");
 await go;
@@ -161,28 +161,43 @@ process.stdin.pause();
 try {
   for (let i = 0; i < 100; i++) {
     const id = writer + "/" + i;
-    await store.exclusive(() => {
-      const start = process.hrtime.bigint();
-      Atomics.wait(sleepCell, 0, 0, i % 5 + 1);
-      fs.appendFileSync(root + "/committed", id + "\\n");
-      report.intervals.push({ id, start: start.toString(), end: process.hrtime.bigint().toString() });
-    }, 1000);
-    report.completed++;
+    const arrivedAt = process.hrtime.bigint();
+    try {
+      await store.exclusive(() => {
+        const start = process.hrtime.bigint();
+        // Pause one holder once roughly 300 commits (20 writers x 15) are done.
+        if (pauseMarker && writer === "writer-0" && i === 15) {
+          fs.writeFileSync(pauseMarker, String(process.pid), { flag: "wx" });
+          process.kill(process.pid, "SIGSTOP");
+        }
+        Atomics.wait(sleepCell, 0, 0, i % 5 + 1);
+        fs.appendFileSync(root + "/committed", id + "\\n");
+        report.intervals.push({ id, start: start.toString(), end: process.hrtime.bigint().toString(), arrivedAt: arrivedAt.toString() });
+      }, 1000);
+      report.completed++;
+    } catch (error) {
+      if (!isMeshLockTimeout(error)) throw error;
+      report.typedTimeouts++;
+      report.timeouts.push({ id, arrivedAt: arrivedAt.toString(), timedOutAt: process.hrtime.bigint().toString(),
+        code: error.code, name: error.name });
+    }
   }
-} catch (error) {
-  if (isMeshLockTimeout(error)) report.typedTimeouts++;
-  throw error; // The first failed acquisition is fatal: no retry, skipped ID, or accepted timeout.
 } finally {
   store.closeState();
   process.stdout.write(JSON.stringify(report) + "\\n");
 }
 `;
 
-it("FILE FIFO real 1s regression: 20 processes each commit 100 exclusive acquisitions without timeouts", async () => {
+async function runFileFifoReal1s(pauseHolder: boolean): Promise<void> {
+  const BUDGET_MS = 1000;
+  const MIN_HOLD_OVERLAP_MS = 750;
+  const PAUSE_MS = 1200;
   type FifoReport = { pid: number; writer: string; completed: number; typedTimeouts: number;
-    intervals: { id: string; start: string; end: string }[] };
+    intervals: { id: string; start: string; end: string; arrivedAt: string }[];
+    timeouts: { id: string; arrivedAt: string; timedOutAt: string; code?: string; name?: string }[] };
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-file-fifo-real-1s-"));
   const root = path.join(scratch, "mesh"), module = path.join(scratch, "child.mjs");
+  const pauseMarker = pauseHolder ? path.join(scratch, "pause-holder") : undefined;
   const children: ReturnType<typeof spawn>[] = [], exits: Promise<void>[] = [], ready: Promise<number>[] = [];
   try {
     fs.mkdirSync(root);
@@ -190,7 +205,7 @@ it("FILE FIFO real 1s regression: 20 processes each commit 100 exclusive acquisi
       resolveDir: process.cwd() }, bundle: true, platform: "node", format: "esm", outfile: module });
     const reports = Array.from({ length: 20 }, (_, index) => {
       const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", FILE_FIFO_REAL_1S_CHILD,
-        pathToFileURL(module).href, root, "writer-" + index], { stdio: ["pipe", "pipe", "pipe"], timeout: 45000, killSignal: "SIGKILL",
+        pathToFileURL(module).href, root, "writer-" + index, ...(pauseMarker ? [pauseMarker] : [])], { stdio: ["pipe", "pipe", "pipe"], timeout: 45000, killSignal: "SIGKILL",
         env: { ...process.env, PI_FABRIC_MESH_STATE_BACKEND: "file", PI_CODING_AGENT_DIR: scratch } });
       children.push(child);
       let stdout = "", stderr = "";
@@ -215,34 +230,84 @@ it("FILE FIFO real 1s regression: 20 processes each commit 100 exclusive acquisi
     expect(new Set(pids).size).toBe(20);
     expect(pids).toEqual(children.map(child => child.pid));
     children.forEach(child => child.stdin!.end("go\n"));
+    if (pauseMarker) {
+      const waitStart = performance.now();
+      while (!fs.existsSync(pauseMarker)) {
+        if (performance.now() - waitStart > 30000) throw new Error("paused holder did not reach its hold");
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      const stoppedPid = Number(fs.readFileSync(pauseMarker, "utf8"));
+      expect(pids).toContain(stoppedPid);
+      expect(Number(fs.readFileSync(path.join(root, ".lock", "owner"), "utf8").split("\n")[1])).toBe(stoppedPid);
+      const pauseStart = performance.now();
+      while (performance.now() - pauseStart < PAUSE_MS) await new Promise(resolve => setTimeout(resolve, 10));
+      process.kill(stoppedPid, "SIGCONT");
+    }
     const results = await completed;
     expect(results.map(result => result.pid)).toEqual(pids);
     expect(results.map(result => result.writer)).toEqual(Array.from({ length: 20 }, (_, i) => "writer-" + i));
-    for (const result of results) {
-      expect(result.typedTimeouts).toBe(0);
-      expect(result.completed).toBe(100);
-      expect(result.intervals).toHaveLength(100);
-      expect(result.intervals.map(interval => interval.id)).toEqual(Array.from({ length: 100 }, (_, i) => result.writer + "/" + i));
-    }
+    const emitted = results.flatMap(result => [
+      ...result.intervals.map(interval => interval.id),
+      ...result.timeouts.map(timeout => timeout.id),
+    ]).sort();
     const expected = results.flatMap(result => Array.from({ length: 100 }, (_, i) => result.writer + "/" + i)).sort();
-    const committed = fs.readFileSync(path.join(root, "committed"), "utf8").trim().split("\n");
-    expect(committed).toHaveLength(2000);
-    expect(new Set(committed).size).toBe(2000);
-    expect([...committed].sort()).toEqual(expected);
+    expect(emitted).toEqual(expected);
+    for (const result of results) {
+      expect(result.completed, result.writer + " completed + timed out").toBe(result.intervals.length);
+      expect(result.typedTimeouts, result.writer + " typed timeouts recorded").toBe(result.timeouts.length);
+      expect(result.completed + result.typedTimeouts, result.writer + " attempted all 100").toBe(100);
+      const ids = result.intervals.map(interval => Number(interval.id.split("/").at(-1)));
+      expect(ids).toEqual([...ids].sort((a, b) => a - b));
+    }
+    const committed = fs.existsSync(path.join(root, "committed"))
+      ? fs.readFileSync(path.join(root, "committed"), "utf8").trim().split("\n").filter(Boolean) : [];
     const intervals = results.flatMap(result => result.intervals)
-      .map(interval => ({ ...interval, start: BigInt(interval.start), end: BigInt(interval.end) }))
-      .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
-    expect(intervals).toHaveLength(2000);
-    expect(intervals.map(interval => interval.id).sort()).toEqual(expected);
-    for (let i = 0; i < intervals.length; i++) {
-      const interval = intervals[i]!;
-      const previous = intervals[i - 1];
+      .map(interval => ({ id: interval.id, start: BigInt(interval.start), end: BigInt(interval.end), arrivedAt: BigInt(interval.arrivedAt) }));
+    expect(committed).toHaveLength(intervals.length);
+    expect(new Set(committed).size).toBe(intervals.length);
+    expect([...committed].sort()).toEqual(intervals.map(interval => interval.id).sort());
+    const ordered = [...intervals].sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+    for (let i = 0; i < ordered.length; i++) {
+      const interval = ordered[i]!;
+      const previous = ordered[i - 1];
       expect(interval.end).toBeGreaterThan(interval.start);
       if (previous) expect(interval.start, "overlapping critical sections: " + previous.id + " / " + interval.id)
         .toBeGreaterThanOrEqual(previous.end);
     }
+    const timeouts = results.flatMap(result => result.timeouts)
+      .map(timeout => ({ ...timeout, arrivedAt: BigInt(timeout.arrivedAt), timedOutAt: BigInt(timeout.timedOutAt) }));
+    // A timeout blames the lock only when a later arrival overtook the waiter, or when holds overlapping its
+    // wait window cover clearly less than the 1s budget; a paused holder makes holds cover the whole budget.
+    const lostTime: string[] = [];
+    for (const timeout of timeouts) {
+      const overtakenBy = intervals.filter(interval => interval.arrivedAt > timeout.arrivedAt && interval.start < timeout.timedOutAt);
+      let overlapNs = 0n;
+      for (const interval of intervals) {
+        const start = interval.start > timeout.arrivedAt ? interval.start : timeout.arrivedAt;
+        const end = interval.end < timeout.timedOutAt ? interval.end : timeout.timedOutAt;
+        if (end > start) overlapNs += end - start;
+      }
+      const overlapMs = Number(overlapNs / 1_000_000n);
+      const waitedMs = Number((timeout.timedOutAt - timeout.arrivedAt) / 1_000_000n);
+      if (overtakenBy.length > 0) {
+        lostTime.push(`${timeout.id} timed out after ${waitedMs}ms and was overtaken by later arrival(s) ` +
+          overtakenBy.slice(0, 3).map(interval => `${interval.id}@${Number((interval.start - timeout.arrivedAt) / 1_000_000n)}ms`).join(", "));
+      } else if (overlapMs < MIN_HOLD_OVERLAP_MS) {
+        lostTime.push(`${timeout.id} timed out after ${waitedMs}ms with only ${overlapMs}ms of ${BUDGET_MS}ms budget spent inside holds`);
+      }
+    }
+    if (pauseHolder) expect(timeouts.length, "paused holder forces queued waiters to exhaust their budget").toBeGreaterThan(0);
+    console.log(JSON.stringify({ pauseHolder, processes: 20, attempts: 2000, completed: intervals.length, timeouts: timeouts.length,
+      budgetMs: BUDGET_MS, minHoldOverlapMs: MIN_HOLD_OVERLAP_MS, lostTime }));
+    expect(lostTime, "lock lost time, not runner pauses").toEqual([]);
   } finally {
     children.forEach(child => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
     await Promise.all(exits); fs.rmSync(scratch, { recursive: true, force: true });
   }
-}, 60000);
+}
+
+it("FILE FIFO real 1s regression: 20 processes each commit 100 exclusive acquisitions under the real 1s budget",
+  () => runFileFifoReal1s(false), 60000);
+
+it("FILE FIFO real 1s regression: a paused holder is not lock unfairness",
+  () => runFileFifoReal1s(true), 60000);

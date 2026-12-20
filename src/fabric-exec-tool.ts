@@ -87,8 +87,6 @@ import {
 } from "./ui/row-balance.js";
 import { observeAnimationRows, type SpinnerTimerState, updateSpinner } from "./ui/spinner.js";
 import type { FabricToolDisplayController } from "./ui/tool-display.js";
-import { boundModelOutput, formatResidentOutcomePriority, modelOutputBudget } from "./output-budget.js";
-import { formatFabricValue } from "./ui/structured.js";
 import { countNewlines } from "./util.js";
 
 const RESULT_FORMATS = ["auto", "yaml", "json", "text"] as const;
@@ -989,6 +987,13 @@ export const createFabricExecTool = (
       const runtimeErrorDisplay = result.error
         ? `Runtime error: ${result.error}${runtimeRecoveryHint ? `\n\n${runtimeRecoveryHint}` : ""}`
         : undefined;
+      const [
+        { formatFabricValue },
+        { boundModelOutput, formatResidentOutcomePriority, modelOutputBudget },
+      ] = await Promise.all([
+        import("./ui/structured.js"),
+        import("./output-budget.js"),
+      ]);
       const fullFormattedValue = formatFabricValue(result.value, selectedResultFormat);
       const failureProgress = formatFailureProgress(result.trace);
       const residentPriority = result.residentOutcomes?.length

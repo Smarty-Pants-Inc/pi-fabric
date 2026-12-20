@@ -105,6 +105,9 @@ const lazyEntryPoints = [
   // First-use host custody and participant snapshots keep stable lazy paths.
   "src/topology/host-leases.ts",
   "src/topology/participant-view.ts",
+  // Launch-role binding and peer wait/listed status load on their first session/event use.
+  "src/topology/project-identity.ts",
+  "src/topology/peer-settle.ts",
   // NATS-only local projection is loaded when a NATS directory starts, not for FILE sessions.
   "src/topology/nats-local-projection.ts",
   "src/storage/private-dir.ts",
@@ -185,7 +188,10 @@ const lazyEntryPoints = [
   "src/ui/model-picker.ts",
   // First-use prewalk picker (/fabric prewalk); stable path keeps it out of startup.
   "src/ui/fabric-model-selector.ts",
+  // Value formatting and bounded artifact output load when a result is first rendered.
+  "src/ui/structured.ts",
   "src/ui/settings.ts",
+  "src/output-budget.ts",
   "src/worker/event-projection.ts",
   "src/worker/activation-window.ts",
   "src/worker/activation-compaction.ts",

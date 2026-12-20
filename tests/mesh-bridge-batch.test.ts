@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StoreBridgeSide, type BridgePresence } from "../src/mesh/bridge.js";
-import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
+import { MeshStore, type MeshBatchOperation, type MeshIdentity } from "../src/mesh/store.js";
 import { COMMIT_OUTBOX_PREFIX } from "../src/mesh/commit-outbox.js";
 import { readHostLeases, removeHostLease, STATE_LEASE_RENEW_MS, writeHostLease } from "../src/topology/host-leases.js";
 
@@ -38,7 +38,8 @@ const fleet = (n: number, now: number, sampled: (i: number) => boolean = () => t
 };
 
 // The former per-record path for this admitted fleet: hosts, participants, leases, withdrawals.
-// Keeping the reference on put/delete detects changes in revisions and owner attribution too.
+// Keeping the reference on one batch per pass detects changes in revisions and owner attribution too.
+const referenceIdentity: MeshIdentity = { id: "session:bridge-batch-reference", name: "main", kind: "main" };
 const perRecord = async (store: MeshStore, presence: BridgePresence, now: number) => {
   const wanted = new Map<string, { value: Record<string, unknown>; identity: MeshIdentity }>();
   // Observed at this pass (liveAt = now): a sampled origin's remaining source life, capped at 15 s.
@@ -55,12 +56,13 @@ const perRecord = async (store: MeshStore, presence: BridgePresence, now: number
   }
   const old = [...store.listAll("topology/hosts/"), ...store.listAll("topology/participants/")];
   const settled = (v: Record<string, unknown>) => JSON.stringify({ ...v, updatedAt: undefined, expiresAt: undefined });
+  const ops: MeshBatchOperation[] = [];
   for (const [k, { value, identity }] of wanted) {
     const existing = store.get(k);
     const before = existing?.value as Record<string, unknown> | undefined;
     if (before && settled(before) === settled(value) && (k.startsWith("topology/hosts/")
       ? now - Number(before.updatedAt) < STATE_LEASE_RENEW_MS : before.updatedAt === value.updatedAt)) continue;
-    await store.put({ key: k, value, identity });
+    ops.push({ kind: "put", key: k, value, identity });
   }
   for (const host of presence.hosts) {
     const { record, expiresAt, observedAt } = host;
@@ -74,8 +76,9 @@ const perRecord = async (store: MeshStore, presence: BridgePresence, now: number
   for (const entry of old) {
     if (wanted.has(entry.key)) continue;
     if (entry.key.startsWith("topology/hosts/")) removeHostLease(store.root, (entry.value as { id: string }).id);
-    await store.delete({ key: entry.key, ifVersion: entry.version });
+    ops.push({ kind: "delete", key: entry.key, ifVersion: entry.version });
   }
+  if (ops.length > 0) await store.writeBatch({ identity: referenceIdentity, ops });
 };
 
 const io = (store: MeshStore) => {

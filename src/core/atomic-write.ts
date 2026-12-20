@@ -943,7 +943,9 @@ export const emitMeshJournalAlarm = (alarm: Parameters<typeof meshJournalAlarmLi
   diagnostic = meshDiagnostic): void => {
   const line = meshJournalAlarmLine(alarm);
   diagnostic(line);
-  mirrorMeshJournalLine(line, diagnostic !== meshDiagnostic || diagnosticsReachStderr());
+  // Only the default sink writes stderr, and only when diagnostics are not diverted. A custom sink (a private-log
+  // sink, for one) never wrote it there, so a journal-backed stderr does not hold the line and the copy is needed.
+  mirrorMeshJournalLine(line, diagnostic === meshDiagnostic && diagnosticsReachStderr());
 };
 
 /** A log-safe description of a deferred write (pi-fabric#893 round 3). Only a typed WAL-cap refusal selects the

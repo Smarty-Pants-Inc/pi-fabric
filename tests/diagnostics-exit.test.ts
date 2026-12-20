@@ -169,7 +169,9 @@ describe("principal diagnostics across process.exit", () => {
     const result = run("tui-journal-alarm", { SMARTY_ROLE: "project-agent" });
     expect(result.status).toBe(0);
     expect(result.stderr).not.toContain("JOURNAL-MARKER");
-    expect(result.stdout).toContain("/usr/bin/systemd-cat --identifier");
+    // The independent journal writer exists only on Linux; elsewhere nothing is invoked.
+    if (process.platform === "linux") expect(result.stdout).toContain("/usr/bin/systemd-cat --identifier");
+    else expect(result.stdout).toContain("MIRRORED []");
     expect(records(result.file)).toContainEqual(expect.objectContaining({ level: "warning",
       message: expect.stringContaining("JOURNAL-MARKER") }));
   });

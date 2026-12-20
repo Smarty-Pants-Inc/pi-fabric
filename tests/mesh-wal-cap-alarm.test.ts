@@ -1,3 +1,4 @@
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { STATE_BACKEND_FACTORIES } from "../src/mesh/state-backend.js";
 import { StateFile } from "../src/mesh/state-file.js";
 import { MeshStateWalCapError } from "../src/mesh/state-sqlite.js";
 import { MESH_WAL_CAP_ALARM_TOPIC, MeshStore, type MeshIdentity } from "../src/mesh/store.js";
+import { setDiagnosticsTerminalOwned } from "../src/core/diagnostics.js";
 import { parse9729 } from "./helpers/alarm-contract.js";
 
 // smarty-dev#7451 item 6: a write the SQLite WAL cap refuses raises an in-product alarm, not only a bridge log line.
@@ -65,6 +67,26 @@ describe("mesh WAL-cap alarm (smarty-dev#7451 item 6)", () => {
     state.pinned = false;
     await store.put({ key: "a/b", value: 10, identity });
     expect(alarms()).toHaveLength(2);
+  });
+
+  it.runIf(process.platform === "linux")("a TUI Main with journal-backed stderr and no recipient sends the WAL-cap alarm to the journal, not the pane", async () => {
+    vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", "");
+    const stat = fs.fstatSync(2, { bigint: true });
+    vi.stubEnv("JOURNAL_STREAM", `${stat.dev}:${stat.ino}`);
+    const journal: string[] = [];
+    vi.spyOn(childProcess, "execFile").mockImplementation(((file: string, args: string[]) => {
+      journal.push([file, ...args].join(" "));
+      return { unref() {}, stdin: { on() {}, end() {} } } as unknown as childProcess.ChildProcess;
+    }) as typeof childProcess.execFile);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store } = cappedStore();
+    setDiagnosticsTerminalOwned(true);
+    try {
+      await expect(store.put({ key: "a/b", value: 1, identity })).rejects.toMatchObject({ code: "FABRIC_MESH_STATE_WAL_CAP" });
+    } finally { setDiagnosticsTerminalOwned(false); }
+    expect(journal).toEqual([expect.stringMatching(/^\/usr\/bin\/systemd-cat --identifier /)]);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes("WAL cap"))).toHaveLength(0);
+    expect(store.read({ topic: MESH_WAL_CAP_ALARM_TOPIC })).toHaveLength(0);
   });
 
   it("reports unavailable sizes for a bridge-reconstructed cap error without logging undefined", async () => {

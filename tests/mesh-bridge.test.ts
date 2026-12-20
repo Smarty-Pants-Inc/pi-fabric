@@ -196,6 +196,25 @@ const waitFor = async (check: () => boolean): Promise<void> => {
   expect(check()).toBe(true);
 };
 
+describe("presence copy reconciliation", () => {
+  it("keeps a newer participant copy without reporting a conflicting-copy drop", async () => {
+    const { far, hub, bridge, remote } = setup();
+    const root = await addRoot(far, "remote");
+    const key = `topology/participants/${hash(root.identity.id)}`;
+    const state = far.get(key)!;
+    const newerAt = state.updatedAt + 1;
+    writeParticipantFile(far.root, { key, version: state.version + 1, updatedAt: newerAt, updatedBy: root.identity,
+      value: { ...(state.value as Record<string, unknown>), status: "running", updatedAt: newerAt } });
+    const scanned = await remote.presence();
+    expect(scanned.partial).not.toBe(true);
+    expect(scanned.droppedCount ?? 0).toBe(0);
+    expect(scanned.droppedReasons).toBeUndefined();
+    expect(scanned.participants).toMatchObject([{ id: root.identity.id, status: "running" }]);
+    await bridge.syncPresence();
+    expect(hub.get(key)?.value).toMatchObject({ id: root.identity.id, status: "running", remoteHost: "forge" });
+  });
+});
+
 describe("safe WAL-cap diagnostics through bridge transport", () => {
   const secret = "REVIEW_SYNTHETIC_READER_SECRET";
   const walBytes = 120 * 1024 * 1024;

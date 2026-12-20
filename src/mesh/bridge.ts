@@ -968,6 +968,14 @@ const participantCopyDigest = (value: FabricParticipantRecord): string =>
   contentDigest({ ...value, updatedAt: undefined, expiresAt: undefined,
     turns: undefined, toolCalls: undefined, usage: undefined, currentTool: undefined });
 
+/** Identity, ownership and routing binding of a participant copy. A difference here is a real
+ * conflict even when one copy is newer: no timestamp proves which owner or address is right. */
+const participantCopyBindingDigest = (value: FabricParticipantRecord): string =>
+  contentDigest({ format: value.format, id: value.id, kind: value.kind, rootId: value.rootId,
+    parentId: value.parentId, ownerHostId: value.ownerHostId, ownerIdentityId: value.ownerIdentityId,
+    ownerIncarnation: value.ownerIncarnation, name: value.name, sessionId: value.sessionId,
+    remoteHost: value.remoteHost, bridgeVia: value.bridgeVia });
+
 /**
  * A bridge side over a mesh store on this host. `peer` names the other side: it is the
  * `remoteHost` mark on mirrored records and the `bridge.from` of events it bridges in.
@@ -1736,7 +1744,9 @@ export class StoreBridgeSide implements BridgeSide {
         continue;
       }
       const copy = participantCopies.get(entry.key);
-      if (copy && participantCopyDigest(copy.record) !== participantCopyDigest(participant)) {
+      if (copy && participantCopyDigest(copy.record) !== participantCopyDigest(participant) &&
+        (copy.updatedAt === entry.updatedAt ||
+          participantCopyBindingDigest(copy.record) !== participantCopyBindingDigest(participant))) {
         rawDroppedCount += 1; reasons.add("topology/participants", "conflicting-copy");
       }
       if (!copy || copy.updatedAt <= entry.updatedAt) participantCopies.set(entry.key, { record: participant, updatedAt: entry.updatedAt });

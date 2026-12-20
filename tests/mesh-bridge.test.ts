@@ -87,8 +87,8 @@ const waitForExit = async (child: ReturnType<typeof spawn>, timeoutMs: number): 
 /** A root's canonical id, as Fabric mints it (`session:<session id>`); its host id is the same. */
 const sid = (name: string): string => `session:${name}-00000000`;
 
-const addRoot = async (
-  store: MeshStore, name: string, expiresIn = 15_000,
+const rootSeed = (
+  name: string, expiresIn = 15_000,
   claims: { hostId?: string; id?: string; label?: string; sessionId?: string; cwd?: string; ownerIncarnation?: string } = {},
 ) => {
   const now = Date.now();
@@ -96,12 +96,11 @@ const addRoot = async (
   const sessionId = claims.sessionId ?? name;
   const ownerIncarnation = claims.ownerIncarnation ?? `fixture:${hostId}`;
   const identity: MeshIdentity = { id: claims.id ?? sid(name), name: "main", kind: "main", sessionId };
-  await store.put({
+  const puts = [{
     key: `topology/hosts/${hash(hostId)}`,
     identity,
     value: { format: 1, id: hostId, rootId: identity.id, identity, startedAt: now, updatedAt: now, expiresAt: now + expiresIn },
-  });
-  await store.put({
+  }, {
     key: `topology/participants/${hash(identity.id)}`,
     identity,
     value: {
@@ -109,7 +108,16 @@ const addRoot = async (
       name, label: claims.label ?? name.toUpperCase(), status: "idle", runner: "pi", transport: "host", capabilities: ["steer", "followUp"],
       sessionId, startedAt: now, updatedAt: now, controlProtocol: "v1", ...(claims.cwd ? { cwd: claims.cwd } : {}),
     },
-  });
+  }];
+  return { hostId, identity, ownerIncarnation, puts };
+};
+
+const addRoot = async (
+  store: MeshStore, name: string, expiresIn = 15_000,
+  claims: { hostId?: string; id?: string; label?: string; sessionId?: string; cwd?: string; ownerIncarnation?: string } = {},
+) => {
+  const { hostId, identity, ownerIncarnation, puts } = rootSeed(name, expiresIn, claims);
+  for (const put of puts) await store.put(put);
   return { hostId, identity, ownerIncarnation };
 };
 
@@ -2046,10 +2054,17 @@ describe("mesh bridge", () => {
     // Nine 1.9 MiB roots a side: about 17 MiB of presence, over the 16 MiB frame.
     const { hub, far, bridge, remote, logs } = setup(undefined, { maxEventBytes: 2 * 1024 * 1024, realPipe: true, callTimeoutMs: 240_000 });
     const cwd = "c".repeat(1_900 * 1024);
-    for (let index = 0; index < 9; index++) {
-      await addRoot(far, `far${index}`, 60_000, { cwd });
-      await addRoot(hub, `hub${index}`, 60_000, { cwd });
-    }
+    // Fixture leases outlive the 300_000 ms case timeout; expiry is not under test here.
+    const seedSide = async (store: MeshStore, side: string) => {
+      const roots = Array.from({ length: 9 }, (_, index) => rootSeed(`${side}${index}`, 600_000, { cwd }));
+      await store.writeBatch({
+        identity: roots[0]!.identity,
+        ops: roots.flatMap(({ puts }) => puts.map(({ key, identity, value }) => ({ kind: "put" as const, key, value, identity }))),
+      });
+    };
+    // Seed each side in one batched write instead of 18 full-state puts per side.
+    await seedSide(far, "far");
+    await seedSide(hub, "hub");
     await bridge.start();
     await bridge.step();
     const mirrored = (store: MeshStore) => store.listAll("topology/participants/").filter((e) => (e.value as { remoteHost?: string }).remoteHost).length;

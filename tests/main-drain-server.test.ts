@@ -1,11 +1,13 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MainDrainBindingRequest } from "../src/main-drain/binding.js";
 import { MainDrainControl } from "../src/main-drain/control.js";
 import { callMainDrain, mainDrainSocket } from "../src/main-drain/client.js";
 import { actorRestoreRequest } from "../src/main-drain/actor-restore.js";
+import { mainDrainSocketPath } from "../src/main-drain/protocol.js";
 import { MainDrainServer } from "../src/main-drain/server.js";
 import { peekDrainSlot } from "../src/main-drain/slot.js";
 import { createSeat, SID, type Seat } from "./seat-drain-fixture.js";
@@ -25,6 +27,16 @@ const observe = <T>(promise: Promise<T>) => promise.then(
   reply => ({ reply }),
   error => ({ error }),
 );
+
+/** Leave a genuine dead socket owned by this uid at the Main drain path. */
+const leaveStaleSocket = (socket: string): void => {
+  fs.mkdirSync(path.dirname(socket), { mode: 0o700 });
+  const created = spawnSync(process.execPath, ["-e",
+    `const net = require("node:net"); process.chdir(process.argv[2]); const server = net.createServer(); server.listen(process.argv[1], () => process.exit(0));`,
+    path.basename(socket), path.dirname(socket)], { encoding: "utf8" });
+  expect(created.status, created.stderr).toBe(0);
+  expect(fs.lstatSync(socket).isSocket()).toBe(true);
+};
 
 class SixSecondStopControl extends MainDrainControl {
   readonly handleOrder: Array<Parameters<MainDrainControl["handle"]>[0]> = [];
@@ -93,6 +105,48 @@ class HeldStopControl extends MainDrainControl {
 }
 
 describe.skipIf(!linux)("Main drain server operation lifetime", () => {
+  it("starts when the stale socket vanishes after lstat, so connect gets ENOENT", async () => {
+    const seat = await createSeat({ start: false });
+    seats.push(seat);
+    const socket = mainDrainSocketPath(fs.realpathSync(seat.meshRoot), SID);
+    leaveStaleSocket(socket);
+    const realLstat = fs.lstatSync;
+    let vanished = false;
+    const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      const stat = (realLstat as (...args: unknown[]) => fs.Stats)(file, ...rest);
+      // The old Main's cleanup unlinks its socket after this start's lstat saw it.
+      if (!vanished && String(file) === socket && stat.isSocket()) {
+        vanished = true;
+        fs.unlinkSync(socket);
+      }
+      return stat;
+    }) as never);
+    const server = new MainDrainServer(seat.control);
+    try {
+      expect(await server.start()).toBe("listening");
+      expect(vanished).toBe(true);
+      expect(fs.lstatSync(socket).isSocket()).toBe(true);
+      expect(await callMainDrain(socket, SID, "status", null, 30_000)).toMatchObject({ ok: true, op: "status", sessionId: SID });
+    } finally {
+      lstat.mockRestore();
+      await server.close();
+    }
+  }, 20_000);
+
+  it.skipIf(process.getuid?.() === 0)("keeps MAIN_DRAIN_SOCKET_IN_USE when the probe connect gets EACCES", async () => {
+    const seat = await createSeat({ start: false });
+    seats.push(seat);
+    const socket = mainDrainSocketPath(fs.realpathSync(seat.meshRoot), SID);
+    leaveStaleSocket(socket);
+    fs.chmodSync(socket, 0o000);
+    const server = new MainDrainServer(seat.control);
+    try {
+      expect(await server.start()).toBe("MAIN_DRAIN_SOCKET_IN_USE");
+    } finally {
+      await server.close();
+    }
+  }, 20_000);
+
   it("keeps a real stop-actors reply alive through six seconds and serves queued status afterward", async () => {
     const seat = await createSeat({ start: false });
     seats.push(seat);

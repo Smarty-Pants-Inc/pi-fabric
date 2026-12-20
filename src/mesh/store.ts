@@ -1,6 +1,6 @@
 import type { MeshLockProtocol } from "../config.js";
 import { diagnostics } from "../core/diagnostics.js";
-import { MeshIncarnationPendingError, meshJournalAlarmLine, type MeshOutageAlarm } from "../core/atomic-write.js";
+import { emitMeshJournalAlarm, MeshIncarnationPendingError, type MeshOutageAlarm } from "../core/atomic-write.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -1034,8 +1034,9 @@ export class MeshStore {
             + `${readerCount ?? "unknown"} WAL reader(s))`
           : `mesh state write refused by the SQLite WAL cap (sizes not available; ${readerCount ?? "unknown"} WAL reader(s))`;
         // The journal alarm line #9729 pages on; no mesh root path, no reader pids (pi-fabric#893 rounds 4-5).
-        diagnostics.warn("src/mesh/store.ts", meshJournalAlarmLine({ label: "mesh state writes", state: "outage", sinceMs: now,
-          reason: `SQLite WAL cap: ${text}`, walBytes, capBytes, readerCount }));
+        // Through the journal alarm helper: a line diverted off a TUI-owned pane still gets its journal copy.
+        emitMeshJournalAlarm({ label: "mesh state writes", state: "outage", sinceMs: now,
+          reason: `SQLite WAL cap: ${text}`, walBytes, capBytes, readerCount });
         const from: MeshIdentity = identity ?? { id: `mesh-store:${process.pid}`, name: "Fabric mesh store", kind: "agent" };
         // publish() can throw synchronously (a size or validation refusal): it must never replace the WAL-cap error.
         const recipient = meshAlarmRecipient(); // no recipient: the log line only, never a broadcast

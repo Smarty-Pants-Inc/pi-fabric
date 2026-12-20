@@ -2705,7 +2705,7 @@ export class AgentManager {
     catch (error) {
       // Deferred reconnect cleanup belongs to the presence owner, not a manager
       // poll/retry. Keep the original admission failure as the caller's outcome.
-      console.warn(`[pi-fabric] Task presence rollback retained for ${id}: ${String(error)}`);
+      diagnostics.consoleWarn("src/agents/manager.ts", `[pi-fabric] Task presence rollback retained for ${id}: ${String(error)}`);
     }
   }
 

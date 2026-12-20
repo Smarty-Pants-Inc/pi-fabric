@@ -15,6 +15,7 @@ export interface ParticipantView {
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { emitMeshJournalAlarm, MESH_OUTAGE_ALARM_AFTER_MS } from "../core/atomic-write.js";
+import { diagnostics } from "../core/diagnostics.js";
 import { retryDelayMs } from "../core/retry-backoff.js";
 import {
   DirectoryNotReadyError,
@@ -429,7 +430,7 @@ export class KvParticipantDirectory implements ParticipantView {
       this.#failedWatches.set(bucket, failureCode);
       if (!alreadyReported && failureCode !== "FABRIC_TRANSPORT_UNAVAILABLE") {
         try {
-          console.warn(`[fabric:participants:kv-watch] ${JSON.stringify({ outcome: "failed", code: failureCode, bucket, attempt })}`);
+          diagnostics.consoleWarn("src/topology/participant-view.ts", `[fabric:participants:kv-watch] ${JSON.stringify({ outcome: "failed", code: failureCode, bucket, attempt })}`);
         } catch { /* diagnostic only */ }
       }
       // A connected broker need never reconnect. Retry even a failed/ended watch,

@@ -13,6 +13,7 @@ import {
 } from "@nats-io/jetstream";
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { NoRespondersError, PermissionViolationError, RequestError, TimeoutError } from "@nats-io/transport-node";
+import { diagnostics } from "../../core/diagnostics.js";
 import { NATS_KV_FLOW_CONTROL_WARNING, type SubscribeNatsStatus } from "./connection.js";
 import type { TransportKv, TransportKvEntry, TransportKvEvent } from "../types.js";
 import { KvConflictError, TransportDeniedError, TransportInvalidError, TransportUnavailableError, TransportUncertainError } from "../types.js";
@@ -265,7 +266,7 @@ export class NatsKvStore implements TransportKv {
     let retryDelay = 0;
     let retryCode = "";
     const diagnostic = (outcome: string, code = retryCode): void => {
-      console.warn(`[fabric:nats:kv-watch] ${JSON.stringify({ outcome, code, bucket: this.#policy.bucket, attempt: retryAttempt })}`);
+      diagnostics.consoleWarn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome, code, bucket: this.#policy.bucket, attempt: retryAttempt })}`);
     };
     const stop = (): void => { releaseReconnect?.(); wakeRetry?.(); endEpoch?.(); };
     const pauseUntilReconnect = (): void => {
@@ -387,7 +388,7 @@ export class NatsKvStore implements TransportKv {
               if (signal.aborted || closed) return;
               if (!WATCH_STORAGE_FALLBACK_WARNED.has(this.#policy.bucket)) {
                 WATCH_STORAGE_FALLBACK_WARNED.add(this.#policy.bucket);
-                console.warn(`[fabric:nats:kv-watch] ${JSON.stringify({ outcome: "file-storage-fallback",
+                diagnostics.consoleWarn("src/transport/nats/kv.ts", `[fabric:nats:kv-watch] ${JSON.stringify({ outcome: "file-storage-fallback",
                   code: `JS_API_${error.apiError().err_code}`, bucket: this.#policy.bucket })}`);
               }
               const fileOptions = { ...options, mem_storage: false };

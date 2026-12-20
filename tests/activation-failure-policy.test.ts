@@ -35,7 +35,7 @@ describe("actor activation policy failures", () => {
   // pi-ai labels a retryable failure with no HTTP status "network or server error" (utils/error-body.js
   // formatProviderError); one such provider blip used to park an actor with a hard block.
   it("retries Pi's own retryable provider label", () => {
-    const lastError = "cliproxyapi/gpt-6.3-astra: cliproxyapi API error: network or server error";
+    const lastError = "provider/model: provider API error: network or server error";
     expect(classifyActivationFailure({ lastError })).toMatchObject({ code: "provider-transient", transient: true });
   });
 

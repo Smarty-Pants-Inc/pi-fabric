@@ -10,7 +10,6 @@ import {
   type RootInboxBatch, type RootInboxReceiptVerifier, type RootInboxReconcileOptions,
 } from "./topology/root-inbox-shared.js";
 import { deliverRootInbox } from "./topology/root-inbox-delivery.js";
-import { boundModelOutput, formatResidentOutcomePriority, modelOutputBudget } from "./output-budget.js";
 import { registerFabricPrincipalCapture, registerFabricWakeCapture, fabricHostIdentity, fabricProvenanceSupported, sendFabricMessage } from "./fabric-provenance.js";
 import { applyRunBashDefaults } from "./guards/actor-bash-timeout.js";
 import { registerFabricFixture } from "./guards/fixture-mode.js";
@@ -126,7 +125,6 @@ import { installFabricShellHangKeys } from "./ui/shell-hang-keys.js";
 import { FabricToolDisplayController } from "./ui/tool-display.js";
 import { configureHighlighting } from "./ui/highlight.js";
 import { registerHandoffCompletionRenderer } from "./ui/handoff-completion.js";
-import { formatFabricValue } from "./ui/structured.js";
 import { truncateMiddle } from "./util.js";
 import path from "node:path";
 import { writeSync } from "node:fs";
@@ -1401,6 +1399,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       outerToolResult,
       context,
     );
+    const [
+      { formatFabricValue },
+      { boundModelOutput, formatResidentOutcomePriority, modelOutputBudget },
+    ] = await Promise.all([
+      import("./ui/structured.js"),
+      import("./output-budget.js"),
+    ]);
     const formatted = formatFabricValue(
       handoff,
       pending.resultFormat,

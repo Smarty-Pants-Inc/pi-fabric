@@ -40,7 +40,7 @@ import type {
   FabricPeerInfo,
 } from "./topology/types.js";
 import { resolveFabricIdentity } from "./fabric-provenance.js";
-import { ParticipantRoleGrant } from "./topology/project-identity.js";
+import type { ParticipantRoleGrant } from "./topology/project-identity.js";
 import { extensionContextLive } from "./session-liveness.js";
 import type {
   FabricAgentMessageDelivery,
@@ -102,7 +102,10 @@ export class FabricState {
   #kernelReloadRequired = false;
   #placementProbeLine: string | undefined;
 
-  readonly #roleGrant = new ParticipantRoleGrant();
+  // One instance for the session: bootstrap binds the launch grant into it, and the runtime must share it.
+  // Once loaded it is used synchronously, so a rebootstrap (session switch) keeps its synchronous teardown.
+  #roleGrant: ParticipantRoleGrant | undefined;
+  #roleGrantLoad: Promise<ParticipantRoleGrant> | undefined;
   #cwd: string | undefined;
   #generation = 0;
   #everActivated = false;
@@ -248,7 +251,11 @@ export class FabricState {
     const generation = ++this.#generation;
     this.#cwd = context.cwd;
     // Bind at session_start, not first tool use: an idle /new must not consume the launch grant.
-    if (!this.#managedHost) this.#roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
+    // Only the first load awaits; a rebootstrap (session switch) stays synchronous up to its teardown.
+    if (!this.#managedHost) {
+      const roleGrant = this.#roleGrant ?? await this.#loadRoleGrant();
+      roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
+    }
     // A failed config load must not leak the previous session's configuration
     // into this one: clear before the read so bootstrapped stays false and
     // presentation falls back to the safe default until a load succeeds.
@@ -750,14 +757,19 @@ export class FabricState {
     return activation;
   }
 
+  #loadRoleGrant(): Promise<ParticipantRoleGrant> {
+    return this.#roleGrantLoad ??= loadParticipantRoleGrant().then(grant => this.#roleGrant ??= grant);
+  }
+
   async #createRuntime(): Promise<FabricRuntimeState> {
     const module = await (this.#options.runtimeLoader?.() ?? import("./fabric-runtime-state.js"));
+    const roleGrant = this.#roleGrant ?? await this.#loadRoleGrant();
     return new module.FabricRuntimeState(
       this.pi,
       this.capturedTools,
       {
         ...(this.#managedHost ? {managedHost: this.#managedHost} : {}),
-        roleGrant: this.#roleGrant,
+        roleGrant,
         activity: this.activity,
         prewalk: this.prewalk,
         prewalkDrift: this.prewalkDrift,
@@ -780,6 +792,11 @@ export class FabricState {
     return runtime;
   }
 }
+
+const loadParticipantRoleGrant = async (): Promise<ParticipantRoleGrant> => {
+  const { ParticipantRoleGrant } = await import("./topology/project-identity.js");
+  return new ParticipantRoleGrant();
+};
 
 type ThinkingHookContext = Pick<ExtensionContext, "sessionManager" | "model">;
 

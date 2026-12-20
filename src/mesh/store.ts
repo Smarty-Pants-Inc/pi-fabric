@@ -942,6 +942,10 @@ export class MeshStore {
     return this.#events.latestCursor();
   }
 
+  cursorAfterSequence(after: number, maxEvents: number): number | undefined {
+    return this.#events.cursorAfterSequence(after, maxEvents);
+  }
+
   tail(cursor: number, limit = 100): MeshTailResult {
     return this.#events.tail(cursor, limit);
   }

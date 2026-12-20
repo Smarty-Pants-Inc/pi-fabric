@@ -72,6 +72,8 @@ const clearStaleSocket = (socket: string, address: string, uid: number): Promise
   const probe = net.connect(address);
   probe.once("connect", () => { probe.destroy(); reject(new Error("MAIN_DRAIN_SOCKET_IN_USE")); });
   probe.once("error", (error: NodeJS.ErrnoException) => {
+    // ENOENT: the previous owner removed its socket after our lstat, so nobody is using it.
+    if (error.code === "ENOENT") { resolve(); return; }
     if (error.code !== "ECONNREFUSED") { reject(new Error("MAIN_DRAIN_SOCKET_IN_USE")); return; }
     try {
       const again = fs.lstatSync(socket);

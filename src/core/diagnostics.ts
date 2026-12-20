@@ -2,6 +2,7 @@
 export {
   DIAGNOSTICS_MAX_BYTES,
   isPrincipalDiagnostics,
+  setDiagnosticsTerminalOwned,
   setPrewalkStatus,
   fabricDiagnosticsFile,
   appendDiagnosticSync,

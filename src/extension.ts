@@ -1,6 +1,6 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import { registerMainProviderRecovery } from "./main-provider-recovery.js";
-import { configureFabricDiagnostics, diagnostics, isPrincipalDiagnostics, logDiagnostic, notifyDiagnostic, setPrewalkStatus } from "./core/diagnostics.js";
+import { configureFabricDiagnostics, diagnostics, isPrincipalDiagnostics, logDiagnostic, notifyDiagnostic, setDiagnosticsTerminalOwned, setPrewalkStatus } from "./core/diagnostics.js";
 import { extensionContextLive } from "./session-liveness.js";
 import { registerIncomingMessageRenderers } from "./ui/incoming-messages.js";
 import { principalViewIncomingMode, registerPrincipalView } from "./ui/principal-view.js";
@@ -1007,6 +1007,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     const sessionId = context.sessionManager?.getSessionId?.() ?? "";
     const reason = event?.reason ?? "";
     configureFabricDiagnostics(sessionId);
+    setDiagnosticsTerminalOwned(context.mode === "tui");
     await sealScope();
     // Retire the previous session's delayed work, then rebuild only local bindings here.
     retireSessionTimers();

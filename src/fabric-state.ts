@@ -103,7 +103,9 @@ export class FabricState {
   #placementProbeLine: string | undefined;
 
   // One instance for the session: bootstrap binds the launch grant into it, and the runtime must share it.
-  #roleGrant: Promise<ParticipantRoleGrant> | undefined;
+  // Once loaded it is used synchronously, so a rebootstrap (session switch) keeps its synchronous teardown.
+  #roleGrant: ParticipantRoleGrant | undefined;
+  #roleGrantLoad: Promise<ParticipantRoleGrant> | undefined;
   #cwd: string | undefined;
   #generation = 0;
   #everActivated = false;
@@ -245,14 +247,13 @@ export class FabricState {
 
   async bootstrap(context: ExtensionContext): Promise<void> {
     if (!this.#managedHost) configureFabricDiagnostics(context.sessionManager?.getSessionId?.() ?? "");
+    // Only the first load awaits, and it does so before this bootstrap changes any state.
+    const roleGrant = this.#managedHost ? undefined : this.#roleGrant ?? await this.#loadRoleGrant();
     this.#shutDown = false;
     const generation = ++this.#generation;
     this.#cwd = context.cwd;
     // Bind at session_start, not first tool use: an idle /new must not consume the launch grant.
-    if (!this.#managedHost) {
-      const roleGrant = await (this.#roleGrant ??= loadParticipantRoleGrant());
-      roleGrant.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
-    }
+    roleGrant?.roleFor(context.sessionManager.getSessionId(), context.cwd, process.env, true);
     // A failed config load must not leak the previous session's configuration
     // into this one: clear before the read so bootstrapped stays false and
     // presentation falls back to the safe default until a load succeeds.
@@ -754,9 +755,13 @@ export class FabricState {
     return activation;
   }
 
+  #loadRoleGrant(): Promise<ParticipantRoleGrant> {
+    return this.#roleGrantLoad ??= loadParticipantRoleGrant().then(grant => this.#roleGrant ??= grant);
+  }
+
   async #createRuntime(): Promise<FabricRuntimeState> {
     const module = await (this.#options.runtimeLoader?.() ?? import("./fabric-runtime-state.js"));
-    const roleGrant = await (this.#roleGrant ??= loadParticipantRoleGrant());
+    const roleGrant = this.#roleGrant ?? await this.#loadRoleGrant();
     return new module.FabricRuntimeState(
       this.pi,
       this.capturedTools,

@@ -96,6 +96,11 @@ let draining: Promise<void> | undefined;
 let exitFlushRegistered = false;
 
 export const isPrincipalDiagnostics = (): boolean => process.env.SMARTY_ROLE?.startsWith("org-agent") === true;
+let terminalOwnedByUi = false;
+/** An interactive TUI owns the terminal. A raw console write lands outside its frame, is never repainted and
+ * stays on screen long after its condition clears, so a stale alarm reads as live. Divert to the private log. */
+export const setDiagnosticsTerminalOwned = (owned: boolean): void => { terminalOwnedByUi = owned; };
+const divertDiagnostics = (): boolean => terminalOwnedByUi || isPrincipalDiagnostics();
 /** Background progress stays quiet; an owed Main return failure must remain visible. */
 export const setPrewalkStatus = (
   context: { ui: { setStatus(key: string, text: string | undefined): void } },
@@ -200,7 +205,7 @@ export const logDiagnostic = (source: string, message: string, level: Level = "w
 export const flushFabricDiagnostics = async (): Promise<void> => { while (draining) await draining; };
 
 const log = (level: "warning" | "error", source: string, args: unknown[]): void => {
-  if (!isPrincipalDiagnostics()) {
+  if (!divertDiagnostics()) {
     if (level === "warning") console.warn(...args);
     else console.error(...args);
     return;
@@ -212,7 +217,7 @@ export const diagnostics = {
   warn: (source: string, ...args: unknown[]): void => log("warning", source, args),
   error: (source: string, ...args: unknown[]): void => log("error", source, args),
   stderr: (source: string, text: string): void => {
-    if (isPrincipalDiagnostics()) log("warning", source, [text]);
+    if (divertDiagnostics()) log("warning", source, [text]);
     else process.stderr.write(text);
   },
 };

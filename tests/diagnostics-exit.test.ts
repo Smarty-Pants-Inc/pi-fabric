@@ -13,7 +13,7 @@ let driver: string;
 
 const DRIVER = `
 import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/fixture-mode.ts"))};
-import { configureFabricDiagnostics, diagnostics } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { configureFabricDiagnostics, diagnostics, setDiagnosticsTerminalOwned } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
 const [mode, fakeCli] = process.argv.slice(2);
 if (fakeCli) process.argv[1] = fakeCli;
 if (mode === "fixture") {
@@ -30,6 +30,11 @@ if (mode === "fixture") {
 } else if (mode === "warning") {
   configureFabricDiagnostics("principal-session");
   diagnostics.warn("src/nonfatal.ts", "NONFATAL-MARKER private warning");
+} else if (mode === "tui-warning" || mode === "headless-warning") {
+  // A non-principal Main: the session_start wiring marks the terminal as owned only in TUI mode.
+  configureFabricDiagnostics("principal-session");
+  setDiagnosticsTerminalOwned(mode === "tui-warning");
+  diagnostics.warn("src/topology/bridge-alarms.ts", "TUI-MARKER fabric.alarm.mesh-outage");
 }
 `;
 
@@ -100,6 +105,21 @@ describe("principal diagnostics across process.exit", () => {
     const last = records(result.file).at(-1);
     expect(last).toEqual({ at: expect.any(String), level: "error", source: "src/fatal.ts",
       message: "FATAL-MARKER diverted immediately before exit" });
+  });
+
+  it("a TUI Main's warning goes to the private log, never onto the terminal it does not repaint", () => {
+    const result = run("tui-warning", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain("TUI-MARKER");
+    expect(records(result.file)).toEqual([{ at: expect.any(String), level: "warning",
+      source: "src/topology/bridge-alarms.ts", message: "TUI-MARKER fabric.alarm.mesh-outage" }]);
+  });
+
+  it("counterexample: a headless non-principal Main keeps its warning on stderr for its journal", () => {
+    const result = run("headless-warning", { SMARTY_ROLE: "project-agent" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("TUI-MARKER");
+    expect(fs.existsSync(result.file)).toBe(false);
   });
 
   it("counterexample: a nonfatal principal Main warning diverts to the log, not stderr", () => {

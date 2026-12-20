@@ -2161,6 +2161,68 @@ export class EventLog {
     return { cursor: this.#encodeCursor(generation, completeOffset), ...(last ? { last } : {}) };
   }
 
+  /**
+   * Tail cursor at the first complete live event whose sequence is greater than `after`.
+   * Scans backward from the live end in bounded chunks, so a recent boundary never reads the
+   * unrelated prefix. Returns undefined when more than `maxEvents` complete events follow
+   * `after`: the caller's bounded scan would exceed its evidence window.
+   */
+  cursorAfterSequence(after: number, maxEvents: number): number | undefined {
+    if (!Number.isSafeInteger(after) || after < 0) throw new Error("Mesh cursor sequence bound must be a non-negative safe integer");
+    if (!Number.isSafeInteger(maxEvents) || maxEvents < 1) throw new Error("Mesh cursor event bound must be a positive safe integer");
+    const latest = this.latestCursor();
+    const generation = meshCursorGeneration(latest.cursor);
+    const endOffset = this.#decodeCursor(latest.cursor).offset;
+    let descriptor: number | undefined;
+    try {
+      descriptor = fs.openSync(this.#eventsPath, "r");
+      const size = fs.fstatSync(descriptor).size;
+      const end = Math.min(endOffset, size);
+      let position = end;
+      let carry = Buffer.alloc(0);
+      let firstOffset = end;
+      let count = 0;
+      while (position > 0) {
+        const start = Math.max(0, position - EVENT_READ_CHUNK_BYTES);
+        const chunk = Buffer.allocUnsafe(position - start);
+        const read = fs.readSync(descriptor, chunk, 0, chunk.length, start);
+        if (read !== chunk.length) throw eventLogShortRead();
+        const combined = carry.length ? Buffer.concat([chunk, carry]) : chunk;
+        position = start;
+        const split = position === 0 ? 0 : combined.indexOf(0x0a) + 1;
+        if (split === 0 && position > 0) { carry = combined; continue; }
+        carry = combined.subarray(0, split);
+        const body = combined.subarray(split);
+        const bodyStart = position + split;
+        const lines: Array<{ start: number; end: number }> = [];
+        let lineStart = 0;
+        for (let index = 0; index <= body.length; index++) {
+          if (index < body.length && body[index] !== 0x0a) continue;
+          if (index > lineStart) lines.push({ start: lineStart, end: index });
+          lineStart = index + 1;
+        }
+        for (let index = lines.length - 1; index >= 0; index--) {
+          const line = lines[index]!;
+          const text = body.subarray(line.start, line.end).toString("utf8").trim();
+          if (!text) continue;
+          let event: MeshEvent;
+          try { event = JSON.parse(text) as MeshEvent; } catch { continue; }
+          if (typeof event.sequence !== "number" || !Number.isFinite(event.sequence)) continue;
+          if (event.sequence <= after) return this.#encodeCursor(generation, firstOffset);
+          count++;
+          if (count > maxEvents) return undefined;
+          firstOffset = bodyStart + line.start;
+        }
+      }
+      return this.#encodeCursor(generation, firstOffset);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return this.#encodeCursor(generation, endOffset);
+      throw error;
+    } finally {
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+  }
+
   tail(cursor: number, limit = 100): MeshTailResult {
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), this.maxReadEvents));
     const generation = this.#readGeneration();

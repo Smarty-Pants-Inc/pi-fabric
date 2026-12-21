@@ -108,7 +108,14 @@ let deferredTerminalDiagnostics: DeferredTerminalDiagnostic[] = [];
 let droppedDeferredTerminalDiagnostics = 0;
 /** Extension setup runs before session_start says whether an interactive TUI owns the terminal. Hold
  * terminal diagnostics for that short window instead of guessing, then replay them through the known route. */
-export const deferDiagnosticsUntilTerminalOwned = (): void => { deferUntilTerminalOwned = true; };
+let deferredExitFlushRegistered = false;
+export const deferDiagnosticsUntilTerminalOwned = (): void => {
+  deferUntilTerminalOwned = true;
+  // Only a deferring process can hold rows; register the exit flush then, never at import.
+  if (deferredExitFlushRegistered || typeof process.prependListener !== "function") return;
+  deferredExitFlushRegistered = true;
+  process.prependListener("exit", () => flushDeferredDiagnosticsOnExit());
+};
 const holdTerminalDiagnostic = (row: DeferredTerminalDiagnostic): void => {
   if (deferredTerminalDiagnostics.length >= MAX_DEFERRED_TERMINAL_DIAGNOSTICS) {
     droppedDeferredTerminalDiagnostics += 1;
@@ -177,7 +184,6 @@ const flushDeferredDiagnosticsOnExit = (): void => {
     try { fs.writeSync(2, text); } catch {}
   }
 };
-process.prependListener("exit", flushDeferredDiagnosticsOnExit);
 const divertDiagnostics = (): boolean => terminalOwnedByUi || isPrincipalDiagnostics();
 /** Background progress stays quiet; an owed Main return failure must remain visible. */
 export const setPrewalkStatus = (

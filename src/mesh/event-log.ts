@@ -7,7 +7,8 @@ import { writeFileAtomic, syncPathNamespace, requireNamespaceBarrier, syncPathNa
 import { meshEventsNotDurable } from "./not-durable.js";
 import { FabricIdempotencyKeyReusedError } from "./control-idempotency.js";
 import { readJsonlPage } from "../log-tail.js";
-import { MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, MESH_ARCHIVE_CONFIG, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
+import { diagnostics } from "../core/diagnostics.js";
+import { ensureDefaultMeshArchive, MeshArchive, MeshArchiveLookupUnavailableError, MeshArchiveRecoveryChanged, MESH_ARCHIVE_CONFIG, type MeshArchiveEntry, type MeshArchiveRecoveryPlan } from "./archive.js";
 import { createKeyedGroupHoldTiming, type MarkFencePhase, type StateFenceCallback } from "./sqlite-holds.js";
 import { consumeInitialMeshLockAdmission, initialMeshLockAdmissionActive, withInitialMeshLockAcquisition, delay, errorCode, type MeshLock, type MeshStoreContext } from "./mesh-lock.js";
 import type { LockTimingContext } from "./commit-stats.js";
@@ -2700,6 +2701,41 @@ export class EventLog {
     return count;
   }
 
+  /** Highest complete event sequence in the live log before a byte offset. */
+  #lastSequenceBefore(descriptor: number, endOffset: number): number | undefined {
+    let position = endOffset;
+    let carry = Buffer.alloc(0);
+    while (position > 0) {
+      const start = Math.max(0, position - EVENT_READ_CHUNK_BYTES);
+      const chunk = Buffer.allocUnsafe(position - start);
+      if (fs.readSync(descriptor, chunk, 0, chunk.length, start) !== chunk.length) throw eventLogShortRead();
+      position = start;
+      const bytes = Buffer.concat([chunk, carry]);
+      let complete = bytes;
+      if (position > 0) {
+        const firstNewline = bytes.indexOf(0x0a);
+        if (firstNewline < 0) { carry = bytes; continue; }
+        carry = bytes.subarray(0, firstNewline + 1);
+        complete = bytes.subarray(firstNewline + 1);
+      }
+      let end = complete.length;
+      while (end > 0) {
+        if (complete[end - 1] === 0x0a) end--;
+        if (end === 0) break;
+        const priorNewline = complete.lastIndexOf(0x0a, end - 1);
+        const line = complete.subarray(priorNewline + 1, end).toString("utf8");
+        end = priorNewline < 0 ? 0 : priorNewline;
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as { sequence?: unknown };
+          if (typeof parsed.sequence === "number" && Number.isSafeInteger(parsed.sequence)) return parsed.sequence;
+        } catch { /* skip malformed lines */ }
+      }
+      if (position === 0) break;
+    }
+    return undefined;
+  }
+
   /** `replays`: a group hold's unconfirmed replay receipts (#pruneDedupeReceipts). */
   #compactEventLog(replays?: ReadonlyMap<string, () => boolean>): void {
     // Never rewrite away an event named by a durable intent. Resolve every intent while
@@ -2707,12 +2743,32 @@ export class EventLog {
     let descriptor: number | undefined;
     try {
       descriptor = fs.openSync(this.#eventsPath, "r");
-      const size = fs.fstatSync(descriptor).size;
-      if (size <= this.#maxEventLogBytes) return;
-      const archive = MeshArchive.fromRoot(this.root);
+      if (fs.fstatSync(descriptor).size <= this.#maxEventLogBytes) return;
+      fs.closeSync(descriptor);
+      descriptor = undefined;
+      let archive: MeshArchive | undefined;
+      try { archive = MeshArchive.fromRoot(this.root); }
+      catch (error) {
+        diagnostics.warn("src/mesh/event-log.ts", `[pi-fabric] mesh event-log compaction skipped: cannot read event archive configuration: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
       this.#settleDedupeIntents(archive);
       this.#settleOutboxes(archive);
       this.#pruneDedupeReceipts(replays);
+      try {
+        if (!archive) {
+          archive = ensureDefaultMeshArchive(this.root);
+          const prepared = archive.prepareRecovery(this.#readLastEventSequence());
+          const liveCatchUp = this.#prepareLiveCatchUp(archive);
+          this.#recoverArchive(archive, false, prepared, liveCatchUp);
+        }
+      } catch (error) {
+        diagnostics.warn("src/mesh/event-log.ts", `[pi-fabric] mesh event-log compaction skipped: event archive is not ready: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      descriptor = fs.openSync(this.#eventsPath, "r");
+      const size = fs.fstatSync(descriptor).size;
+      if (size <= this.#maxEventLogBytes) return;
       const readBytes = Math.min(
         size,
         this.#retainedEventLogBytes + this.maxEventBytes + 1,
@@ -2724,6 +2780,22 @@ export class EventLog {
       const newline = retentionBoundary === 0 ? -1 : captured.indexOf(0x0a, retentionBoundary);
       const retainedStart = retentionBoundary === 0 ? 0 : newline >= 0 ? newline + 1 : captured.length;
       const retained = captured.subarray(retainedStart);
+      try {
+        const droppedEnd = size - bytesRead + retainedStart;
+        const highestDropped = droppedEnd > 0 ? this.#lastSequenceBefore(descriptor, droppedEnd) : undefined;
+        if (droppedEnd > 0 && highestDropped === undefined) {
+          diagnostics.warn("src/mesh/event-log.ts", "[pi-fabric] mesh event-log compaction skipped: cannot determine the last sequence being dropped");
+          return;
+        }
+        const archivedHead = archive.head()?.sequence ?? 0;
+        if (highestDropped !== undefined && archivedHead < highestDropped) {
+          diagnostics.warn("src/mesh/event-log.ts", `[pi-fabric] mesh event-log compaction skipped: archive head ${archivedHead} does not cover dropped sequence ${highestDropped}`);
+          return;
+        }
+      } catch (error) {
+        diagnostics.warn("src/mesh/event-log.ts", `[pi-fabric] mesh event-log compaction skipped: cannot verify archive coverage: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
       fs.closeSync(descriptor);
       descriptor = undefined;
       // Persist both the retained bytes and the rename. Later intents may name offsets in

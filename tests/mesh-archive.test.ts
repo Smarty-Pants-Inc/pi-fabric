@@ -278,7 +278,9 @@ describe("mesh event archive", () => {
     const liveSequences = new Set(live().map((line) => (JSON.parse(line) as MeshEvent).sequence));
     const dropped = [...seen.keys()].filter((sequence) => !liveSequences.has(sequence)).sort((left, right) => left - right);
     expect(dropped.length).toBeGreaterThanOrEqual(2);
-    const archived = archiveTopicLines(dir);
+    const archive = MeshArchive.fromRoot(root);
+    expect(archive).toBeDefined();
+    const archived = archiveTopicLines(archive?.dir ?? dir);
     const missing = dropped.filter((sequence) => !archived.includes(seen.get(sequence)!));
     expect(missing).toEqual([]);
   });

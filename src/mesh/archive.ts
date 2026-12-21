@@ -3,7 +3,7 @@ import { ArchiveSha256, type Sha256State } from "./archive-sha256.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MeshSnapshotRetriesExhaustedError, writeFileAtomic } from "../core/atomic-write.js";
+import { MeshSnapshotRetriesExhaustedError, writeFileAtomic, writeJsonAtomic } from "../core/atomic-write.js";
 import type { MeshEvent } from "./store.js";
 import type { IndexDirectoryBarrier } from "./receipt-namespace.js";
 import type { MarkFencePhase } from "./sqlite-holds.js";
@@ -301,6 +301,23 @@ const truncateTo = (file: string, size: number): void => {
     fs.closeSync(descriptor);
   }
 };
+
+/**
+ * Enable the default mesh event archive beside the mesh root, or return the configured one.
+ * Resident sleep and live-log compaction share this single default location and format.
+ */
+export function ensureDefaultMeshArchive(root: string): MeshArchive {
+  const existing = MeshArchive.fromRoot(root);
+  if (existing) {
+    if (!fs.statSync(existing.dir).isDirectory()) throw new Error("Resident wake archive is unavailable");
+    return existing;
+  }
+  const dir = path.join(root, "wake-archive");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("Resident wake archive is not a directory");
+  writeJsonAtomic(path.join(root, MESH_ARCHIVE_CONFIG), { version: 1, dir }, { durable: true });
+  return new MeshArchive(dir, root);
+}
 
 export class MeshArchive {
   readonly #readRanges = new Map<string, ArchiveRangeIndex>();

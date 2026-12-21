@@ -336,11 +336,13 @@ function observeNative(fixture: Fixture, options: ObserverOptions = {}) {
 
   fs.promises.stat = (async (...args: Parameters<typeof nativeStat>) => {
     const file = pathString(args[0]);
-    const sourcePath = file === eventsFile || (file !== undefined && file.startsWith(archivePrefix) && file.endsWith(".jsonl"));
-    if (sourcePath) counters.sourceValidationCalls++;
+    const dataPath = file === eventsFile || (file !== undefined && file.startsWith(archivePrefix) && file.endsWith(".jsonl"));
+    const guardPath = file === fixture.dayDirectory ||
+      (file !== undefined && file.startsWith(archivePrefix) && path.basename(file) === "SEAL.json");
+    if (dataPath || guardPath) counters.sourceValidationCalls++;
     try {
       const result = await nativeStat(...args);
-      if (sourcePath && file !== undefined) options.onSourceStat?.(file);
+      if (dataPath && file !== undefined) options.onSourceStat?.(file);
       return result;
     } catch (error) { throw error; }
   }) as typeof fs.promises.stat;
@@ -768,7 +770,10 @@ it.skipIf(topicCount === 100_000 && (
     expect(record.cost!.events).toBe(end - start);
     expectCostMatchesNative(record.cost!, record.native);
     if (index > 0 && topicCount > PAGE_POSITIONS) {
-      expect(record.cost!.sourceValidationCalls).toBeGreaterThanOrEqual(topicCount);
+      // Lazy per-use validation plus the O(1) day guard bounds a resumed page by ~one
+      // validation per consumed source, not one per source in the cached day.
+      expect(record.cost!.sourceValidationCalls).toBeGreaterThan(0);
+      expect(record.cost!.sourceValidationCalls).toBeLessThanOrEqual(PAGE_POSITIONS + 64);
     }
     expect(record.cost!.maxSliceMs).toBeLessThan(SLICE_BUDGET_MS);
     expect(record.timing.maxCheckGapMs).toBeLessThan(SLICE_BUDGET_MS);
@@ -853,3 +858,31 @@ it.skipIf(topicCount === 100_000 && (
   }
 }, 300_000);
 }
+
+
+it("bounds aggregate recovery source validation at 50,000 one-row topics", async () => {
+  const topicCount = 50_000;
+  const fixture = createFixture(topicCount);
+  const side = new StoreBridgeSide(fixture.store, PEER);
+  const ids: string[] = [];
+  let cursor = 0;
+  let pages = 0;
+  let sourceValidationCalls = 0;
+  const started = performance.now();
+  for (;;) {
+    const page = await side.bridgedIds(cursor);
+    ids.push(...page.ids);
+    sourceValidationCalls += side.recoveryReadCost?.sourceValidationCalls ?? 0;
+    pages++;
+    cursor = page.through;
+    if (page.done) break;
+  }
+  const elapsedMs = performance.now() - started;
+  console.log(`EVIDENCE ${JSON.stringify({ kind: "validation-bound", topics: topicCount, pages,
+    sourceValidationCalls, elapsedMs })}`);
+  expect(ids).toEqual(expectedIds(topicCount));
+  expect(pages).toBe(Math.ceil(topicCount / PAGE_POSITIONS));
+  // Base measured 550,001 = 2N^2/P + N + 1. Bounded design: ~N first-page reads plus
+  // at most one per-use validation per resumed position and the O(1) day guard.
+  expect(sourceValidationCalls).toBeLessThanOrEqual(3 * topicCount + 2 * PAGE_POSITIONS + 1_000);
+}, 300_000);

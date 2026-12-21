@@ -724,6 +724,28 @@ it.each(["replacement", "shrink", "missing"] as const)("rejects %s of an archive
   expect(f.side.recoveryReadCost?.sourceValidationCalls).toBe(statAttempts);
 });
 
+it("fails atomically when a cached archive source is replaced between pages", async () => {
+  const prefix = Array.from({ length: 10_000 }, (_, index) => event(index + 1, `prefix-${index}`, "fixture.prefix"));
+  const buffered = [event(10_001, "buffered", "fixture.cached"), event(12_000, "later", "fixture.cached")];
+  const f = fixture([...prefix, ...buffered], [event(20_000)]);
+  const first = await f.side.bridgedIds(0);
+  expect(first).toEqual({ ids: Array.from({ length: 10_000 }, (_, index) => `prefix-${index}`),
+    through: 10_000, done: false });
+  const target = f.file("fixture.cached");
+  const replacement = target + ".replacement";
+  fs.writeFileSync(replacement, line(event(10_001, "replacement-must-not-be-a-successful-continuation", "fixture.cached")));
+  fs.renameSync(replacement, target);
+  let page: BridgedIds | undefined;
+  let failure: unknown;
+  try { page = await f.side.bridgedIds(first.through); }
+  catch (error) { failure = error; }
+  expect(page).toBeUndefined();
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toMatch(/changed during read|Mesh recovery read failed/);
+  expect(f.side.recoveryReadCost?.events).toBe(0);
+  expect(f.side.recoveryReadCost?.sourceValidationCalls).toBeGreaterThan(0);
+});
+
 // Fabric's global writer maximum is 4 MiB. Gate both record shapes here;
 // larger historical records retain compatibility, not a 250 ms occupancy SLA.
 it("recovers a near-4 MiB supported text-heavy archive row with a heartbeat below 250 ms", async () => {

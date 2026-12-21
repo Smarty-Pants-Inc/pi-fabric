@@ -100,23 +100,12 @@ const waitFor = async (predicate: () => boolean, timeoutMs = DEFAULT_WAIT_MS): P
 // a passing wait reflects the state transition rather than the timer's default.
 // The constructor schedules its initial presence/publication retry before it stores
 // presenceRetryMs, so clamp long constructor timers to the same fixture timescale.
-const newTestActorManager = (...args: ConstructorParameters<typeof ActorManager>): ActorManager => {
-  const options = args[6] ?? {};
-  const originalSetTimeout = globalThis.setTimeout;
-  const wrapped = ((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...rest: unknown[]) =>
-    Reflect.apply(originalSetTimeout, globalThis, [handler,
-      typeof timeout === "number" && timeout >= 5_000 ? 50 : timeout, ...rest])) as typeof setTimeout;
-  globalThis.setTimeout = wrapped;
-  try {
-    return new ActorManager(args[0], args[1], args[2], args[3], args[4], args[5], {
-      presenceRetryMs: 50,
-      preparationRetryMs: 50,
-      ...options,
-    });
-  } finally {
-    if (globalThis.setTimeout === wrapped) globalThis.setTimeout = originalSetTimeout;
-  }
-};
+const newTestActorManager = (...args: ConstructorParameters<typeof ActorManager>): ActorManager =>
+  new ActorManager(args[0], args[1], args[2], args[3], args[4], args[5], {
+    presenceRetryMs: 50,
+    preparationRetryMs: 50,
+    ...(args[6] ?? {}),
+  });
 
 const setup = (
   persistent = false,

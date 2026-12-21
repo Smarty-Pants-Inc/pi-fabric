@@ -95,6 +95,29 @@ const waitFor = async (predicate: () => boolean, timeoutMs = DEFAULT_WAIT_MS): P
   }
 };
 
+// Tests observe presence and preparation retries through waits, not the production
+// 5 s retry defaults. Keep the retry mechanism, but on a fixture-timescale interval so
+// a passing wait reflects the state transition rather than the timer's default.
+// The constructor schedules its initial presence/publication retry before it stores
+// presenceRetryMs, so clamp long constructor timers to the same fixture timescale.
+const newTestActorManager = (...args: ConstructorParameters<typeof ActorManager>): ActorManager => {
+  const options = args[6] ?? {};
+  const originalSetTimeout = globalThis.setTimeout;
+  const wrapped = ((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...rest: unknown[]) =>
+    Reflect.apply(originalSetTimeout, globalThis, [handler,
+      typeof timeout === "number" && timeout >= 5_000 ? 50 : timeout, ...rest])) as typeof setTimeout;
+  globalThis.setTimeout = wrapped;
+  try {
+    return new ActorManager(args[0], args[1], args[2], args[3], args[4], args[5], {
+      presenceRetryMs: 50,
+      preparationRetryMs: 50,
+      ...options,
+    });
+  } finally {
+    if (globalThis.setTimeout === wrapped) globalThis.setTimeout = originalSetTimeout;
+  }
+};
+
 const setup = (
   persistent = false,
   canManageActor?: (id: string) => boolean | undefined,
@@ -139,7 +162,7 @@ const setup = (
   };
   const meshConfig = { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20, ...meshOverrides };
   const deliveries: string[] = [];
-  const actors = new ActorManager(
+  const actors = newTestActorManager(
     "test",
     identity,
     mesh,
@@ -215,7 +238,7 @@ describe("owner-minted supervisor interrupt binding (#7452)", () => {
       { supervisorOwner: { id: "session:foreign", name: "main", kind: "main" } });
     expect(foreign.supervisorFor).toBeUndefined();
     await actors.close();
-    const restored = new ActorManager("test", identity, mesh, meshConfig, agents, () => {}, {
+    const restored = newTestActorManager("test", identity, mesh, meshConfig, agents, () => {}, {
       actorRoot: path.join(root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -362,7 +385,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
       Object.entries({ ...source, instructions: store.instructions(source) }).filter(([key]) => oldFields.has(key)),
     ));
     fs.writeFileSync(file, JSON.stringify(registry));
-    const restored = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const restored = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -389,7 +412,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
       const bindings = new ActorBindingStore(sessionId, path.join(state.root, "actors"));
       await bindings.setModel(actor.id, `provider/${sessionId}`);
       await bindings.setThinking(actor.id, "high");
-      const reader = new ActorManager(sessionId, { ...state.identity, id: `session:${sessionId}`, sessionId },
+      const reader = newTestActorManager(sessionId, { ...state.identity, id: `session:${sessionId}`, sessionId },
         state.mesh, state.meshConfig, state.agents, () => {}, {
           actorRoot: path.join(state.root, "actors"), persistent: true, canManageActor: () => true,
         });
@@ -422,7 +445,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
     const state = setup(true, undefined, undefined, undefined, {}, { model: "provider/config", thinking: "high" });
     const actor = await state.actors.create({ name: "binding-without-default", instructions: "Observe." });
     await state.actors.close();
-    const restored = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const restored = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -435,7 +458,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
   // presence names (model, thinking). A resident restart must republish the last
   // persisted binding at once, not an unknown binding until the actor runs again.
   const restart = (state: ReturnType<typeof setup>) => {
-    const restarted = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const restarted = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, "actors"), persistent: true,
     });
     actorManagers.push(restarted);
@@ -516,7 +539,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
     return actor;
   };
   const restartWith = (state: ReturnType<typeof setup>, resolvePiModel?: (model: string) => string | Promise<string>) => {
-    const restarted = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const restarted = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, "actors"), persistent: true, ...(resolvePiModel ? { resolvePiModel } : {}),
     });
     actorManagers.push(restarted);
@@ -549,9 +572,11 @@ describe("ActorManager bound registry metadata (#7682)", () => {
     expect(resolver).toHaveBeenCalledWith("cliproxyapi/gpt-6-luna", false);
     // Deferred verification republishes through the owner's live-binding writer (#18491).
     // Synchronous restoration remains a derived view until an explicit publication.
-    if (_kind === "async") expect(row(state.root, actor.id).resolvedBinding).toEqual({ modelSource: "explicit",
-      model: "cliproxyapi/gpt-6-luna", modelReason: "review pair", thinking: "high" });
-    else expect(row(state.root, actor.id).resolvedBinding).toBeUndefined();
+    if (_kind === "async") {
+      await waitFor(() => row(state.root, actor.id).resolvedBinding !== undefined, 10_000);
+      expect(row(state.root, actor.id).resolvedBinding).toEqual({ modelSource: "explicit",
+        model: "cliproxyapi/gpt-6-luna", modelReason: "review pair", thinking: "high" });
+    } else expect(row(state.root, actor.id).resolvedBinding).toBeUndefined();
     expect(row(state.root, actor.id).lastRunId).toBeUndefined();
     expect(state.agents.list()).toHaveLength(0);
   }, 20_000);
@@ -710,7 +735,7 @@ describe("ActorManager bound registry metadata (#7682)", () => {
       expect(state.mesh.get(`actors/test/${actor.id}`)?.value).toMatchObject({ model: "provider/foreign", thinking: "low" });
       expect(state.actors.status(actor.id)).toMatchObject({ model: "cliproxyapi/gpt-6-luna", thinking: "xhigh" });
       await state.actors.close();
-      const restored = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+      const restored = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
         actorRoot: path.join(state.root, "actors"), persistent: true,
       });
       actorManagers.push(restored);
@@ -753,7 +778,7 @@ describe("ActorManager idle registry writes (#4383)", () => {
     const before = fs.readFileSync(file, "utf8");
     const saves = vi.spyOn(ActorRegistryStore.prototype, "prepare");
     try {
-      const reloaded = new ActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+      const reloaded = newTestActorManager("test", state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
         actorRoot: path.join(state.root, "actors"), persistent: true,
       });
       actorManagers.push(reloaded);
@@ -1003,7 +1028,7 @@ describe("ActorManager presence under a stalled mesh lock", () => {
     agentManagers.push(agents);
     const identity: MeshIdentity = { id: "session:presence", name: "main", kind: "main", sessionId: "presence" };
     const make = (extra: { meshOutageAlarmMs?: number } = {}) => {
-      const manager = new ActorManager("presence", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
+      const manager = newTestActorManager("presence", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         { actorRoot: path.join(root, "actors"), persistent: true, presenceRetryMs, ...extra });
       actorManagers.push(manager);
       return manager;
@@ -1292,7 +1317,7 @@ const queueFiles = (root: string, actorId: string): Array<{ name: string; text: 
 
 describe("ActorManager across a session reload", () => {
   const reloadable = (root: string, mesh: MeshStore, agents: AgentManager, replayAgeMs = 10 * 60_000, actorQueueLimit?: number) => {
-    const manager = new ActorManager(
+    const manager = newTestActorManager(
       "reload", { id: "session:reload", name: "main", kind: "main", sessionId: "reload" }, mesh,
       { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20, ...(actorQueueLimit ? { actorQueueLimit } : {}) }, agents, () => {},
       {
@@ -1361,7 +1386,7 @@ describe("ActorManager across a session reload", () => {
       workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(root, "runs"),
     });
     agentManagers.push(agents);
-    const manager = new ActorManager(
+    const manager = newTestActorManager(
       "close", { id: "session:close", name: "main", kind: "main", sessionId: "close" }, mesh,
       { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
       { actorRoot: path.join(root, "actors"), persistent: true, closeGraceMs: 300 },
@@ -1390,7 +1415,7 @@ describe("ActorManager across a session reload", () => {
     });
     agentManagers.push(agents);
     const owner = { id: "session:owner", name: "main", kind: "main" as const, sessionId: "owner" };
-    const manager = new ActorManager(
+    const manager = newTestActorManager(
       "owner", owner, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
       { actorRoot: path.join(root, "actors"), persistent: true, closeGraceMs: 300 },
     );
@@ -1467,7 +1492,15 @@ describe("ActorManager across a session reload", () => {
     const manager = reloadable(root, mesh, agents, 10 * 60_000, 1);          // queue 1, overflow 8
     const actor = await manager.create({ name: "worker", instructions: "Work.", topics: ["fleet.work.x"], responseMode: "text", coalesce: false });
     const from = { id: "peer", name: "peer", kind: "actor" as const };
-    for (let index = 1; index <= 15; index++) await mesh.publish({ topic: "fleet.work.x", from, text: `LIVE_WITH_PROGRESS w${index}` });
+    // Hold the live run while all 15 events arrive, so the 1-item queue and 8-item
+    // overflow genuinely fill before any event can complete. Releasing the gate then
+    // lets each run finish on its own without waiting out the fixture's 1.5 s timer.
+    const release = path.join(root, "release-worker");
+    for (let index = 1; index <= 15; index++) {
+      await mesh.publish({ topic: "fleet.work.x", from, text: `LIVE_WITH_PROGRESS w${index}`, data: { fakeWorkerReleasePath: release } });
+    }
+    await waitFor(() => manager.status(actor.id).status === "running" && manager.status(actor.id).queued === 9, 10_000);
+    fs.writeFileSync(release, "");
     const runTexts = () => {
       const runs = path.join(root, "actors", actor.id, "runs");
       return fs.existsSync(runs) ? fs.readdirSync(runs).map((run) => {
@@ -1520,8 +1553,9 @@ describe("ActorManager across a session reload", () => {
     await mesh.publish({ topic: "shared", from, text: "shared event" });
     const after = reloadable(root, mesh, agents, undefined, 2);
     const idleReplies = () => after.messages(idle.id).filter((message) => message.direction === "out" && !message.error);
-    await waitFor(() => idleReplies().length === 1, 15_000);
-    await new Promise((resolve) => setTimeout(resolve, 3_000));  // the busy actor stays full
+    await waitFor(() => idleReplies().length === 1 && after.status(idle.id).status === "idle" &&
+      after.status(idle.id).queued === 0 && after.status(busy.id).status === "running" &&
+      after.status(busy.id).queued === 3, 15_000);
     expect(idleReplies()).toHaveLength(1);
     expect(after.status(busy.id).queued).toBe(3);                // 2 queued and the shared event in overflow
     after.haltAll();
@@ -1553,8 +1587,9 @@ describe("ActorManager across a session reload", () => {
     const after = reloadable(root, mesh, agents);
     const replies = (text: RegExp) => after.messages(actor.id)
       .filter((message) => message.direction === "out" && !message.error && text.test(String(message.text ?? "")));
-    await waitFor(() => replies(/^fake worker complete$/).length >= 2 && replies(/^live attempt/).length >= 1, 30_000);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    await waitFor(() => replies(/^fake worker complete$/).length >= 2 && replies(/^live attempt/).length >= 1 &&
+      after.status(actor.id).status === "idle" && after.status(actor.id).queued === 0 &&
+      queueFiles(root, actor.id).length === 0, 30_000);
     expect(replies(/^fake worker complete$/)).toHaveLength(2);           // each queued item once
     expect(replies(/^live attempt/).length).toBeLessThanOrEqual(2);     // the interrupted run at most twice
     expect(queueFiles(root, actor.id)).toEqual([]);
@@ -1579,9 +1614,9 @@ describe("ActorManager across a session reload", () => {
     await mesh.publish({ topic: "team.pulls", from, text: "waiting-b" });                // exactly the limit
     await waitFor(() => before.status(actor.id).queued === 2, 10_000);
     await before.close();
-    reloadable(root, mesh, agents, undefined, 2);
-    await waitFor(() => runs.filter((run) => /waiting-[ab]/.test(run.task) && run.finishedAt !== undefined).length === 2, 30_000);
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const afterReload = reloadable(root, mesh, agents, undefined, 2);
+    await waitFor(() => runs.filter((run) => /waiting-[ab]/.test(run.task) && run.finishedAt !== undefined).length === 2 &&
+      afterReload.status(actor.id).status === "idle" && afterReload.status(actor.id).queued === 0, 30_000);
     expect(runs.filter((run) => run.task.includes("waiting-a"))).toHaveLength(1);
     expect(runs.filter((run) => run.task.includes("waiting-b"))).toHaveLength(1);
   }, 60_000);
@@ -1610,8 +1645,8 @@ describe("ActorManager across a session reload", () => {
     await waitFor(() => before.status(actor.id).queued === 2, 10_000);
     await before.close();
     const after = reloadable(root, mesh, agents);
-    await waitFor(() => runs.some((run) => run.task.includes("newest") && run.finishedAt !== undefined), 30_000);
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await waitFor(() => runs.some((run) => run.task.includes("newest") && run.finishedAt !== undefined) &&
+      after.status(actor.id).status === "idle" && after.status(actor.id).queued === 0, 30_000);
     expect(runs.filter((run) => run.task.includes("newest"))).toHaveLength(1);
     expect(runs.filter((run) => run.task.includes("older"))).toEqual([]);
     expect(after.messages(actor.id).some((message) => message.stale)).toBe(true);
@@ -1630,7 +1665,7 @@ describe("ActorManager across a session reload", () => {
     const runs = recordRuns(agents);
     const from = { id: "peer", name: "peer", kind: "actor" as const };
     const host = (name: string, owns: boolean) => {
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -1643,7 +1678,7 @@ describe("ActorManager across a session reload", () => {
       return manager;
     };
     const passiveHost = (name: string) => {
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -1690,7 +1725,7 @@ describe("ActorManager across a session reload", () => {
     const from = { id: "peer", name: "peer", kind: "actor" as const };
     let ownerAlive = true;
     const manager = (name: string, owns: () => boolean | undefined) => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -1735,7 +1770,7 @@ describe("ActorManager across a session reload", () => {
     const from = { id: "peer", name: "peer", kind: "actor" as const };
     let ownerAlive = true;
     const manager = (name: string, owns: () => boolean | undefined) => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -1774,11 +1809,11 @@ describe("ActorManager across a session reload", () => {
     expect(fs.existsSync(ownerFile)).toBe(true);                         // the only durable copy stays
     await first.close();                                                // and it dies before the backlog runs
     spy.mockRestore();
-    manager("successor", () => undefined);                              // same cursor: no replay
+    const adopter = manager("successor", () => undefined);              // same cursor: no replay
     const finished = (text: string) => runs.filter((run) => run.task.includes(text) && run.finishedAt !== undefined);
-    await waitFor(() => finished("backlog-a").length > 0 && finished("backlog-b").length > 0, 30_000);
+    await waitFor(() => finished("backlog-a").length > 0 && finished("backlog-b").length > 0 &&
+      adopter.status(actor.id).status === "idle" && adopter.status(actor.id).queued === 0, 30_000);
     await waitFor(() => !fs.existsSync(ownerFile), 10_000);              // deleted once the copy is written
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
     expect(runs.filter((run) => run.task.includes("backlog-a"))).toHaveLength(1);
     expect(runs.filter((run) => run.task.includes("backlog-b"))).toHaveLength(1);
   }, 60_000);
@@ -1794,7 +1829,7 @@ describe("ActorManager across a session reload", () => {
     agentManagers.push(agents);
     const alive = new Map<string, boolean>();
     const host = (name: string, rootId: string, claimResidency: "session" | "durable", owns: () => boolean | undefined) => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `${rootId}:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -1937,7 +1972,7 @@ describe("ActorManager across a session reload", () => {
     const alive = new Map<string, boolean>([["session:owner", true]]);
     const delivered = new Map<string, string[]>();
     const host = (name: string, project: string, role: string) => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents,
         ({ message }) => { if (message.text) delivered.set(name, [...(delivered.get(name) ?? []), message.text]); },
@@ -1987,7 +2022,7 @@ describe("ActorManager across a session reload", () => {
     const alive = new Map<string, boolean>([["session:a", true]]);
     const delivered = new Map<string, Array<{ text: string; project?: string }>>();
     const resident = (rootId: string, project: string, role = "project-agent") => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         rootId, { id: `resident:${rootId}`, name: "resident", kind: "agent", sessionId: rootId }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents,
         ({ actor, message }) => {
@@ -2109,7 +2144,7 @@ describe("ActorManager across a session reload", () => {
     const from = { id: "peer", name: "peer", kind: "actor" as const };
     const owns = { a: true, b: false };
     const manager = (name: "a" | "b") => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -2162,7 +2197,7 @@ describe("ActorManager across a session reload", () => {
     agentManagers.push(agents);
     const from = { id: "peer", name: "peer", kind: "actor" as const };
     const manager = (name: "a" | "b") => {
-      const value = new ActorManager(
+      const value = newTestActorManager(
         name, { id: `session:${name}`, name: "main", kind: "main", sessionId: name }, mesh,
         { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {},
         {
@@ -2287,7 +2322,7 @@ describe("ActorManager", () => {
     expect(s.actors.definition(actor.id)).toEqual({ ...before, inferenceContext: "activation" });
     expect(s.actors.messages(actor.id)).toEqual(messages);
     await s.actors.close();
-    const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -2301,7 +2336,7 @@ describe("ActorManager", () => {
     const { actors, agents } = setup();
     const run = vi.spyOn(agents, "run");
     const actor = await actors.create({ name: "window", instructions: "Keep quiet", extensions: false, tools: [], inferenceContext: "activation" });
-    const pending = actors.ask(actor.id, "LIVE_WITH_PROGRESS");
+    const pending = actors.ask(actor.id, "first activation");
     expect(actors.status(actor.id).status).toBe("preparing");
     expect(actors.status(actor.id).inFlightRun).toBeUndefined();
     // Change policy during the pre-launch await, not just after spawn.
@@ -2326,7 +2361,7 @@ describe("ActorManager", () => {
     await s.actors.ask(actor.id, "second");
     expect(run.mock.calls[1]![0].nice).toBe(19);
     await s.actors.close();
-    const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -2445,7 +2480,7 @@ describe("ActorManager", () => {
       kind: "main",
       sessionId: "peer",
     };
-    const peer = new ActorManager(
+    const peer = newTestActorManager(
       "peer",
       peerIdentity,
       owner.mesh,
@@ -2664,7 +2699,7 @@ describe("ActorManager", () => {
       runRoot: path.join(opened.root, "resident-runs"),
     });
     agentManagers.push(residentAgents);
-    const resident = new ActorManager(
+    const resident = newTestActorManager(
       "test",
       opened.identity,
       opened.mesh,
@@ -2785,7 +2820,7 @@ describe("ActorManager", () => {
       kind: "main",
       sessionId: "other-root",
     };
-    const other = new ActorManager(
+    const other = newTestActorManager(
       "other-root",
       otherIdentity,
       state.mesh,
@@ -2813,7 +2848,7 @@ describe("ActorManager", () => {
     const state = setup(true);
     await state.actors.close();
     const project = state.root;
-    const owner = new ActorManager('test', state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const owner = newTestActorManager('test', state.identity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, 'actors'), persistent: true, rootId: state.identity.id,
       project, role: 'project-agent', claimResidency: residency,
     });
@@ -2875,7 +2910,7 @@ describe("ActorManager", () => {
     });
     try {
       if (phase === 'preflight') installEvidence();
-      const successor = new ActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
+      const successor = newTestActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
         actorRoot: path.join(state.root, 'actors'), persistent: true, claimResidency: residency,
         rootId: successorIdentity.id, project, role: 'project-agent', adoptionGraceMs: 0,
         canManageActor: id => { const participant = directory.get(id, Date.now(), { fresh: true }); return participant ? participant.ownerHostId === successorIdentity.id : undefined; },
@@ -2926,7 +2961,7 @@ describe("ActorManager", () => {
       return result;
     });
     const successorIdentity: MeshIdentity = { id: 'session:successor', name: 'main', kind: 'main' };
-    const successor = new ActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const successor = newTestActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, 'actors'), persistent: true, claimResidency: residency,
       rootId: successorIdentity.id, canManageActor: () => undefined, lineageAlive: rootId => {
         // Reproduce renewal across both observations (preflight and locked recheck),
@@ -2956,7 +2991,7 @@ describe("ActorManager", () => {
     const registry = path.join(state.root, 'actors', 'actors.json');
     const before = fs.readFileSync(registry, 'utf8');
     const successorIdentity: MeshIdentity = { id: 'session:successor', name: 'main', kind: 'main' };
-    const successor = new ActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
+    const successor = newTestActorManager('successor', successorIdentity, state.mesh, state.meshConfig, state.agents, () => {}, {
       actorRoot: path.join(state.root, 'actors'), persistent: true, claimResidency: 'session',
       rootId: successorIdentity.id, canManageActor: () => undefined,
       ...(fault === 'missing' ? {} : { lineageAlive: (): boolean => {
@@ -2994,7 +3029,7 @@ describe("ActorManager", () => {
     };
     const liveOwners = new Map<string, string>();
     const liveRoots = new Set<string>();
-    const successor = new ActorManager(
+    const successor = newTestActorManager(
       "successor",
       successorIdentity,
       state.mesh,
@@ -3056,7 +3091,7 @@ describe("ActorManager", () => {
       kind: "main",
       sessionId: "peer",
     };
-    const peer = new ActorManager(
+    const peer = newTestActorManager(
       "peer",
       peerIdentity,
       state.mesh,
@@ -3094,7 +3129,7 @@ describe("ActorManager", () => {
       kind: "main",
       sessionId: "owner-channel",
     };
-    const peer = new ActorManager(
+    const peer = newTestActorManager(
       "owner-channel",
       peerIdentity,
       state.mesh,
@@ -3160,7 +3195,7 @@ describe("ActorManager", () => {
     try {
       await new Promise<void>((resolve, reject) => { child.stdout.once("data", () => resolve()); child.once("error", reject); });
       const identity: MeshIdentity = { id: "session:contended-successor", name: "main", kind: "main", sessionId: "contended-successor" };
-      successor = new ActorManager(identity.sessionId!, identity, state.mesh, state.meshConfig, state.agents, () => {}, {
+      successor = newTestActorManager(identity.sessionId!, identity, state.mesh, state.meshConfig, state.agents, () => {}, {
         actorRoot: path.join(state.root, "actors"), persistent: true, claimResidency: "session", rootId: identity.id,
         canManageActor: () => undefined, lineageAlive: () => false,
       });
@@ -3199,7 +3234,7 @@ describe("ActorManager", () => {
         kind: "main",
         sessionId: name,
       };
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name,
         identity,
         state.mesh,
@@ -3259,7 +3294,7 @@ describe("ActorManager", () => {
         kind: "main",
         sessionId: name,
       };
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name,
         identity,
         state.mesh,
@@ -3312,7 +3347,7 @@ describe("ActorManager", () => {
         kind: "main",
         sessionId: name,
       };
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name,
         identity,
         state.mesh,
@@ -3368,7 +3403,7 @@ describe("ActorManager", () => {
         kind: "main",
         sessionId: name,
       };
-      const manager = new ActorManager(
+      const manager = newTestActorManager(
         name,
         identity,
         state.mesh,
@@ -3457,7 +3492,7 @@ describe("ActorManager", () => {
       kind: "main",
       sessionId: "standby",
     };
-    const standby = new ActorManager(
+    const standby = newTestActorManager(
       "standby",
       standbyIdentity,
       state.mesh,
@@ -3650,7 +3685,7 @@ describe("ActorManager", () => {
   it("re-alarms an actor that stays activation-blocked, at most once per interval, and not after it clears", async () => {
     const s = setup();
     await s.actors.close();
-    const actors = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const actors = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors-realarm"), persistent: false, retentionSweepMs: 20,
     });
     actorManagers.push(actors);
@@ -3711,7 +3746,7 @@ describe("ActorManager", () => {
     };
     const persistentManager = (s: ReturnType<typeof setup>, name = "test", extra: Record<string, unknown> = {}) => {
       const identity: MeshIdentity = name === "test" ? s.identity : { id: `session:${name}`, name: "main", kind: "main", sessionId: name };
-      const manager = new ActorManager(name, identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+      const manager = newTestActorManager(name, identity, s.mesh, s.meshConfig, s.agents, () => {}, {
         actorRoot: path.join(s.root, "actors"), persistent: true, retentionSweepMs: 20, ...extra,
       });
       actorManagers.push(manager);
@@ -3953,7 +3988,7 @@ describe("ActorManager", () => {
       .toMatchObject({ actorId: actor.id, routingStatus: "failed", pendingEffects: "reconcile-required" });
     expect(s.deliveries.at(-1)).toContain("Reconcile any prepared external effects");
     await s.actors.close();
-    const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -4007,7 +4042,7 @@ describe("ActorManager", () => {
     const actor = await s.actors.create({ name: "restored", instructions: "Activate.", inferenceContext: "activation", coalesce: false });
     await s.actors.close();
     vi.spyOn(s.agents, "run").mockRejectedValue(new Error("Fabric activation window failed: Error: Activation window lost current activation messages"));
-    const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors"), persistent: true,
     });
     actorManagers.push(restored);
@@ -4018,7 +4053,7 @@ describe("ActorManager", () => {
     expect(restored.status(actor.id)).toMatchObject({ queued: 0, activationBlocked: { code: "activation-window-lost", count: 3 } });
     expect(restored.messages(actor.id).filter(message => message.direction === "out" && message.error)).toHaveLength(3);
     await restored.close();
-    const next = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+    const next = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
       actorRoot: path.join(s.root, "actors"), persistent: true,
     });
     actorManagers.push(next);
@@ -4039,7 +4074,7 @@ describe("ActorManager", () => {
     const restart = async () => {
       await waitFor(() => !manager.status(actor.id).inFlightRun && !manager.status(actor.id).preparing);
       await manager.close();
-      manager = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+      manager = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
         actorRoot: path.join(s.root, "actors"), persistent: true,
       });
       actorManagers.push(manager);
@@ -4101,7 +4136,7 @@ describe("ActorManager", () => {
     };
     const restart = async (s: ReturnType<typeof setup>, manager: ActorManager) => {
       await manager.close();
-      const next = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+      const next = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
         actorRoot: path.join(s.root, "actors"), persistent: true,
       });
       actorManagers.push(next);
@@ -4411,7 +4446,7 @@ describe("ActorManager", () => {
         row.failureStreak = { count: 3, notified: true };
       }
       fs.writeFileSync(file, JSON.stringify(registry));
-      const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+      const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
         actorRoot: path.join(s.root, "actors"), persistent: true,
       });
       actorManagers.push(restored);
@@ -4442,7 +4477,7 @@ describe("ActorManager", () => {
       const WINDOW = "Error: Activation window lost current activation messages";
       const configured = async (s: ReturnType<typeof setup>, cooldownMs: number, maxMs: number) => {
         await s.actors.close();
-        const manager = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+        const manager = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
           actorRoot: path.join(s.root, "actors"), persistent: true, transientBlockCooldownMs: cooldownMs, transientBlockMaxMs: maxMs,
         });
         actorManagers.push(manager);
@@ -4453,7 +4488,7 @@ describe("ActorManager", () => {
         const s = setup(true);
         const actor = await s.actors.create({ name: "veto-review", instructions: "Respond.", responseMode: "text", topics: ["veto.review"] });
         await s.actors.close();
-        const manager = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+        const manager = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
           actorRoot: path.join(s.root, "actors"), persistent: true, preparationRetryMs: 1,
           transientBlockCooldownMs: 2_000, transientBlockMaxMs: 5_000,
         });
@@ -4535,7 +4570,7 @@ describe("ActorManager", () => {
           row.failureStreak = { count: 7, notified: true };
         }
         fs.writeFileSync(file, JSON.stringify(registry));
-        const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+        const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
           actorRoot: path.join(s.root, "actors"), persistent: true,
         });
         actorManagers.push(restored);
@@ -4653,7 +4688,7 @@ describe("ActorManager", () => {
           row.failureStreak = { count: 7, notified: true };
         }
         fs.writeFileSync(file, JSON.stringify(registry));
-        const restored = new ActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
+        const restored = newTestActorManager("test", s.identity, s.mesh, s.meshConfig, s.agents, () => {}, {
           actorRoot: path.join(s.root, "actors"), persistent: true,
         });
         actorManagers.push(restored);
@@ -4837,7 +4872,7 @@ describe("ActorManager", () => {
     await setupState.actors.close();
     actorManagers.splice(actorManagers.indexOf(setupState.actors), 1);
 
-    const restored = new ActorManager(
+    const restored = newTestActorManager(
       "test",
       setupState.identity,
       setupState.mesh,
@@ -4880,7 +4915,7 @@ describe("ActorManager", () => {
       };
       const meshConfig = { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 };
       const actorRoot = path.join(root, "actors");
-      const first = new ActorManager(
+      const first = newTestActorManager(
         "test",
         identity,
         mesh,
@@ -4905,7 +4940,7 @@ describe("ActorManager", () => {
       await first.close();
       actorManagers.splice(actorManagers.indexOf(first), 1);
 
-      const restored = new ActorManager(
+      const restored = newTestActorManager(
         "test",
         identity,
         mesh,
@@ -4964,7 +4999,7 @@ describe("ActorManager", () => {
       { workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(scopeDir, "runs") },
     );
     agentManagers.push(firstAgents);
-    const first = new ActorManager(
+    const first = newTestActorManager(
       "session-a",
       { id: "session:a", name: "main", kind: "main", sessionId: "session-a" },
       firstMesh,
@@ -4990,7 +5025,7 @@ describe("ActorManager", () => {
       { workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: path.join(scopeDir, "runs") },
     );
     agentManagers.push(secondAgents);
-    const restored = new ActorManager(
+    const restored = newTestActorManager(
       "session-b",
       { id: "session:b", name: "main", kind: "main", sessionId: "session-b" },
       secondMesh,
@@ -5012,7 +5047,7 @@ describe("ActorManager", () => {
   // actor. Queued mesh events (no caller) must survive it and run once ownership returns.
   it.each([false, true])("keeps queued mesh events across an ownership flicker (persistent %s)", async (persistent) => {
     let owned = true;
-    const { actors, mesh } = setup(persistent, () => owned);
+    const { actors, mesh, agents, root } = setup(persistent, () => owned);
     const actor = await actors.create({
       name: "reviewer",
       instructions: "Review each event.",
@@ -5020,11 +5055,13 @@ describe("ActorManager", () => {
       responseMode: "text",
     });
     const from = { id: "peer", name: "peer", kind: "actor" as const };
-    await mesh.publish({ topic: "team.pulls", from, text: "LIVE_WITH_PROGRESS event-1" });
+    const release = path.join(root, "release-worker");
+    await mesh.publish({ topic: "team.pulls", from, text: "LIVE_WITH_PROGRESS event-1", data: { fakeWorkerReleasePath: release } });
     await waitFor(() => actors.status(actor.id).status === "running");
     await mesh.publish({ topic: "team.pulls", from, text: "event-2" });
     await mesh.publish({ topic: "team.pulls", from, text: "event-3" });
     await waitFor(() => actors.status(actor.id).queued === 2);
+    await waitFor(() => agents.list().some((run) => ((run as { turns?: number }).turns ?? 0) > 0));
     actors.listOwned();                                            // ownership observed as true
 
     owned = false;
@@ -5032,6 +5069,7 @@ describe("ActorManager", () => {
     expect(actors.status(actor.id).queued).toBe(0);
     owned = true;
     actors.listOwned();                                            // observe the return: queued events come back
+    fs.writeFileSync(release, "");
 
     const ran = () => actors.messages(actor.id)
       .filter((message) => message.direction === "out" && message.runId)
@@ -5051,20 +5089,24 @@ describe("ActorManager", () => {
   // still lists the completed work.
   it.each([false, true])("records, and does not rerun, an event whose run completed while ownership was away (persistent %s)", async (persistent) => {
     let owned = true;
-    const { actors, mesh, agents } = setup(persistent, () => owned);
+    const { actors, mesh, agents, root } = setup(persistent, () => owned);
     const runs = recordRuns(agents);
     const actor = await actors.create({ name: "reviewer", instructions: "Review.", topics: ["team.pulls"], responseMode: "text" });
     actors.listOwned();
-    await mesh.publish({ topic: "team.pulls", from: { id: "peer", name: "peer", kind: "actor" }, text: "LIVE_WITH_PROGRESS once" });
+    const release = path.join(root, "release-worker");
+    await mesh.publish({ topic: "team.pulls", from: { id: "peer", name: "peer", kind: "actor" }, text: "LIVE_WITH_PROGRESS once", data: { fakeWorkerReleasePath: release } });
     // The manager has seen the run's progress, so an abort detaches it and it completes.
     await waitFor(() => agents.list().some((run) => ((run as { turns?: number }).turns ?? 0) > 0));
     owned = false;
     actors.listOwned();                                        // the caller aborts; the progressing run is detached
+    fs.writeFileSync(release, "");                            // let it complete while ownership is away
     await waitFor(() => actors.messages(actor.id).some((message) => message.error?.startsWith("Dropped a queued event")), 10_000);
     owned = true;
     actors.listOwned();
-    await new Promise((resolve) => setTimeout(resolve, 2_500));
-    expect(runs.filter((run) => run.task.includes("LIVE_WITH_PROGRESS once"))).toHaveLength(1);
+    const once = () => runs.filter((run) => run.task.includes("LIVE_WITH_PROGRESS once"));
+    await waitFor(() => once().some((run) => run.finishedAt !== undefined) &&
+      actors.status(actor.id).status === "idle" && actors.status(actor.id).queued === 0, 10_000);
+    expect(once()).toHaveLength(1);
   }, 30_000);
 
   // Astra review of #36, R2: ESC cancels parked events too, even with their restore already scheduled.
@@ -5148,10 +5190,10 @@ describe("ActorManager", () => {
     });
     actors.listOwned();
     const from = { id: "peer", name: "peer", kind: "actor" as const };
-    await mesh.publish({ topic: "team.pulls", from, text: "LIVE_WITH_PROGRESS first" });
+    await mesh.publish({ topic: "team.pulls", from, text: "HANG first" });
     await waitFor(() => actors.status(actor.id).status === "running");
-    await mesh.publish({ topic: "team.pulls", from, text: "LIVE_WITH_PROGRESS older" });
-    await mesh.publish({ topic: "team.pulls", from, text: "LIVE_WITH_PROGRESS newest" });
+    await mesh.publish({ topic: "team.pulls", from, text: "older restored event" });
+    await mesh.publish({ topic: "team.pulls", from, text: "newest restored event" });
     await waitFor(() => actors.status(actor.id).queued === 2);
     owned = false;
     actors.listOwned();                                        // both queued events park
@@ -5468,7 +5510,7 @@ describe("ActorManager", () => {
     await setupState.actors.close();
     actorManagers.splice(actorManagers.indexOf(setupState.actors), 1);
 
-    const restored = new ActorManager(
+    const restored = newTestActorManager(
       "test",
       setupState.identity,
       setupState.mesh,
@@ -5495,7 +5537,7 @@ describe("ActorManager", () => {
 
     await setupState.actors.close();
     actorManagers.splice(actorManagers.indexOf(setupState.actors), 1);
-    const restored = new ActorManager(
+    const restored = newTestActorManager(
       "test",
       setupState.identity,
       setupState.mesh,
@@ -5571,7 +5613,7 @@ describe("ActorManager", () => {
     await setupState.actors.close();
     actorManagers.splice(actorManagers.indexOf(setupState.actors), 1);
 
-    const restored = new ActorManager(
+    const restored = newTestActorManager(
       "test",
       setupState.identity,
       setupState.mesh,
@@ -6000,7 +6042,7 @@ describe("ActorManager steering relay", () => {
     });
     agentManagers.push(agents);
     const disabledConfig = { ...DEFAULT_FABRIC_CONFIG.mesh, enabled: false, actorPollMs: 20 };
-    const actors = new ActorManager(
+    const actors = newTestActorManager(
       "test",
       { id: "session:t", name: "main", kind: "main" },
       mesh,
@@ -6029,7 +6071,7 @@ describe("ActorManager steering relay", () => {
     });
     agentManagers.push(agentsA, agentsB);
     const cfg = { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 };
-    const actorsA = new ActorManager(
+    const actorsA = newTestActorManager(
       "a",
       { id: "session:a", name: "main", kind: "main", sessionId: "a" },
       meshA,
@@ -6038,7 +6080,7 @@ describe("ActorManager steering relay", () => {
       () => {},
       { actorRoot: path.join(shared, "actorsA") },
     );
-    const actorsB = new ActorManager(
+    const actorsB = newTestActorManager(
       "b",
       { id: "session:b", name: "main", kind: "main", sessionId: "b" },
       meshB,
@@ -6109,7 +6151,7 @@ describe("ActorManager steering relay", () => {
       },
     };
     const cfg = { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 };
-    const rootActors = new ActorManager(
+    const rootActors = newTestActorManager(
       "root",
       { id: "session:root", name: "Main", kind: "main", sessionId: "root" },
       rootMesh,
@@ -6118,7 +6160,7 @@ describe("ActorManager steering relay", () => {
       () => {},
       { actorRoot: path.join(shared, "root-actors"), mainAgent },
     );
-    const peerActors = new ActorManager(
+    const peerActors = newTestActorManager(
       "peer",
       { id: "agent:peer", name: "peer", kind: "agent", sessionId: "peer" },
       peerMesh,
@@ -6224,7 +6266,7 @@ describe("ActorManager extensions flag (read-only Pi actors)", () => {
       });
       await setupState.actors.close();
       actorManagers.splice(actorManagers.indexOf(setupState.actors), 1);
-      const restored = new ActorManager(
+      const restored = newTestActorManager(
         "test",
         setupState.identity,
         setupState.mesh,
@@ -6545,7 +6587,7 @@ describe("ActorManager removal behind an in-flight run", () => {
   // smarty-dev#11335: Linux and Darwin reach the delete retries; retain the Windows POSIX-permission skip.
   it.skipIf(process.platform === "win32" || rootTreeDeletionRefused)("fails a waiting remove whose accepted cleanup never succeeded, and finishes on a later remove", async () => {
     const { agents, root, mesh, identity, meshConfig } = setup(true);
-    const actors = new ActorManager("test", identity, mesh, meshConfig, agents, () => {},
+    const actors = newTestActorManager("test", identity, mesh, meshConfig, agents, () => {},
       { actorRoot: path.join(root, "actors"), persistent: true, removalRetryMs: 10 });
     actorManagers.push(actors);
     const { release, runId } = hangingRun(agents);
@@ -6574,7 +6616,7 @@ describe("ActorManager removal behind an in-flight run", () => {
     await initial.close();
     const actorRoot = path.join(root, "actors");
     const make = (sessionId = "test") => {
-      const manager = new ActorManager(sessionId, identity, mesh, meshConfig, agents, () => {},
+      const manager = newTestActorManager(sessionId, identity, mesh, meshConfig, agents, () => {},
         { actorRoot, persistent: true, removalRetryMs: 1 });
       actorManagers.push(manager);
       return manager;
@@ -6645,7 +6687,7 @@ describe("ActorManager removal behind an in-flight run", () => {
       { actors: Array<{ id: string; removal?: unknown }> }).actors.map((entry) => `${entry.id}${entry.removal ? ":removal" : ""}`);
     expect(registryIds().sort()).toEqual([`${actor.id}:removal`, successor.id].sort());
     // The host dies while the run is still in flight: a new owner loads the saved marker.
-    const restarted = new ActorManager("test", identity, mesh, meshConfig, agents, () => {},
+    const restarted = newTestActorManager("test", identity, mesh, meshConfig, agents, () => {},
       { actorRoot: path.join(root, "actors"), persistent: true });
     actorManagers.push(restarted);
     await restarted.finishPendingRemovals();
@@ -6854,7 +6896,7 @@ it("#169 round 3 answers owns() for a cleanup-only id on a cold manager", async 
   let result: { removed: boolean; cleaned?: boolean };
   try { result = await actors.remove(actor.id); } finally { failing.mockRestore(); }
   expect(result).toMatchObject({ removed: true, cleaned: false });
-  const cold = new ActorManager("test", identity, mesh, meshConfig, agents, () => {},
+  const cold = newTestActorManager("test", identity, mesh, meshConfig, agents, () => {},
     { actorRoot: path.join(root, "actors"), persistent: true });
   actorManagers.push(cold);
   expect(() => cold.owns(actor.id)).not.toThrow();
@@ -7047,7 +7089,7 @@ describe("#169 round 1 removal safety", () => {
     const marker = path.join(actorRoot, `removal-${actor.id}.json`);
     fs.writeFileSync(marker, JSON.stringify({ id: actor.id, sessionDir: dir, presenceKey: `actors/test/${actor.id}` }));
     await actors.close();
-    const restored = new ActorManager("different", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
+    const restored = newTestActorManager("different", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
     actorManagers.push(restored);
     await restored.finishPendingRemovals();
     expect(restored.status(actor.id).id).toBe(actor.id);
@@ -7060,7 +7102,7 @@ describe("#169 round 1 removal safety", () => {
     registry.actors[0].removal = { requestedAt: Date.now() };
     fs.writeFileSync(registryPath, JSON.stringify(registry));
     await mesh.put({ key: `actors/test/${actor.id}`, value: { old: true }, identity });
-    const final = new ActorManager("different", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
+    const final = newTestActorManager("different", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
     actorManagers.push(final);
     await final.finishPendingRemovals();
     if (rootTreeDeletionRefused) {
@@ -7105,7 +7147,7 @@ describe("#169 round 1 removal safety", () => {
         : result;
     }) as typeof fs.readdirSync);
     try {
-      const restarted = new ActorManager("restarted", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
+      const restarted = newTestActorManager("restarted", identity, mesh, meshConfig, agents, () => {}, { actorRoot, persistent: true });
       actorManagers.push(restarted);
       await restarted.finishPendingRemovals();
       if (rootTreeDeletionRefused) {

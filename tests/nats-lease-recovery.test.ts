@@ -7,7 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { normalizeFabricConfig } from "../src/config.js";
 import { FabricRuntimeState } from "../src/fabric-runtime-state.js";
@@ -25,14 +25,22 @@ import { createPathBHarness, PATH_B_MACHINES, resolveNatsBinary, type PathBHarne
 const binary = resolveNatsBinary();
 if (!binary && process.env.NATS_AUTH_REQUIRED === "1") throw new Error("NATS_AUTH_REQUIRED=1: lease recovery requires NATS_BIN");
 let broker: PathBHarness;
+let restoreLeaseFixtureHooks: (() => void) | undefined;
 beforeAll(async () => {
   if (!binary) return;
   broker = await createPathBHarness({ binary, tls: {} });
   for (const [name, value] of Object.entries(broker.adminEnv(broker.users.bootstrap))) vi.stubEnv(name, value);
   try { expect(await runTransportAdmin(["provision", "--ca-file", broker.tls!.caFile, "--machines", PATH_B_MACHINES.join(",")])).toBe(0); }
   finally { vi.unstubAllEnvs(); }
+  restoreLeaseFixtureHooks = installLeaseFixtureHooks();
 }, 30_000);
-afterAll(async () => { await broker?.stop(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+beforeEach(() => {
+  for (const name of Object.keys(process.env)) if (name.startsWith("PI_FABRIC_")) vi.stubEnv(name, undefined);
+  vi.stubEnv("SMARTY_AGENT", undefined);
+});
+afterAll(async () => {
+  try { await broker?.stop(); } finally { restoreLeaseFixtureHooks?.(); vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+});
 
 function main(root: string, sessionId: string, machine: "machine-a" | "machine-b") {
   const model = { provider: "fixture", id: "lease-recovery", name: "lease recovery fixture", api: "openai-completions",
@@ -95,6 +103,66 @@ function armLeaseGone(kv: TransportKv, leaseKey: string) {
     } finally { stop.abort(); }
   })();
   return { ready, gone };
+}
+
+
+type RawRenew = typeof TransportHostLease.prototype.renew;
+type RenewHook = (this: TransportHostLease, signal: AbortSignal | undefined, raw: RawRenew) => ReturnType<RawRenew>;
+type RawConfirm = KvParticipantDirectory["confirmSoleRoot"];
+type ConfirmHook = (this: KvParticipantDirectory, record: FabricParticipantRecord, leaseRevision: number,
+  signal: AbortSignal | undefined, raw: RawConfirm) => ReturnType<RawConfirm>;
+type RawPut = typeof NatsKvStore.prototype.put;
+type PutHook = (store: NatsKvStore, entryKey: string, ownerToken: string, value: unknown, ifRevision: number,
+  signal: AbortSignal | undefined, raw: RawPut) => Promise<number>;
+
+const renewHooks = new Map<string, RenewHook>();
+const confirmHooks = new Map<string, ConfirmHook>();
+const putHooks = new Map<string, PutHook>();
+
+function registerRenewHook(leaseKey: string, hook: RenewHook): () => void {
+  renewHooks.set(leaseKey, hook);
+  return () => { if (renewHooks.get(leaseKey) === hook) renewHooks.delete(leaseKey); };
+}
+function registerConfirmHook(participantId: string, hook: ConfirmHook): () => void {
+  confirmHooks.set(participantId, hook);
+  return () => { if (confirmHooks.get(participantId) === hook) confirmHooks.delete(participantId); };
+}
+function registerPutHook(leaseKey: string, hook: PutHook): () => void {
+  putHooks.set(leaseKey, hook);
+  return () => { if (putHooks.get(leaseKey) === hook) putHooks.delete(leaseKey); };
+}
+
+/** Shared dispatch keeps the real prototype methods; unlike vi.spyOn it survives restoreMocks
+ * between concurrent cases, and routes each case by its unique lease key or participant id. */
+function installLeaseFixtureHooks(): () => void {
+  const rawRenew = TransportHostLease.prototype.renew;
+  const rawPut = NatsKvStore.prototype.put;
+  const rawConfirm = "confirmSoleRoot" in KvParticipantDirectory.prototype
+    ? KvParticipantDirectory.prototype.confirmSoleRoot : undefined;
+  TransportHostLease.prototype.renew = function (this: TransportHostLease, signal?: AbortSignal) {
+    const hook = renewHooks.get(this.key);
+    return hook ? hook.call(this, signal, rawRenew) : rawRenew.call(this, signal);
+  };
+  NatsKvStore.prototype.put = function <V>(this: NatsKvStore, entryKey: string, ownerToken: string, value: V,
+    ifRevision: number, signal?: AbortSignal) {
+    const hook = putHooks.get(entryKey);
+    return hook
+      ? hook(this, entryKey, ownerToken, value, ifRevision, signal, rawPut)
+      : rawPut.call(this, entryKey, ownerToken, value, ifRevision, signal);
+  };
+  if (rawConfirm) {
+    KvParticipantDirectory.prototype.confirmSoleRoot = function (this: KvParticipantDirectory,
+      record: FabricParticipantRecord, leaseRevision: number, signal?: AbortSignal) {
+      const hook = confirmHooks.get(record.id);
+      return hook ? hook.call(this, record, leaseRevision, signal, rawConfirm) : rawConfirm.call(this, record, leaseRevision, signal);
+    };
+  }
+  return () => {
+    TransportHostLease.prototype.renew = rawRenew;
+    NatsKvStore.prototype.put = rawPut;
+    if (rawConfirm) KvParticipantDirectory.prototype.confirmSoleRoot = rawConfirm;
+    renewHooks.clear(); confirmHooks.clear(); putHooks.clear();
+  };
 }
 
 describe.skipIf(!binary || process.platform !== "linux")("NATS root lease recovery with a live child", () => {
@@ -208,7 +276,7 @@ process.on("SIGTERM", () => process.exit(0));
     }
   }, 60_000);
 
-  it.each(["renewal", "root check", "retry cap"] as const)(
+  it.concurrent.each(["renewal", "root check", "retry cap"] as const)(
     "bounds repeated final-renewal expiry and closes without republication (%s)", async (stopAt) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "nats-recheck-close-"));
       const id = `session:recheck-close-${stopAt.replaceAll(" ", "-")}`, childId = `${id}:child`;
@@ -242,9 +310,7 @@ process.on("SIGTERM", () => process.exit(0));
       const expiryTarget = stopAt === "retry cap" ? 3 : 2;
       let expiredFinals = 0, checks = 0, stopped = false, nextPass = false;
       const writes: string[] = [];
-      const rawRenew = TransportHostLease.prototype.renew;
-      vi.spyOn(TransportHostLease.prototype, "renew").mockImplementation(async function (this: TransportHostLease, signal) {
-        if (this.key !== leaseKey) return rawRenew.call(this, signal);
+      const unregisterRenew = registerRenewHook(leaseKey, async function (signal, raw) {
         await renewHeld;
         if (stopAt === "retry cap" && expiredFinals === expiryTarget && this.rootRecheck) {
           nextPass = true; // Only a later heartbeat can get here after the capped recovery promise settles.
@@ -252,22 +318,18 @@ process.on("SIGTERM", () => process.exit(0));
         }
         // As in the second-expiry fixture, remove ONLY the early renewal budgets so real 15s
         // broker TTLs can elapse. The operation held during close keeps its actual caller signal.
-        return rawRenew.call(this, expiredFinals < expiryTarget ? undefined : signal);
+        return raw.call(this, expiredFinals < expiryTarget ? undefined : signal);
       });
-      const rawConfirm = KvParticipantDirectory.prototype.confirmSoleRoot;
-      vi.spyOn(KvParticipantDirectory.prototype, "confirmSoleRoot").mockImplementation(async function (this: KvParticipantDirectory, value, revision, ...signals) {
-        if (value.id !== id) return rawConfirm.call(this, value, revision, ...signals);
+      const unregisterConfirm = registerConfirmHook(id, async function (record, revision, signal, raw) {
         checks++;
         if (expiredFinals === expiryTarget && stopAt !== "renewal") {
           stopped = true;
-          await holdUntilReleasedOrAborted(signals[0]);
+          await holdUntilReleasedOrAborted(signal);
         }
-        return rawConfirm.call(this, value, revision, ...signals);
+        return raw.call(this, record, revision, signal);
       });
-      const rawPut = NatsKvStore.prototype.put;
-      vi.spyOn(NatsKvStore.prototype, "put").mockImplementation(async function <V>(this: NatsKvStore, entryKey: string,
-        ownerToken: string, value: V, ifRevision: number, signal?: AbortSignal) {
-        if (entryKey === leaseKey && checks > 0 && !(value as FabricKvHostLease).rootRecheck) {
+      const unregisterPut = registerPutHook(leaseKey, async function (store, entryKey, ownerToken, value, ifRevision, signal, raw) {
+        if (checks > 0 && !(value as FabricKvHostLease).rootRecheck) {
           if (expiredFinals < expiryTarget) {
             const expired = armLeaseGone(transport.kv("leases"), leaseKey);
             await expired.ready;
@@ -278,7 +340,7 @@ process.on("SIGTERM", () => process.exit(0));
             await holdUntilReleasedOrAborted(signal);
           }
         }
-        const revision = await rawPut.call(this, entryKey, ownerToken, value, ifRevision, signal);
+        const revision = await raw.call(store, entryKey, ownerToken, value, ifRevision, signal);
         writes.push(entryKey);
         return revision;
       });
@@ -319,18 +381,16 @@ process.on("SIGTERM", () => process.exit(0));
         releaseRenew(); releaseStop();
         await (closing ?? directory.close()).catch(() => undefined);
         await transport.close().catch(() => undefined);
-        vi.restoreAllMocks();
+        unregisterRenew(); unregisterConfirm(); unregisterPut();
         fs.rmSync(root, { recursive: true, force: true });
       }
     }, 110_000);
 
   // Same real broker fence as main's #15310 regression, extended to retained child presence.
-  it.each([
+  it.concurrent.each([
     { foreignOwner: false, secondExpiry: false }, { foreignOwner: true, secondExpiry: false },
     { foreignOwner: false, secondExpiry: true }, { foreignOwner: true, secondExpiry: true },
   ])("does not republish an expired incarnation's children before root re-verification (foreign owner: $foreignOwner, second expiry: $secondExpiry)", async ({ foreignOwner, secondExpiry }) => {
-    for (const name of Object.keys(process.env)) if (name.startsWith("PI_FABRIC_")) vi.stubEnv(name, undefined);
-    vi.stubEnv("SMARTY_AGENT", undefined);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nats-root-recheck-"));
     const id = `session:lease-recheck-${foreignOwner}-${secondExpiry}`, childId = `${id}:child`;
     const identity = { id, name: "recheck-owner", kind: "main" as const, sessionId: id.slice(8) };
@@ -348,35 +408,30 @@ process.on("SIGTERM", () => process.exit(0));
     const secondCheckHeld = new Promise<void>(resolve => { releaseSecondCheck = resolve; });
     const checksEntered: number[] = [], checksPassed: number[] = [];
     let secondPutEntered = false;
-    const rawRenew = TransportHostLease.prototype.renew;
-    vi.spyOn(TransportHostLease.prototype, "renew").mockImplementation(function (this: TransportHostLease, signal?: AbortSignal) {
-      if (this.key !== leaseKey) return rawRenew.call(this, signal);
+    const unregisterRenew = registerRenewHook(leaseKey, function (signal, raw) {
       // Let the final unflagged CAS remain in flight through a real broker TTL, without
       // the directory's 5s request budget ending it first. No lease/KV result is replaced.
-      return renewHeld.then(() => rawRenew.call(this,
+      return renewHeld.then(() => raw.call(this,
         secondExpiry && checksPassed.length === 1 ? undefined : AbortSignal.timeout(5_000)));
     });
     // The old source has no re-check seam. Let it execute normally so the SAME test bytes
-    // fail on missing recovery/publication fencing, not on spy setup or a missing method.
-    if ("confirmSoleRoot" in KvParticipantDirectory.prototype) {
-      const rawConfirm = KvParticipantDirectory.prototype.confirmSoleRoot;
-      vi.spyOn(KvParticipantDirectory.prototype, "confirmSoleRoot").mockImplementation(async function (this: KvParticipantDirectory, record, revision) {
-        checksEntered.push(revision);
-        await (checksEntered.length === 1 ? checkHeld : secondCheckHeld);
-        await rawConfirm.call(this, record, revision);
-        checksPassed.push(revision);
-      });
-    }
+    // fail on missing recovery/publication fencing, not on hook setup or a missing method.
+    const unregisterConfirm = "confirmSoleRoot" in KvParticipantDirectory.prototype
+      ? registerConfirmHook(id, async function (record, revision, signal, raw) {
+          checksEntered.push(revision);
+          await (checksEntered.length === 1 ? checkHeld : secondCheckHeld);
+          await raw.call(this, record, revision, signal);
+          checksPassed.push(revision);
+        })
+      : () => {};
     const writes: string[] = [];
-    const rawPut = NatsKvStore.prototype.put;
-    vi.spyOn(NatsKvStore.prototype, "put").mockImplementation(async function <V>(this: NatsKvStore, entryKey: string,
-      ownerToken: string, value: V, ifRevision: number, signal?: AbortSignal) {
-      if (secondExpiry && entryKey === leaseKey && checksPassed.length === 1 && !secondPutEntered &&
+    const unregisterPut = registerPutHook(leaseKey, async function (store, entryKey, ownerToken, value, ifRevision, signal, raw) {
+      if (secondExpiry && checksPassed.length === 1 && !secondPutEntered &&
         !(value as FabricKvHostLease).rootRecheck) {
         secondPutEntered = true;
         await secondPutHeld;
       }
-      const revision = await rawPut.call(this, entryKey, ownerToken, value, ifRevision, signal);
+      const revision = await raw.call(store, entryKey, ownerToken, value, ifRevision, signal);
       writes.push(entryKey);
       return revision;
     });
@@ -487,7 +542,7 @@ process.on("SIGTERM", () => process.exit(0));
       await directory.close().catch(() => undefined);
       await observer.close().catch(() => undefined);
       await Promise.allSettled([a.transport.close(), b.transport.close()]);
-      vi.restoreAllMocks(); vi.unstubAllEnvs();
+      unregisterRenew(); unregisterConfirm(); unregisterPut();
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 90_000);

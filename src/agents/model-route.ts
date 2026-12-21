@@ -348,7 +348,7 @@ export function prepareRouteDispatch(decision: ModelRouteDecision, cwd: string |
     fs.mkdirSync(runDirectory, { recursive: true, mode: 0o700 });
     const file = path.join(runDirectory, "route-session.jsonl");
     fs.writeFileSync(file, `${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION,
-      id: childId, timestamp: new Date().toISOString(), cwd: finalCwd })}\n`, { mode: 0o600 });
+      id: childId, timestamp: new Date().toISOString(), cwd: finalCwd })}\n`, { mode: 0o600, flag: "wx" });
     sessionFile = file;
     return file;
   };

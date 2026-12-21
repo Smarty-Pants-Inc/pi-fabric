@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { performance } from "node:perf_hooks";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { BRIDGE_PROTOCOL_VERSION, StoreBridgeSide } from "../src/mesh/bridge.js";
 import { MESH_ARCHIVE_CONFIG, archiveFileName } from "../src/mesh/archive.js";
 import { MeshStore, type MeshEvent } from "../src/mesh/store.js";
@@ -338,7 +338,8 @@ function observeNative(fixture: Fixture, options: ObserverOptions = {}) {
     const file = pathString(args[0]);
     const dataPath = file === eventsFile || (file !== undefined && file.startsWith(archivePrefix) && file.endsWith(".jsonl"));
     const guardPath = file === fixture.dayDirectory ||
-      (file !== undefined && file.startsWith(archivePrefix) && path.basename(file) === "SEAL.json");
+      (file !== undefined && file.startsWith(archivePrefix) &&
+        (path.basename(file) === "SEAL.json" || path.basename(file) === "ABORTED.json"));
     if (dataPath || guardPath) counters.sourceValidationCalls++;
     try {
       const result = await nativeStat(...args);
@@ -885,4 +886,33 @@ it("bounds aggregate recovery source validation at 50,000 one-row topics", async
   // Base measured 550,001 = 2N^2/P + N + 1. Bounded design: ~N first-page reads plus
   // at most one per-use validation per resumed position and the O(1) day guard.
   expect(sourceValidationCalls).toBeLessThanOrEqual(3 * topicCount + 2 * PAGE_POSITIONS + 1_000);
+}, 300_000);
+
+it("validates exhausted headless cached day sources in linear work", async () => {
+  const topicCount = 16_000;
+  const after = 5_000;
+  const fixture = createFixture(topicCount);
+  const side = new StoreBridgeSide(fixture.store, PEER);
+  const nativeHas = Map.prototype.has;
+  let mapHasCalls = 0;
+  const spy = vi.spyOn(Map.prototype, "has").mockImplementation((function (this: Map<unknown, unknown>, key: unknown) {
+    mapHasCalls++;
+    return nativeHas.call(this, key);
+  }) as typeof Map.prototype.has);
+  const ids: string[] = [];
+  let cursor = after;
+  let pages = 0;
+  try {
+    for (;;) {
+      const page = await side.bridgedIds(cursor);
+      ids.push(...page.ids);
+      pages++;
+      cursor = page.through;
+      if (page.done) break;
+    }
+  } finally { spy.mockRestore(); }
+  console.log(`EVIDENCE ${JSON.stringify({ kind: "headless-linear", topics: topicCount, after, pages, mapHasCalls })}`);
+  expect(ids).toEqual(expectedIds(topicCount).slice(after));
+  expect(pages).toBe(2);
+  expect(mapHasCalls).toBeLessThanOrEqual(4 * topicCount + 10_000);
 }, 300_000);

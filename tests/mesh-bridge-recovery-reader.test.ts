@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { performance } from "node:perf_hooks";
 import { afterEach, expect, it, vi } from "vitest";
 import { MeshBridge, StoreBridgeSide, type BridgedIds } from "../src/mesh/bridge.js";
-import { MESH_ARCHIVE_CONFIG, archiveFileName } from "../src/mesh/archive.js";
+import { MESH_ARCHIVE_CONFIG, MeshArchive, archiveFileName } from "../src/mesh/archive.js";
 import { MeshStore, type MeshEvent } from "../src/mesh/store.js";
 
 // Data safety: finite on-disk histories exercise the public recovery boundary,
@@ -722,6 +722,75 @@ it.each(["replacement", "shrink", "missing"] as const)("rejects %s of an archive
   await expect(f.side.bridgedIds(first.through)).rejects.toThrow();
   expect(statAttempts).toBeGreaterThan(0);
   expect(f.side.recoveryReadCost?.sourceValidationCalls).toBe(statAttempts);
+});
+
+it("re-checks the oldest-live probe before publishing a page after a live compaction", async () => {
+  const archived = [1, 2, 3, 4].map(sequence => event(sequence, `archived-${sequence}`, `fixture.archived.${sequence}`));
+  const live = [event(5, "live-5", "fixture.live")];
+  const f = fixture(archived, live);
+  const events = path.join(f.root, "events.jsonl");
+  const nativeOpen = fs.promises.open;
+  let opens = 0;
+  let compacted = false;
+  vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+    if (args[0] === events) {
+      opens++;
+      if (opens === 2) {
+        // Compact the live log between the oldest-live probe and the independent live open.
+        const replacement = `${events}.compacted`;
+        fs.writeFileSync(replacement, line(event(5, "live-5", "fixture.live")));
+        fs.renameSync(replacement, events);
+        fs.writeFileSync(path.join(f.root, "generation"), "1\n");
+        compacted = true;
+      }
+    }
+    return nativeOpen(...args);
+  });
+  syncBuiltinESMExports();
+  let page: BridgedIds | undefined;
+  let failure: unknown;
+  try { page = await f.side.bridgedIds(0); }
+  catch (error) { failure = error; }
+  expect(compacted).toBe(true);
+  expect(opens).toBeGreaterThanOrEqual(2);
+  expect(page).toBeUndefined();
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toMatch(/changed during read|Mesh recovery read failed/);
+});
+
+it("keeps source reads bounded across an ordinary archive commit to an unsealed cached day", async () => {
+  const topicCount = 105, perTopic = 100;
+  const rows: MeshEvent[] = [];
+  for (let topic = 0; topic < topicCount; topic++) {
+    for (let offset = 0; offset < perTopic; offset++) {
+      const sequence = topic * perTopic + offset + 1;
+      rows.push(event(sequence, `unsealed-${sequence}`, `fixture.unsealed.${topic}`));
+    }
+  }
+  const last = rows.at(-1)!;
+  const f = fixture(rows, [last]);
+  const first = await f.side.bridgedIds(0);
+  expect(first.through).toBe(10_000);
+  expect(first.done).toBe(false);
+
+  // Ordinary archive commit to an existing topic in the same unsealed day: appends to
+  // the source file and atomically replaces its .digest-*.json sidecar, changing the
+  // day directory mtime without changing the set of source entries.
+  const archive = new MeshArchive(f.archive, f.root);
+  const committed = {
+    ...event(rows.length + 1, "archived-between-pages", "fixture.unsealed.0"),
+    createdAt: new Date(`${day.replaceAll("/", "-")}T12:00:00Z`).getTime(),
+  };
+  const pending = archive.begin({ event: committed, line: line(committed) });
+  archive.commit(pending);
+
+  const second = await f.side.bridgedIds(first.through);
+  const secondCost = f.side.recoveryReadCost!;
+  console.log(JSON.stringify({ recoveryUnsealedCommit: { pages: 2, secondArchiveReadCalls: secondCost.archiveReadCalls } }));
+  expect(second.ids).toEqual(Array.from({ length: rows.length - 10_000 }, (_, index) => `unsealed-${10_001 + index}`));
+  expect(second.through).toBe(rows.length);
+  expect(second.done).toBe(true);
+  expect(secondCost.archiveReadCalls).toBeLessThanOrEqual(12);
 });
 
 it("fails atomically when a cached archive source is replaced between pages", async () => {

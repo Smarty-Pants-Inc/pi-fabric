@@ -85,7 +85,12 @@ interface Source {
   limit?: number;
 }
 interface FileGuard { dev: number; ino: number; mtimeMs: number; size?: number }
-interface DayGuard { directory: FileGuard | null; seal: FileGuard | null }
+interface DayGuard {
+  directory: FileGuard | null;
+  seal: FileGuard | null;
+  aborted: FileGuard | null;
+  sources: string[];
+}
 interface Day {
   streams: Source[];
   heap: Source[];
@@ -94,6 +99,7 @@ interface Day {
   directory: string;
   guard: DayGuard;
   headless: Source[];
+  headlessCursor: number;
 }
 interface Stage {
   after: number;
@@ -227,12 +233,21 @@ export class RecoveryReader {
           const day = stage.day;
           const guard = await work.wait(() => this.#captureDayGuard(day.directory, work));
           if (!this.#sameDayGuard(day.guard, guard)) {
-            for (const source of day.streams) {
-              await work.wait(() => this.#validate(source, work));
-              const pause = work.checkpoint(1);
-              if (pause) await work.wait(() => pause);
+            // A directory mtime changes for advisory metadata (digest sidecars) too. Only a
+            // changed source entry set, seal, or abort map invalidates the cached day.
+            const sources = await work.wait(() => this.#sourceNames(day.directory, work));
+            if (this.#sameSourceNames(day.guard.sources, sources) &&
+                this.#sameFileGuard(day.guard.seal, guard.seal) &&
+                this.#sameFileGuard(day.guard.aborted, guard.aborted)) {
+              day.guard = { ...guard, sources };
+            } else {
+              for (const source of day.streams) {
+                await work.wait(() => this.#validate(source, work));
+                const pause = work.checkpoint(1);
+                if (pause) await work.wait(() => pause);
+              }
+              this.#slot = undefined;
             }
-            this.#slot = undefined;
           }
         } else if (stage.live) {
           // The live source's per-page identity/generation check is unchanged.
@@ -260,8 +275,15 @@ export class RecoveryReader {
           this.#slot.stage = await work.wait(() => this.#openStage(stage.horizon, horizon, work));
         }
       }
-      // Every source consumed this call was validated before its cached head/chunk/EOF use;
-      // there is no end-of-page sweep over unused day sources.
+      // Every archive source consumed this call was validated before its cached head/chunk/EOF
+      // use. The oldest-live probe and live log still get a fresh identity/generation check
+      // before publishing a page: a compaction after their read must not certify coverage.
+      work.check();
+      for (const source of [...work.used]) {
+        if (source.kind === "probe" || source.kind === "live") {
+          await work.wait(() => this.#validate(source, work));
+        }
+      }
       work.check();
       for (const source of work.used) {
         if (source.kind === "live" && source.identity && source.generation !== undefined) {
@@ -386,14 +408,28 @@ export class RecoveryReader {
   async #captureDayGuard(directory: string, work: Work): Promise<DayGuard> {
     const directoryStat = await work.wait(() => this.#guardStat(directory, work));
     const sealStat = await work.wait(() => this.#guardStat(path.join(directory, "SEAL.json"), work));
-    return { directory: this.#fileGuard(directoryStat, false), seal: this.#fileGuard(sealStat, true) };
+    const abortedStat = await work.wait(() => this.#guardStat(path.join(directory, "ABORTED.json"), work));
+    return { directory: this.#fileGuard(directoryStat, false), seal: this.#fileGuard(sealStat, true),
+      aborted: this.#fileGuard(abortedStat, true), sources: [] };
+  }
+
+  #sameFileGuard(left: FileGuard | null, right: FileGuard | null): boolean {
+    return left === right || (left !== null && right !== null && left.dev === right.dev &&
+      left.ino === right.ino && left.mtimeMs === right.mtimeMs && left.size === right.size);
   }
 
   #sameDayGuard(left: DayGuard, right: DayGuard): boolean {
-    const same = (a: FileGuard | null, b: FileGuard | null): boolean =>
-      a === b || (a !== null && b !== null && a.dev === b.dev && a.ino === b.ino &&
-        a.mtimeMs === b.mtimeMs && a.size === b.size);
-    return same(left.directory, right.directory) && same(left.seal, right.seal);
+    return this.#sameFileGuard(left.directory, right.directory) &&
+      this.#sameFileGuard(left.seal, right.seal) && this.#sameFileGuard(left.aborted, right.aborted);
+  }
+
+  #sameSourceNames(left: string[], right: string[]): boolean {
+    return left.length === right.length && left.every((name, index) => name === right[index]);
+  }
+
+  async #sourceNames(directory: string, work: Work): Promise<string[]> {
+    const names = await work.wait(() => this.#names(directory, work));
+    return names.filter(name => name.endsWith(".jsonl")).sort();
   }
 
   async #validate(source: Source, work: Work): Promise<fs.Stats | undefined> {
@@ -687,14 +723,16 @@ export class RecoveryReader {
         if (maximum <= stage.after) continue;
       }
       const names: string[] = [];
-      for (const name of await work.wait(() => this.#names(directory, work))) {
+      const discovered = await work.wait(() => this.#names(directory, work));
+      for (const name of discovered) {
         const sealedFile = seal?.files?.[name];
         if (name.endsWith(".jsonl") && !(sealedFile && sealedFile.lastSequence <= stage.after)) names.push(name);
         const pause = work.checkpoint(1);
         if (pause) await work.wait(() => pause);
       }
+      guard.sources = discovered.filter(name => name.endsWith(".jsonl")).sort();
       const quantum = Math.max(16 * 1024, Math.min(CHUNK_MAX, Math.floor(8 * 1024 * 1024 / Math.max(1, names.length))));
-      const day: Day = { streams: [], heap: [], aborted, directory, guard, headless: [] };
+      const day: Day = { streams: [], heap: [], aborted, directory, guard, headless: [], headlessCursor: 0 };
       for (const [order, name] of names.entries()) {
         const source = this.#source(path.join(directory, name), "archive", quantum, order);
         day.streams.push(source);
@@ -741,10 +779,13 @@ export class RecoveryReader {
           day.pending = undefined;
         }
         if (!day.heap.length) {
-          // One exhaustion pass over sources admitted without a head (empty, all-aborted or
-          // behind the cursor) before the day can be certified complete.
-          const headless = day.headless.find(source => !work.validated.has(source));
-          if (headless) {
+          // One checkpointed linear exhaustion pass over sources admitted without a head
+          // (empty, all-aborted or behind the cursor) before the day is certified complete.
+          while (day.headlessCursor < day.headless.length &&
+            work.validated.has(day.headless[day.headlessCursor]!)) day.headlessCursor++;
+          if (day.headlessCursor < day.headless.length) {
+            const headless = day.headless[day.headlessCursor]!;
+            day.headlessCursor++;
             return this.#resumeNext(this.#validateOnce(headless, work), () => undefined, stage, work);
           }
           stage.day = undefined; continue;

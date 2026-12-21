@@ -184,6 +184,15 @@ const absent = (file: string): boolean => {
   try { fs.lstatSync(file); return false; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
 };
+/** A resident host stopped by an operator SIGTERM: its host.lock file keeps its pid/id while
+ * the kernel fence and owner record are released. The caller must have observed the fence free. */
+export interface ReleasedResidentHolder { pid: number; processStartTime: string; token: string }
+
+const matchesReleasedHolder = (file: string, released: ReleasedResidentHolder): boolean => {
+  const holder = readOwned(file);
+  return holder.pid === released.pid && holder.processStartTime === released.processStartTime && holder.token === released.token;
+};
+
 /** Same dead-holder rule as the retention sweep's claimFence: a recorded pid that no longer exists. */
 const deadHolder = (file: string, optional = false): boolean => {
   if (optional && absent(file)) return true;
@@ -201,11 +210,15 @@ export const residentLockHasWaiter = (fd: number): boolean => {
   } catch { return true; } // unknown: treat as contended
 };
 
-/** Claim a dead resident's host.lock as the retention sweep does; throws unless the fence is ours. */
-export const claimDeadResidentFence = async (directory: string): Promise<number> => {
+/** Claim a dead resident's host.lock as the retention sweep does; throws unless the fence is ours.
+ * A holder stopped through its released host.lock fence is accepted only by the retirement that stopped it. */
+export const claimDeadResidentFence = async (directory: string,
+  options: { releasedHolder?: ReleasedResidentHolder } = {}): Promise<number> => {
   const lock = path.join(directory, "host.lock");
   if (process.platform !== "linux") throw new Error("Offline removal needs Linux flock fences");
-  if (!ownedStat(lock)?.isFile() || !deadHolder(lock) || !deadHolder(path.join(directory, "owner.json"), true)) {
+  const lockHolderDead = () => deadHolder(lock) ||
+    (options.releasedHolder !== undefined && matchesReleasedHolder(lock, options.releasedHolder));
+  if (!ownedStat(lock)?.isFile() || !lockHolderDead() || !deadHolder(path.join(directory, "owner.json"), true)) {
     throw new Error("Root resident host is not proven dead: host.lock or owner.json has a live or unknown holder");
   }
   let fd: number;
@@ -213,7 +226,7 @@ export const claimDeadResidentFence = async (directory: string): Promise<number>
   catch (error) { throw new Error(`Root resident host.lock is held: ${error instanceof Error ? error.message : String(error)}`); }
   try {
     if (residentLockHasWaiter(fd)) throw new Error("A host is waking on this root (host.lock has a waiter); it wins");
-    if (!deadHolder(lock) || !deadHolder(path.join(directory, "owner.json"), true)) throw new Error("Root resident holder changed");
+    if (!lockHolderDead() || !deadHolder(path.join(directory, "owner.json"), true)) throw new Error("Root resident holder changed");
     return fd;
   } catch (error) { fs.closeSync(fd); throw error; }
 };

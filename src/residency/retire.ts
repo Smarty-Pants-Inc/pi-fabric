@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { claimDeadResidentFence, residentLockHasWaiter, validMainStoppedAudit, MAIN_STOPPED_AUDIT_REQUIRED,
-  fencedOperatorCheck, type MainStoppedAudit } from "../actors/remove-offline.js";
+  fencedOperatorCheck, type MainStoppedAudit, type ReleasedResidentHolder } from "../actors/remove-offline.js";
 import { FabricActorQueuedWorkError } from "../actors/types.js";
 import { syncDirectoryChain } from "../core/atomic-write.js";
 import { resolveOfflineMeshStateBackend } from "../mesh/backend-fence.js";
@@ -13,8 +13,9 @@ import { processAlive } from "../storage/scratch.js";
 import { runTreeExitVeto } from "../storage/retention.js";
 import { assertPinnedDirectory, linkOf, moveActorTreeToArchive, reverifyChain, type ArchiveChain } from "../storage/tree-archive.js";
 import { mainPublicationFencePath } from "../topology/main-publication-fence.js";
-import { kernelFenceAvailable, lockFile } from "./file-lock.js";
+import { FileLockBusy, kernelFenceAvailable, lockFile } from "./file-lock.js";
 import { assertResidentOperatorConfirmed, readResidentOperatorEvidence } from "./operator-safety.js";
+import { residentProcessAlive } from "./process-identity.js";
 import { residentActorRoots, residentHostId, residentRoot, type ResidentHostConfig } from "./protocol.js";
 import { assertNoWatchdogCustody } from "./watchdog-custody.js";
 
@@ -121,15 +122,18 @@ const assertRunsExited = (directory: string): void => {
     if (veto) throw new Error(`Run ${run} has unresolved custody: ${veto}; retirement refused`);
   }
 };
-const assertDeadHolder = (file: string): void => {
+const matchesReleasedHolder = (value: Json, holder: ReleasedResidentHolder): boolean =>
+  value.pid === holder.pid && value.processStartTime === holder.processStartTime && value.token === holder.token;
+const assertDeadHolder = (file: string, releasedHolder?: ReleasedResidentHolder): void => {
   if (!statAt(file)) return;
   const value = readOwned(file);
+  if (releasedHolder && matchesReleasedHolder(value, releasedHolder)) return;
   if (typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0 || processAlive(value.pid)) {
     throw new Error(`Residency has a live or unknown holder in ${file}; retirement refused`);
   }
 };
-const assertQuiescent = (directory: string, config: ResidentHostConfig): void => {
-  assertDeadHolder(path.join(directory, "host.lock"));
+const assertQuiescent = (directory: string, config: ResidentHostConfig, releasedHolder?: ReleasedResidentHolder): void => {
+  assertDeadHolder(path.join(directory, "host.lock"), releasedHolder);
   assertDeadHolder(path.join(directory, "main-generation.json"));
   const ownerFile = path.join(directory, "owner.json");
   assertDeadHolder(ownerFile);
@@ -165,6 +169,82 @@ const assertQuiescent = (directory: string, config: ResidentHostConfig): void =>
   assertActorsQuiescent(config);
 };
 
+const LIVE_HOLDER_STOP_DEADLINE_MS = 10_000;
+// The resident releases host.lock as it exits; a short interval keeps the operator command off the CPU.
+const LIVE_HOLDER_STOP_POLL_MS = 20;
+
+/** The live resident owner and host.lock holder, when both prove the same live incarnation.
+ * A live record with missing/mismatched identity or a free host.lock refuses as unknown. */
+async function liveResidentHolder(directory: string, config: ResidentHostConfig): Promise<ReleasedResidentHolder | undefined> {
+  const hostLockFile = path.join(directory, "host.lock"), ownerFile = path.join(directory, "owner.json");
+  const lock = statAt(hostLockFile) ? readOwned(hostLockFile) : undefined;
+  const owner = statAt(ownerFile) ? readOwned(ownerFile) : undefined;
+  const live = (value: Json | undefined): boolean => !!value && typeof value.pid === "number" &&
+    Number.isSafeInteger(value.pid) && value.pid > 0 &&
+    residentProcessAlive(value.pid, typeof value.processStartTime === "string" ? value.processStartTime : undefined);
+  const lockLive = live(lock), ownerLive = live(owner);
+  if (!lockLive && !ownerLive) return undefined;
+  const pid = lock?.pid, processStartTime = lock?.processStartTime, token = lock?.token;
+  if (!lock || !owner || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
+      typeof processStartTime !== "string" || !processStartTime || typeof token !== "string" || !token ||
+      owner.format !== 1 || owner.hostId !== residentHostId(config.rootId) || owner.pid !== pid ||
+      owner.processStartTime !== processStartTime || owner.token !== token || !lockLive || !ownerLive) {
+    throw new Error(`Residency has a live or unknown holder in ${hostLockFile} or ${ownerFile}; retirement refused`);
+  }
+  let probe: number | undefined;
+  try { probe = await lockFile(hostLockFile, 0, true); }
+  catch (error) { if (!(error instanceof FileLockBusy)) throw error; }
+  if (probe !== undefined) {
+    fs.closeSync(probe);
+    throw new Error(`Residency has a live or unknown holder in ${hostLockFile}; host.lock is not held, retirement refused`);
+  }
+  return { pid, processStartTime, token };
+}
+
+/** The same dead-root proof as stop, before any signal: a live root lease or participant refuses. */
+async function assertDeadRootForLiveHolder(config: ResidentHostConfig, options: { confirmDeadRoot?: string }): Promise<void> {
+  const meshRoot = fs.realpathSync(config.meshRoot);
+  const backend = resolveOfflineMeshStateBackend(meshRoot, meshStateDocumentProblem);
+  const mesh = new MeshStore(meshRoot, config.mesh.maxEventBytes, config.mesh.maxReadEvents,
+    { lockProtocol: config.mesh.lockProtocol, stateBackend: backend });
+  try {
+    const evidence = readResidentOperatorEvidence(config, mesh, undefined, { mainStopped: true });
+    assertResidentOperatorConfirmed(evidence, options.confirmDeadRoot, false, true);
+  } finally { mesh.closeState(); }
+}
+
+/** SIGTERM the proven live resident and poll the host.lock flock until it is free, within a bounded deadline. */
+async function stopLiveResidentHolder(directory: string, holder: ReleasedResidentHolder): Promise<void> {
+  const hostLockFile = path.join(directory, "host.lock");
+  if (residentProcessAlive(holder.pid, holder.processStartTime)) {
+    try { process.kill(holder.pid, "SIGTERM"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+        throw new Error(`Cannot signal root resident host ${holder.pid}: ${error instanceof Error ? error.message : String(error)}; retirement refused`);
+      }
+    }
+  }
+  const deadline = Date.now() + LIVE_HOLDER_STOP_DEADLINE_MS;
+  for (;;) {
+    let fd: number | undefined;
+    try { fd = await lockFile(hostLockFile, 0, true); }
+    catch (error) {
+      if (!(error instanceof FileLockBusy)) throw error;
+      if (Date.now() >= deadline) {
+        throw new Error(`Root resident host ${holder.pid} did not release host.lock within ${LIVE_HOLDER_STOP_DEADLINE_MS}ms; retirement refused`);
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, LIVE_HOLDER_STOP_POLL_MS));
+      continue;
+    }
+    fs.closeSync(fd);
+    break;
+  }
+  const current = readOwned(hostLockFile);
+  if (!matchesReleasedHolder(current, holder)) {
+    throw new Error("Root resident host.lock holder changed while stopping; retirement refused");
+  }
+}
+
 export async function retireResidency(directory: string, config: ResidentHostConfig,
   options: { dryRun?: boolean; confirmDeadRoot?: string; mainStoppedAudit?: MainStoppedAudit }): Promise<{
     dryRun: boolean; retired: boolean; archive?: string; auditFile?: string;
@@ -186,6 +266,14 @@ export async function retireResidency(directory: string, config: ResidentHostCon
   if (JSON.stringify(readOwned(path.join(directory, "config.json"))) !== JSON.stringify(config)) {
     throw new Error("Resident config changed since selection");
   }
+  const liveHolder = await liveResidentHolder(directory, config);
+  let releasedHolder: ReleasedResidentHolder | undefined;
+  if (liveHolder) {
+    await assertDeadRootForLiveHolder(config, options);
+    if (dryRun) throw new Error("Residency has a live holder; --dry-run does not stop a live resident; retirement refused");
+    await stopLiveResidentHolder(directory, liveHolder);
+    releasedHolder = liveHolder;
+  }
   const archiveRoot = path.join(meshRoot, "residency-retired");
   const container = path.join(archiveRoot, `${path.basename(directory)}.${Date.now()}.${randomUUID()}`);
   const archive = path.join(container, "tree"), auditFile = path.join(container, "operator.json");
@@ -199,11 +287,13 @@ export async function retireResidency(directory: string, config: ResidentHostCon
   try {
     // Refuse known live/work custody before creating anything. Existing fences are probed first,
     // in the host's startup order; a held late fence must not create earlier missing lock files.
-    assertQuiescent(directory, config);
+    assertQuiescent(directory, config, releasedHolder);
     if (!statAt(path.join(directory, "host.lock"))) throw new Error("Resident host.lock is missing; holder identity unavailable");
     for (const file of locks) {
       if (!statAt(file)) continue;
-      const fd = file === path.join(directory, "host.lock") ? await claimDeadResidentFence(directory) : await lockFile(file, 0, true);
+      const fd = file === path.join(directory, "host.lock")
+        ? await claimDeadResidentFence(directory, releasedHolder ? { releasedHolder } : {})
+        : await lockFile(file, 0, true);
       held.push({ file, fd });
     }
     if (statAt(publication)) held.push({ file: publication, fd: await lockFile(publication, 0, true) });
@@ -219,7 +309,7 @@ export async function retireResidency(directory: string, config: ResidentHostCon
           throw new Error(`Residency fence changed or has a live waiter: ${file}`);
         }
       }
-      assertQuiescent(directory, config);
+      assertQuiescent(directory, config, releasedHolder);
       const evidence = readResidentOperatorEvidence(config, { get }, undefined, { mainStopped: true });
       assertResidentOperatorConfirmed(evidence, options.confirmDeadRoot, false, true);
       return evidence;

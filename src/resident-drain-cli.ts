@@ -438,6 +438,7 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
         catch { return refuse("DRAIN_RECEIPT_INVALID", "Selected drain receipt is unreadable or not exclusively owned"); }
         if (!candidate) return refuse("DRAIN_RECEIPT_NOT_FOUND", "Selected drain receipt does not exist");
         if (!shape(candidate)) return refuse("DRAIN_RECEIPT_INVALID", "Selected drain receipt is malformed");
+        if (candidate.id !== drainSelector) return refuse("DRAIN_RECEIPT_MISMATCH", "Selected drain receipt ID does not match the --drain selector");
         if (!eligible(candidate)) return refuse("DRAIN_RESUME_NOT_ELIGIBLE", "Selected receipt is not a terminal needs-operator hold with admissionHeld:true");
         selected = candidate;
       } else {
@@ -450,6 +451,7 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
           let candidate: EndpointDrainReceipt | undefined;
           try { candidate = readReceipt(id); } catch { continue; }
           if (!shape(candidate)) continue;
+          if (candidate.id !== id) return refuse("DRAIN_RECEIPT_MISMATCH", "A resident drain receipt is misfiled under a different drain ID");
           sawReceipt = true;
           if (eligible(candidate) && (!selected || candidate.at > selected.at)) selected = candidate;
         }
@@ -590,9 +592,21 @@ export async function main(argv: string[], io: { out: (text: string) => void } =
         if (drain.terminal === true && drain.phase === "refused" && drain.outcome === "refused") {
           const after = readOwnedJson<ResidentHostOwner>(path.join(resident, "owner.json"), ownerProbe);
           if (!liveOwnerMatches(after)) throw new Error("Resident owner changed while refusing operator resume");
-          emit({ ...receipt(false, drain.code, "Resident refused to resume admission; the terminal hold remains in place."),
+          const admissionHeld = drain.admissionHeld === true;
+          emit({ ...receipt(false, drain.code, admissionHeld
+            ? "Resident refused to resume admission; the terminal hold remains in place."
+            : "Resident refused to resume admission; admission is not held, so no terminal hold remains."),
             phase: "refused", outcome: "refused", unchanged: false, transitionAttempted: true,
-            drain: publicDrain(drain), rollback: { status: "not-attempted", reason: "terminal-hold-retained" } });
+            drain: publicDrain(drain), rollback: { status: "not-attempted", reason: admissionHeld ? "terminal-hold-retained" : "admission-not-held" } });
+          return 1;
+        }
+        if (drain.terminal === true && drain.phase === "needs-operator" && drain.outcome === "needs-operator" &&
+            drain.code === "DRAIN_RESUME_UNCERTAIN" && drain.admissionHeld === true) {
+          const after = readOwnedJson<ResidentHostOwner>(path.join(resident, "owner.json"), ownerProbe);
+          if (!liveOwnerMatches(after)) throw new Error("Resident owner changed while reporting resume uncertainty");
+          emit({ ...receipt(false, drain.code, "Resident admission state is uncertain after resume; inspect the durable receipt before retrying."),
+            phase: "needs-operator", outcome: "needs-operator", unchanged: false, transitionAttempted: true,
+            drain: publicDrain(drain), rollback: { status: "not-attempted", reason: "resumed-receipt-unconfirmed" } });
           return 1;
         }
         if (!response.ok) throw new Error("Resident rejected resume without a correlated terminal refusal");

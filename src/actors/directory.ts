@@ -332,10 +332,13 @@ export class ActorDirectory extends ActorManager {
     this.#orphanReconcileHeld = true;
     super.pauseForRelease(options); this.#secondary.pauseForRelease(options);
   }
-  override resumeAfterRelease(): void {
+  override resumeAfterRelease(options: Parameters<ActorManager["resumeAfterRelease"]>[0] = {}): void {
     this.#releaseCheckpointReady = false;
     this.#orphanReconcileHeld = false;
-    super.resumeAfterRelease(); this.#secondary.resumeAfterRelease();
+    super.resumeAfterRelease(options); this.#secondary.resumeAfterRelease(options);
+  }
+  override activateAfterRelease(): void {
+    super.activateAfterRelease(); this.#secondary.activateAfterRelease();
   }
   override withReleaseAdmission<T>(admit: () => T): T {
     return super.withReleaseAdmission(() => this.#secondary.withReleaseAdmission(admit));

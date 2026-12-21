@@ -297,15 +297,18 @@ export class ResidentActorClient {
             }
             if (command.operation === "resumeDrain") {
               const drain = response.drain;
-              if (drain?.abi === drainProtocol!.RESIDENT_DRAIN_ABI && drain.rootId === command.rootId &&
-                  drain.id === command.drainId &&
-                  drain.phase === "refused" && drain.outcome === "refused" && drain.terminal === true &&
-                  typeof drain.admissionHeld === "boolean" &&
-                  Number.isFinite(drain.at) && Number.isFinite(drain.deadlineAt) && typeof drain.code === "string" && typeof drain.reason === "string" &&
-                  drainProtocol!.sameDrainOwner(drain.owner, command.expected.owner) &&
-                  drainProtocol!.sameDrainLauncher(drain.launcher, command.expected.launcher) &&
-                  drain.previous?.releaseRoot === command.expected.releaseRoot && drain.previous.digest === command.expected.configDigest) {
-                dispatched = false; // a later outer abort must not abandon this known pre-effect refusal
+              const correlated = drain?.abi === drainProtocol!.RESIDENT_DRAIN_ABI && drain.rootId === command.rootId &&
+                drain.id === command.drainId && drain.terminal === true &&
+                Number.isFinite(drain.at) && Number.isFinite(drain.deadlineAt) && typeof drain.code === "string" && typeof drain.reason === "string" &&
+                drainProtocol!.sameDrainOwner(drain.owner, command.expected.owner) &&
+                drainProtocol!.sameDrainLauncher(drain.launcher, command.expected.launcher) &&
+                drain.previous?.releaseRoot === command.expected.releaseRoot && drain.previous.digest === command.expected.configDigest;
+              const refused = correlated && drain.phase === "refused" && drain.outcome === "refused" &&
+                typeof drain.admissionHeld === "boolean";
+              const uncertain = correlated && drain.phase === "needs-operator" && drain.outcome === "needs-operator" &&
+                drain.code === "DRAIN_RESUME_UNCERTAIN" && drain.admissionHeld === true;
+              if (refused || uncertain) {
+                if (refused) dispatched = false; // a later outer abort must not abandon this known pre-effect refusal
                 return response;
               }
             }

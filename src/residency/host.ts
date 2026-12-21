@@ -23,7 +23,8 @@ import { readResidentLaunchAttestation } from "./launch-attestation.js";
 /** Internal checkpoint capability; absence refuses before holding admissions. */
 interface ResidentDrainActors {
   pauseForRelease(options?: { strict?: boolean }): void;
-  resumeAfterRelease(): void;
+  resumeAfterRelease(options?: { deferActivation?: boolean }): void;
+  activateAfterRelease?(): void;
   checkpointForRelease(assertHeld?: () => void): Promise<void>;
   releaseCheckpointReceipt(): unknown;
   withReleaseAdmission<T>(admit: () => T): T;
@@ -3390,7 +3391,7 @@ export class ResidentHost {
     };
     this.#drain = undefined;
     try {
-      resume([() => this.actors.resumeAfterRelease(), () => this.#drainAgents().resumeAfterRelease(),
+      resume([() => this.actors.resumeAfterRelease({ deferActivation: true }), () => this.#drainAgents().resumeAfterRelease(),
         () => this.control.resume(), () => this.lifecycle.resume()], repause);
     } catch (error) {
       this.#drain = held;
@@ -3398,17 +3399,34 @@ export class ResidentHost {
       throw new ResidentDrainRefusedError("DRAIN_RESUME_FAILED", errorMessage(error));
     }
     const resumedAt = Date.now();
-    const receipt: ResidentDrainReceipt = { ...held.receipt, phase: "resumed", outcome: "resumed", code: "DRAIN_RESUMED",
+    const receipt: ResidentDrainReceipt = { ...held.receipt,
+      resumedFrom: { phase: held.receipt.phase, outcome: held.receipt.outcome, code: held.receipt.code,
+        reason: held.receipt.reason, at: held.receipt.at },
+      phase: "resumed", outcome: "resumed", code: "DRAIN_RESUMED",
       reason: "Operator resumed admission on the same live resident after a terminal needs-operator hold",
       at: resumedAt, admissionHeld: false, terminal: true, resumedAt };
-    try { writeResidentDrainReceipt(this.config.residencyRoot, receipt); }
+    let published = false;
+    try { writeResidentDrainReceipt(this.config.residencyRoot, receipt); published = true; }
     catch (error) {
-      this.#drain = held;
-      try { repause(); } catch { /* keep the terminal hold fence */ }
-      throw new ResidentDrainRefusedError("DRAIN_RESUME_RECEIPT_FAILED", `Resumed admission could not publish its receipt: ${errorMessage(error)}`);
+      // A post-rename durability or readback error leaves the renamed receipt on disk. Re-read to
+      // settle publication instead of refusing while disk says resumed and memory holds admission.
+      let onDisk: ResidentDrainReceipt | undefined;
+      try { onDisk = readResidentDrainReceipt(this.config.residencyRoot, command.drainId); } catch { onDisk = undefined; }
+      if (onDisk && JSON.stringify(onDisk) === JSON.stringify(receipt)) published = true;
+      else if (onDisk && JSON.stringify(onDisk) === JSON.stringify(held.receipt)) {
+        this.#drain = held;
+        try { repause(); } catch { /* keep the terminal hold fence */ }
+        throw new ResidentDrainRefusedError("DRAIN_RESUME_RECEIPT_FAILED", `Resumed admission could not publish its receipt: ${errorMessage(error)}`);
+      } else {
+        this.#drain = held;
+        try { repause(); } catch { /* keep the terminal hold fence */ }
+        throw new ResidentDrainRefusedError("DRAIN_RESUME_UNCERTAIN", `Resume receipt publication outcome is uncertain: ${errorMessage(error)}`);
+      }
     }
+    if (!published) throw new ResidentDrainRefusedError("DRAIN_RESUME_UNCERTAIN", "Resume receipt publication could not be confirmed");
     held.receipt = receipt;
     this.#idleSince = Date.now();
+    try { this.#drainActors().activateAfterRelease?.(); } catch { /* admission is already restored */ }
     try { this.#armScheduleWake(this.mesh.nextScheduleDueAt()); } catch { /* durable schedule remains upstream */ }
     this.#scheduleIdleCheck();
     return receipt;
@@ -3423,7 +3441,8 @@ export class ResidentHost {
     if (!receipt) return undefined;
     const refusal = structuredClone(receipt);
     delete refusal.resumedAt;
-    return { ...refusal, phase: "refused", outcome: "refused",
+    const uncertain = error instanceof ResidentDrainRefusedError && error.code === "DRAIN_RESUME_UNCERTAIN";
+    return { ...refusal, phase: uncertain ? "needs-operator" : "refused", outcome: uncertain ? "needs-operator" : "refused",
       code: error instanceof ResidentDrainRefusedError || error instanceof ResidentActorAuthorizationError ? error.code : "DRAIN_RESUME_REFUSED",
       reason: errorMessage(error), at: Date.now(), terminal: true, admissionHeld: receipt.admissionHeld === true };
   }

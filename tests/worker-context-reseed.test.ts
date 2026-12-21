@@ -26,24 +26,50 @@ const setup = (recent = "Recent decision: preserve pending review /tmp/report.md
 const recovery = { summary: "", summaryTokens: 8192, estimate: (text: string) => Math.ceil(text.length / 4),
   tokens: 300_000, contextWindow: 272_000, reason: "compaction unavailable", runId: "reseed-run" };
 
-it("atomically publishes the complete fresh registered header and bounded recent state, retaining full audit bytes", () => {
+it("preserves the original session trace inode and exact bytes under the backup name", () => {
   const s = setup();
+  const original = fs.statSync(s.file);
+  const result = reseedActorSession(s.file, s.cwd, recovery);
+  const backup = fs.statSync(result.archived);
+  expect({ dev: backup.dev, ino: backup.ino }).toEqual({ dev: original.dev, ino: original.ino });
+  expect(fs.readFileSync(result.archived, "utf8")).toBe(s.before);
+  expect(fs.readFileSync(s.file, "utf8")).not.toBe(s.before);
+});
+
+it("publishes a complete fresh registered header and bounded recent state while moving the original trace aside", () => {
+  const s = setup();
+  const original = fs.statSync(s.file);
   const rename = fs.renameSync;
+  const open = fs.openSync;
+  let publishedExclusively = false;
   const witness = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-    expect(to).toBe(s.file);
+    expect(String(from)).toBe(s.file);
+    expect(String(to).startsWith(`${s.file}.`)).toBe(true);
+    expect(String(to).endsWith(".context-reseed.bak")).toBe(true);
     expect(fs.readFileSync(s.file, "utf8")).toBe(s.before);
-    const candidate = fs.readFileSync(from, "utf8");
-    expect(candidate).toContain("fabric-context-reseed");
-    expect(candidate).toContain("pending review /tmp/report.md");
-    expect(readPiSessionHeader(String(from))?.id).not.toBe("registered-old");
+    expect(fs.lstatSync(String(to), { throwIfNoEntry: false })).toBeUndefined();
     rename(from, to);
+  });
+  const openWitness = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+    if (String(file) === s.file && flags === "wx") {
+      publishedExclusively = true;
+      expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
+      const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
+      const backupStat = fs.statSync(path.join(s.cwd, backup));
+      expect({ dev: backupStat.dev, ino: backupStat.ino }).toEqual({ dev: original.dev, ino: original.ino });
+    }
+    return open(file, flags, mode);
   });
   const result = reseedActorSession(s.file, s.cwd, recovery);
   expect(witness).toHaveBeenCalledOnce();
+  expect(openWitness).toHaveBeenCalled();
+  expect(publishedExclusively).toBe(true);
   expect(result.oldSessionId).toBe("registered-old");
   expect(result.sessionId).not.toBe(result.oldSessionId);
   expect(readPiSessionHeader(s.file)?.id).toBe(result.sessionId);
   expect(fs.readFileSync(result.archived, "utf8")).toBe(s.before);
+  expect({ dev: fs.statSync(result.archived).dev, ino: fs.statSync(result.archived).ino })
+    .toEqual({ dev: original.dev, ino: original.ino });
   const native = SessionManager.open(s.file);
   expect(native.getSessionId()).toBe(result.sessionId);
   const messages = buildSessionContext(native.getBranch()).messages;
@@ -55,14 +81,38 @@ it("atomically publishes the complete fresh registered header and bounded recent
   if (process.platform !== "win32") expect(fs.statSync(s.file).mode & 0o777).toBe(0o600);
 });
 
-it("failed publication leaves the registered session intact, archives audit bytes and cleans the temp file", () => {
+it("failed move-aside leaves the registered session intact without a backup", () => {
   const s = setup();
   vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("rename failed"); });
   expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow("rename failed");
   expect(fs.readFileSync(s.file, "utf8")).toBe(s.before);
+  expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".context-reseed.bak") || name.endsWith(".tmp"))).toBe(false);
+});
+
+it("recovers an interrupted reseed from the backup and publishes the new live trace exclusively", () => {
+  const s = setup();
+  const original = fs.statSync(s.file);
+  const rename = fs.renameSync;
+  const failAfterRename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    rename(from, to);
+    throw new Error("process died after rename");
+  });
+  expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow("process died after rename");
+  failAfterRename.mockRestore();
+  expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
+  const interrupted = fs.readdirSync(s.cwd).filter(name => name.endsWith(".context-reseed.bak"));
+  expect(interrupted).toHaveLength(1);
+  const backupPath = path.join(s.cwd, interrupted[0]!);
+  expect({ dev: fs.statSync(backupPath).dev, ino: fs.statSync(backupPath).ino })
+    .toEqual({ dev: original.dev, ino: original.ino });
+  expect(fs.readFileSync(backupPath, "utf8")).toBe(s.before);
+  const result = reseedActorSession(s.file, s.cwd, recovery);
+  expect(result.archived).toBe(backupPath);
+  expect({ dev: fs.statSync(result.archived).dev, ino: fs.statSync(result.archived).ino })
+    .toEqual({ dev: original.dev, ino: original.ino });
+  expect(fs.readFileSync(result.archived, "utf8")).toBe(s.before);
+  expect(readPiSessionHeader(s.file)?.id).toBe(result.sessionId);
   expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
-  const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
-  expect(fs.readFileSync(path.join(s.cwd, backup), "utf8")).toBe(s.before);
 });
 
 it("bounds summaries to the selected window budget even with huge messages and no room for state", () => {
@@ -76,7 +126,7 @@ it("bounds summaries to the selected window budget even with huge messages and n
 });
 
 // Exercise Windows contracts on every CI host: writable-only flushing, no
-// directory fsync, and closed-candidate atomic replace under sharing contention.
+// directory fsync, and move-aside under sharing contention.
 const withWin32 = (action: (handles: Map<number, { file: string; flags: unknown }>, syncedFiles: Set<string>) => void, failAt?: "archive" | "candidate") => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const open = fs.openSync, close = fs.closeSync, sync = fs.fsyncSync;
@@ -91,10 +141,12 @@ const withWin32 = (action: (handles: Map<number, { file: string; flags: unknown 
     if (fs.fstatSync(fd).isDirectory() || handle.flags === "r" || handle.flags === fs.constants.O_RDONLY) {
       throw Object.assign(new Error("Windows cannot flush a read-only handle"), { code: "EPERM" });
     }
-    if (failAt && handle.file.endsWith(failAt === "archive" ? ".context-reseed.bak" : ".tmp")) {
+    const isArchive = handle.file.endsWith(".context-reseed.bak");
+    const isLive = handle.file.endsWith("session.jsonl");
+    if (failAt && ((failAt === "archive" && isArchive) || (failAt === "candidate" && isLive))) {
       throw Object.assign(new Error("disk flush failed"), { code: "EIO" });
     }
-    if (handle.file.endsWith(".context-reseed.bak")) expect(handle.flags).toBe("r+");
+    if (isArchive) expect(handle.flags).toBe("r+");
     sync(fd); syncedFiles.add(handle.file);
   });
   try {
@@ -107,21 +159,16 @@ const withWin32 = (action: (handles: Map<number, { file: string; flags: unknown 
   }
 };
 
-it.each(["EPERM", "EACCES", "EBUSY", "EEXIST"])("forced-win32 flushes writable archive and retries %s replacement without losing #493 binding", code => {
+it.each(["EPERM", "EACCES", "EBUSY"])("forced-win32 flushes writable archive and retries %s move-aside without losing #493 binding", code => {
   const s = setup();
+  const original = fs.statSync(s.file);
   const rename = fs.renameSync;
   let attempts = 0;
   withWin32((handles, syncedFiles) => {
     vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      expect(to).toBe(s.file);
+      expect(String(from)).toBe(s.file);
+      expect(String(to).endsWith(".context-reseed.bak")).toBe(true);
       expect(fs.readFileSync(s.file, "utf8")).toBe(s.before);
-      expect([...handles.values()].some(handle => handle.file === String(from))).toBe(false);
-      expect(syncedFiles.has(String(from))).toBe(true);
-      expect([...syncedFiles].some(file => file.endsWith(".context-reseed.bak"))).toBe(true);
-      const candidate = SessionManager.open(String(from));
-      expect(candidate.getBranch().find(entry => entry.type === "custom")).toMatchObject({
-        data: { oldSessionId: "registered-old", sessionId: candidate.getSessionId(), runId: recovery.runId },
-      });
       if (++attempts < 3) throw Object.assign(new Error("sharing contention"), { code });
       rename(from, to);
     });
@@ -129,12 +176,15 @@ it.each(["EPERM", "EACCES", "EBUSY", "EEXIST"])("forced-win32 flushes writable a
     expect(attempts).toBe(3);
     expect(readPiSessionHeader(s.file)?.id).toBe(result.sessionId);
     expect(fs.readFileSync(result.archived, "utf8")).toBe(s.before);
+    expect({ dev: fs.statSync(result.archived).dev, ino: fs.statSync(result.archived).ino })
+      .toEqual({ dev: original.dev, ino: original.ino });
+    expect([...syncedFiles].some(file => file.endsWith(".context-reseed.bak"))).toBe(true);
     expect(JSON.stringify(buildSessionContext(SessionManager.open(s.file).getBranch()).messages)).toContain("pending review");
     expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
   });
 });
 
-it("forced-win32 exhausts replacement retries with old session intact and complete audit archive", () => {
+it("forced-win32 exhausts move-aside retries with old session intact", () => {
   const s = setup();
   withWin32(() => {
     const renamed = vi.spyOn(fs, "renameSync").mockImplementation(() => {
@@ -144,19 +194,23 @@ it("forced-win32 exhausts replacement retries with old session intact and comple
     expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow("permanent sharing violation");
     expect(renamed).toHaveBeenCalledTimes(8);
     expect(readPiSessionHeader(s.file)?.id).toBe("registered-old");
-    expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
-    const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
-    expect(fs.readFileSync(path.join(s.cwd, backup), "utf8")).toBe(s.before);
+    expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".context-reseed.bak") || name.endsWith(".tmp"))).toBe(false);
   });
 });
 
 it.each(["archive", "candidate"])("forced-win32 does not suppress a real %s durability failure", stage => {
   const s = setup();
+  const original = fs.statSync(s.file);
   withWin32(() => {
     const rename = vi.spyOn(fs, "renameSync");
     expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow("disk flush failed");
-    expect(rename).not.toHaveBeenCalled();
-    expect(fs.readFileSync(s.file, "utf8")).toBe(s.before);
+    expect(rename).toHaveBeenCalledOnce();
+    const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
+    const backupPath = path.join(s.cwd, backup);
+    expect(fs.readFileSync(backupPath, "utf8")).toBe(s.before);
+    expect({ dev: fs.statSync(backupPath).dev, ino: fs.statSync(backupPath).ino })
+      .toEqual({ dev: original.dev, ino: original.ino });
+    expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
     expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
   }, stage as "archive" | "candidate");
 });

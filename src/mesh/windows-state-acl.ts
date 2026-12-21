@@ -30,10 +30,10 @@
  * runner failure refuses. Output overflow (incomplete evidence) and malformed successful output always refuse.
  */
 import childProcess from "node:child_process";
-import { Console } from "node:console";
 import fs from "node:fs";
 import path from "node:path";
 import { childProcessEnvironment } from "../core/atomic-write.js";
+import { diagnostics } from "../core/diagnostics.js";
 import { windowsSecurityPowerShell } from "../storage/windows-powershell.js";
 
 const TRUSTED_SIDS = new Set([
@@ -158,8 +158,6 @@ const runPowerShell: WindowsAclRunner = (request) => {
   });
 };
 
-// Private stderr channel: Pi may suppress emitWarning, and application console spies must not see ACL diagnostics.
-const aclDiagnostics = new Console({ stdout: process.stderr, stderr: process.stderr });
 // Never evict: a busy root must not start warning again after other roots fill the bound.
 const warnedUnverifiedRoots = new Set<string>();
 const MAX_UNVERIFIED_WARNINGS = 64;
@@ -168,8 +166,8 @@ const warnUnverified = (root: string, error: unknown): void => {
   if (warnedUnverifiedRoots.has(key) || warnedUnverifiedRoots.size >= MAX_UNVERIFIED_WARNINGS) return;
   warnedUnverifiedRoots.add(key);
   const reason = error instanceof Error ? error.message.split("\n")[0] : String(error);
-  aclDiagnostics.warn(`[pi-fabric] FABRIC_MESH_STATE_ACL_UNVERIFIED: Fabric mesh SQLite state could not read Windows ACLs (${reason}); `
-    + `${root} and its ancestors are opened without an ACL check.`);
+  diagnostics.consoleStderr("src/mesh/windows-state-acl.ts", `[pi-fabric] FABRIC_MESH_STATE_ACL_UNVERIFIED: Fabric mesh SQLite state could not read Windows ACLs (${reason}); `
+    + `${root} and its ancestors are opened without an ACL check.\n`);
 };
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);

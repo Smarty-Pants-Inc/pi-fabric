@@ -10,6 +10,38 @@ import { beforeAll, describe, expect, it } from "vitest";
 // Host detection is real: process.argv[1] points at a CLI beside an actual package manifest.
 let root: string;
 let driver: string;
+let firstLoadDriver: string;
+
+const FIRST_LOAD_DRIVER = `
+import register from ${JSON.stringify(path.resolve("src/extension-bootstrap.ts"))};
+import { flushFabricDiagnostics, fabricDiagnosticsFile } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import fsSync from "node:fs";
+const handlers = new Map();
+const pi = new Proxy({}, { get(_target, name) {
+  if (name === "events") return { on: () => () => {}, emit: () => {} };
+  if (name === "on") return (event, handler) => { handlers.set(event, [...(handlers.get(event) ?? []), handler]); };
+  if (name === "getActiveTools" || name === "getAllTools") return () => [];
+  if (name === "registerTool" || name === "registerCommand" || name === "registerProvider" || name === "registerMessageRenderer" || name === "setActiveTools") return () => {};
+  if (name === "getThinkingLevel") return () => "off";
+  if (name === "hostCapabilities") return {};
+  return () => {};
+} });
+await register(pi);
+const context = { cwd: process.cwd(), hasUI: true, mode: "tui",
+  sessionManager: { getSessionId: () => "tui-first-load", getSessionFile: () => undefined,
+    getEntries: () => [], getBranch: () => [], getLeafId: () => null },
+  ui: { notify: () => {}, setStatus: () => {} } };
+// Extension setup, including tool capture, ran before session_start. Invoking the handlers now marks
+// terminal ownership; their later bootstrap work is irrelevant to where the first-load warning went.
+for (const start of handlers.get("session_start") ?? []) {
+  void Promise.resolve(start({ reason: "startup" }, context)).catch(() => {});
+}
+await new Promise(resolve => setImmediate(resolve));
+await flushFabricDiagnostics();
+const file = fabricDiagnosticsFile("tui-first-load");
+process.stdout.write(JSON.stringify({ file, records: fsSync.existsSync(file) ? fsSync.readFileSync(file, "utf8") : "" }) + "\\n");
+process.exit(0);
+`;
 
 const DRIVER = `
 import { registerFabricFixture } from ${JSON.stringify(path.resolve("src/guards/fixture-mode.ts"))};
@@ -82,7 +114,12 @@ beforeAll(async () => {
   driver = path.join(root, "driver.mjs");
   await build({ stdin: { contents: DRIVER, resolveDir: process.cwd() }, outfile: driver,
     bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "silent" });
-}, 30000);
+  firstLoadDriver = path.join(root, "first-load-driver.mjs");
+  await build({ stdin: { contents: FIRST_LOAD_DRIVER, resolveDir: process.cwd() }, outfile: firstLoadDriver,
+    bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "silent" });
+  // The driver lives in the temp root; resolve the extension's host-package imports from this checkout.
+  fs.symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+}, 60000);
 
 const fakeHost = (version: string): string => {
   const hostRoot = fs.mkdtempSync(path.join(root, "host-"));
@@ -150,6 +187,33 @@ describe("principal diagnostics across process.exit", () => {
     expect(last).toEqual({ at: expect.any(String), level: "error", source: "src/fatal.ts",
       message: "FATAL-MARKER diverted immediately before exit" });
   });
+
+  it("a runner import failure during first load stays off a TUI pane's stderr", () => {
+    const hostRoot = fs.mkdtempSync(path.join(root, "first-load-host-"));
+    fs.mkdirSync(path.join(hostRoot, "dist"));
+    fs.writeFileSync(path.join(hostRoot, "package.json"),
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.0.0", type: "module" }));
+    fs.writeFileSync(path.join(hostRoot, "dist", "index.js"),
+      'throw new Error("FIRST-LOAD-RUNNER-IMPORT-MARKER");\n');
+    const home = fs.mkdtempSync(path.join(root, "first-load-home-"));
+    const agentDir = path.join(home, "agent");
+    const result = spawnSync(process.execPath, [firstLoadDriver], {
+      cwd: home, encoding: "utf8", timeout: 30000,
+      env: { PATH: process.env.PATH, HOME: home, TMPDIR: home, PI_CODING_AGENT_DIR: agentDir,
+        PI_PACKAGE_DIR: hostRoot, PI_FABRIC_MESH_ROOT: path.join(home, "mesh"),
+        SMARTY_ROLE: "project-agent" },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stderr).not.toContain("skipped runner import");
+    expect(result.stderr).not.toContain("FIRST-LOAD-RUNNER-IMPORT-MARKER");
+    const file = path.join(agentDir, "fabric", "diagnostics", "tui-first-load.jsonl");
+    expect(fs.existsSync(file)).toBe(true);
+    expect(records(file)).toContainEqual({ at: expect.any(String), level: "warning",
+      source: "src/capture/interceptor.ts",
+      message: expect.stringContaining("FIRST-LOAD-RUNNER-IMPORT-MARKER") });
+  }, 60000);
 
   it("a TUI Main's warning goes to the private log, never onto the terminal it does not repaint", () => {
     const result = run("tui-warning", { SMARTY_ROLE: "project-agent" });

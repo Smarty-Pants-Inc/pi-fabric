@@ -97,6 +97,11 @@ export class FileControlReader {
       }
       this.#offset = tail.nextOffset;
       if (tail.events.length < 100) break;
+      // Yield only at a page boundary, after the offset commit and after every
+      // event's cursor commit. Never yield between an ACK's settlement and its
+      // cursor commit; recheck the gates before reading the next page.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (paused() || canConsume?.() === false) return false;
     }
     return !paused() && canConsume?.() !== false;
   }

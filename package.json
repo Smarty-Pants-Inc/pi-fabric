@@ -3,12 +3,12 @@
   "version": "0.112.0",
   "description": "A programmable tool and agent runtime for Pi",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/library.js",
+  "types": "./dist/library.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./dist/library.d.ts",
+      "import": "./dist/library.js"
     },
     "./protocol": {
       "types": "./dist/protocol.d.ts",

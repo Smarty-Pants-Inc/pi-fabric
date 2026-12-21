@@ -7,6 +7,7 @@ import { buildLandlock, stripGroupOtherWrite } from "./build-landlock.mjs";
 const primaryEntryPoints = [
   "src/index.ts",
   "src/extension-bootstrap.ts",
+  "src/library.ts",
   "src/memory.ts",
   "src/mesh.ts",
   "src/mesh-bridge.ts",
@@ -238,6 +239,15 @@ const result = await build({
   // Resolve re-export-only facades directly to their implementations
   // so empty facade-only chunks do not consume startup graph slots.
   plugins: [{
+    name: "library-entry-imports-pi-entry",
+    setup(pluginBuild) {
+      // The public library entry re-exports the extension entry's default binding.
+      // Keep that import on the built entry path so the extension entry keeps its own
+      // import.meta.url and does not move into a shared chunk with the library code.
+      pluginBuild.onResolve({ filter: /^\.\/index\.js$/ }, (args) =>
+        args.importer === resolve("src/library.ts") ? { path: "./index.js", external: true } : undefined);
+    },
+  }, {
     name: "host-metadata-facades",
     setup(pluginBuild) {
       pluginBuild.onResolve({ filter: /\/(?:model-policy|fabric-provenance)\.js$/ }, () => ({

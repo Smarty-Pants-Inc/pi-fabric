@@ -11,6 +11,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 let root: string;
 let driver: string;
 let firstLoadDriver: string;
+let deferredExitDriver: string;
 
 const FIRST_LOAD_DRIVER = `
 import register from ${JSON.stringify(path.resolve("src/extension-bootstrap.ts"))};
@@ -41,6 +42,14 @@ await flushFabricDiagnostics();
 const file = fabricDiagnosticsFile("tui-first-load");
 process.stdout.write(JSON.stringify({ file, records: fsSync.existsSync(file) ? fsSync.readFileSync(file, "utf8") : "" }) + "\\n");
 process.exit(0);
+`;
+
+const DEFERRED_EXIT_DRIVER = `
+import { deferDiagnosticsUntilTerminalOwned, logDiagnostic } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+deferDiagnosticsUntilTerminalOwned();
+logDiagnostic("tests/deferred-exit", "HELD-EXIT-MARKER");
+if (process.env.DEFERRED_EXIT_MODE === "throw") throw new Error("HELD-EXIT-THROW");
+process.exit(1);
 `;
 
 const DRIVER = `
@@ -116,6 +125,9 @@ beforeAll(async () => {
     bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "silent" });
   firstLoadDriver = path.join(root, "first-load-driver.mjs");
   await build({ stdin: { contents: FIRST_LOAD_DRIVER, resolveDir: process.cwd() }, outfile: firstLoadDriver,
+    bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "silent" });
+  deferredExitDriver = path.join(root, "deferred-exit-driver.mjs");
+  await build({ stdin: { contents: DEFERRED_EXIT_DRIVER, resolveDir: process.cwd() }, outfile: deferredExitDriver,
     bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "silent" });
   // The driver lives in the temp root; resolve the extension's host-package imports from this checkout.
   fs.symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"), process.platform === "win32" ? "junction" : "dir");
@@ -213,6 +225,36 @@ describe("principal diagnostics across process.exit", () => {
     expect(records(file)).toContainEqual({ at: expect.any(String), level: "warning",
       source: "src/capture/interceptor.ts",
       message: expect.stringContaining("FIRST-LOAD-RUNNER-IMPORT-MARKER") });
+  }, 60000);
+
+  it("held diagnostics are written to stderr when the process exits before session_start", () => {
+    const home = fs.mkdtempSync(path.join(root, "deferred-exit-home-"));
+    const result = spawnSync(process.execPath, [deferredExitDriver], {
+      cwd: home, encoding: "utf8", timeout: 30000,
+      env: { PATH: process.env.PATH, HOME: home, TMPDIR: home,
+        PI_CODING_AGENT_DIR: path.join(home, "agent"),
+        PI_FABRIC_MESH_ROOT: path.join(home, "mesh"),
+        SMARTY_ROLE: "project-agent", DEFERRED_EXIT_MODE: "exit" },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status, result.stderr || result.stdout).toBe(1);
+    expect(result.stderr).toContain("HELD-EXIT-MARKER");
+  }, 60000);
+
+  it("held diagnostics are written to stderr when a fatal error ends the process before session_start", () => {
+    const home = fs.mkdtempSync(path.join(root, "deferred-throw-home-"));
+    const result = spawnSync(process.execPath, [deferredExitDriver], {
+      cwd: home, encoding: "utf8", timeout: 30000,
+      env: { PATH: process.env.PATH, HOME: home, TMPDIR: home,
+        PI_CODING_AGENT_DIR: path.join(home, "agent"),
+        PI_FABRIC_MESH_ROOT: path.join(home, "mesh"),
+        SMARTY_ROLE: "project-agent", DEFERRED_EXIT_MODE: "throw" },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status, result.stderr || result.stdout).toBe(1);
+    expect(result.stderr).toContain("HELD-EXIT-MARKER");
   }, 60000);
 
   it("a TUI Main's warning goes to the private log, never onto the terminal it does not repaint", () => {

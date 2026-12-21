@@ -102,11 +102,32 @@ type DeferredTerminalDiagnostic =
   | { kind: "consoleWarn"; source: string; args: unknown[] }
   | { kind: "stderr"; source: string; text: string }
   | { kind: "consoleStderr"; source: string; text: string };
+const MAX_DEFERRED_TERMINAL_DIAGNOSTICS = 200;
 let deferUntilTerminalOwned = false;
 let deferredTerminalDiagnostics: DeferredTerminalDiagnostic[] = [];
+let droppedDeferredTerminalDiagnostics = 0;
 /** Extension setup runs before session_start says whether an interactive TUI owns the terminal. Hold
  * terminal diagnostics for that short window instead of guessing, then replay them through the known route. */
 export const deferDiagnosticsUntilTerminalOwned = (): void => { deferUntilTerminalOwned = true; };
+const holdTerminalDiagnostic = (row: DeferredTerminalDiagnostic): void => {
+  if (deferredTerminalDiagnostics.length >= MAX_DEFERRED_TERMINAL_DIAGNOSTICS) {
+    droppedDeferredTerminalDiagnostics += 1;
+    return;
+  }
+  deferredTerminalDiagnostics.push(row);
+};
+const takeDeferredTerminalDiagnostics = (): DeferredTerminalDiagnostic[] => {
+  const held = deferredTerminalDiagnostics;
+  deferredTerminalDiagnostics = [];
+  const dropped = droppedDeferredTerminalDiagnostics;
+  droppedDeferredTerminalDiagnostics = 0;
+  if (dropped > 0) {
+    held.push({ kind: "log", level: "warning", source: "src/core/agent-dir.ts",
+      args: [`[pi-fabric] dropped ${dropped} deferred terminal diagnostic warning(s): `
+        + `held limit ${MAX_DEFERRED_TERMINAL_DIAGNOSTICS} reached before session_start`] });
+  }
+  return held;
+};
 const writeConsoleWarn = (source: string, args: unknown[]): void => {
   if (!terminalOwnedByUi) { console.warn(...args); return; }
   try { enqueue("warning", source, format(...args)); } catch {}
@@ -121,8 +142,7 @@ export const setDiagnosticsTerminalOwned = (owned: boolean): void => {
   terminalOwnedByUi = owned;
   if (!deferUntilTerminalOwned) return;
   deferUntilTerminalOwned = false;
-  const held = deferredTerminalDiagnostics;
-  deferredTerminalDiagnostics = [];
+  const held = takeDeferredTerminalDiagnostics();
   for (const row of held) {
     if (row.kind === "log") log(row.level, row.source, row.args);
     else if (row.kind === "consoleWarn") writeConsoleWarn(row.source, row.args);
@@ -132,6 +152,29 @@ export const setDiagnosticsTerminalOwned = (owned: boolean): void => {
     } else writeConsoleStderr(row.source, row.text);
   }
 };
+/** Process exit before session_start still owes the operator those startup warnings. Terminal ownership
+ * is unknown and the process is leaving, so raw stderr is safe; a principal's rows go to its private log. */
+const flushDeferredDiagnosticsOnExit = (): void => {
+  if (!deferUntilTerminalOwned) return;
+  deferUntilTerminalOwned = false;
+  const held = takeDeferredTerminalDiagnostics();
+  if (divertDiagnostics()) {
+    for (const row of held) {
+      if (row.kind === "log") log(row.level, row.source, row.args);
+      else if (row.kind === "consoleWarn") log("warning", row.source, row.args);
+      else log("warning", row.source, [row.text]);
+    }
+    return;
+  }
+  for (const row of held) {
+    if (row.kind === "log") {
+      if (row.level === "warning") console.warn(...row.args);
+      else console.error(...row.args);
+    } else if (row.kind === "consoleWarn") console.warn(...row.args);
+    else process.stderr.write(row.text);
+  }
+};
+process.prependListener("exit", flushDeferredDiagnosticsOnExit);
 const divertDiagnostics = (): boolean => terminalOwnedByUi || isPrincipalDiagnostics();
 /** Background progress stays quiet; an owed Main return failure must remain visible. */
 export const setPrewalkStatus = (
@@ -237,7 +280,7 @@ export const logDiagnostic = (source: string, message: string, level: Level = "w
 export const flushFabricDiagnostics = async (): Promise<void> => { while (draining) await draining; };
 
 const log = (level: "warning" | "error", source: string, args: unknown[]): void => {
-  if (deferUntilTerminalOwned) { deferredTerminalDiagnostics.push({ kind: "log", level, source, args }); return; }
+  if (deferUntilTerminalOwned) { holdTerminalDiagnostic({ kind: "log", level, source, args }); return; }
   if (!divertDiagnostics()) {
     if (level === "warning") console.warn(...args);
     else console.error(...args);
@@ -255,18 +298,18 @@ export const diagnostics = {
    * captured child log, a journal-backed stderr, a CI log) and is diverted only while an interactive TUI owns
    * the terminal, where a raw write would land outside the frame and never be repainted. */
   consoleWarn: (source: string, ...args: unknown[]): void => {
-    if (deferUntilTerminalOwned) { deferredTerminalDiagnostics.push({ kind: "consoleWarn", source, args }); return; }
+    if (deferUntilTerminalOwned) { holdTerminalDiagnostic({ kind: "consoleWarn", source, args }); return; }
     writeConsoleWarn(source, args);
   },
   /** Raw stderr that must bypass application console spies. It keeps that stderr destination and is diverted
    * only while an interactive TUI owns the terminal. */
   consoleStderr: (source: string, text: string): void => {
-    if (deferUntilTerminalOwned) { deferredTerminalDiagnostics.push({ kind: "consoleStderr", source, text }); return; }
+    if (deferUntilTerminalOwned) { holdTerminalDiagnostic({ kind: "consoleStderr", source, text }); return; }
     writeConsoleStderr(source, text);
   },
   error: (source: string, ...args: unknown[]): void => log("error", source, args),
   stderr: (source: string, text: string): void => {
-    if (deferUntilTerminalOwned) { deferredTerminalDiagnostics.push({ kind: "stderr", source, text }); return; }
+    if (deferUntilTerminalOwned) { holdTerminalDiagnostic({ kind: "stderr", source, text }); return; }
     if (divertDiagnostics()) log("warning", source, [text]);
     else process.stderr.write(text);
   },

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,16 +7,30 @@ import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
-import { lockFile } from "../src/residency/file-lock.js";
+import { FileLockBusy, lockFile } from "../src/residency/file-lock.js";
 import { ResidentHost } from "../src/residency/host.js";
+import { ResidentActorClient } from "../src/residency/actor-client.js";
 import { residentHostId, residentRoot, type ResidentHostConfig } from "../src/residency/protocol.js";
+import { ROOT_PARTICIPANT_FRESH_MS } from "../src/residency/operator-safety.js";
+import { processStartTime, residentProcessAlive } from "../src/residency/process-identity.js";
 import { canonicalResidentWakeConfig } from "../src/residency/wake-index.js";
 import { requestResidentWake } from "../src/residency/wake.js";
+import { writeParticipantFile } from "../src/topology/participant-files.js";
+import { rootParticipantKey } from "./helpers/dead-root-fixture.js";
 
 const run = promisify(execFile);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const json = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
 const put = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value));
+const snapshotTree = (directory: string): Array<{ name: string; kind: "dir" | "file"; bytes?: string; ino: number }> =>
+  fs.readdirSync(directory, { recursive: true, withFileTypes: true })
+    .map(entry => {
+      const file = path.join(entry.parentPath, entry.name);
+      const stat = fs.lstatSync(file);
+      return { name: path.relative(directory, file), kind: entry.isDirectory() ? "dir" as const : "file" as const,
+        ...(entry.isFile() ? { bytes: fs.readFileSync(file).toString("base64") } : {}), ino: stat.ino };
+    })
+    .sort((left, right) => left.name.localeCompare(right.name));
 
 it.skipIf(process.platform !== "linux")("archives both durable scopes through the built CLI without activating a config-mismatched resident", async () => {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fabric-offline-stop-")));
@@ -154,3 +168,160 @@ it.skipIf(process.platform !== "linux")("archives both durable scopes through th
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 45_000);
+
+type ChildExit = { code: number | null; signal: NodeJS.Signals | null };
+
+it.skipIf(process.platform !== "linux")("retire-residency stops a real live resident process whose root Main is dead and restart config differs", async () => {
+  const deadPid = 2147483647;
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fabric-live-dead-main-")));
+  const meshRoot = path.join(root, "mesh");
+  const sessionId = "00000000-0000-4000-8000-0000000a11ce";
+  const rootId = `session:${sessionId}`;
+  const residencyRoot = residentRoot(meshRoot, rootId);
+  // Actor files live inside the residency tree so retirement moves them with it.
+  const actorRoot = path.join(residencyRoot, "actors");
+  const sessionActorRoot = path.join(actorRoot, sessionId);
+  const configFile = path.join(residencyRoot, "config.json");
+  const ownerFile = path.join(residencyRoot, "owner.json");
+  const piFixture = path.resolve("tests/fixtures/resident-host-wire-pi.mjs");
+  const config: ResidentHostConfig = {
+    format: 1, rootId, sessionId, cwd: root, projectRoot: root, meshRoot, actorRoot, sessionActorRoot, residencyRoot,
+    fullCodeMode: true, agents: { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0 }, retention: { ...DEFAULT_FABRIC_CONFIG.retention },
+    mesh: { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 30, residentIdleExitMs: 2_000 },
+    workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), fabricExtensionPath: path.resolve("dist/index.js"),
+    piBinary: piFixture, claudeBinary: path.join(root, "absent-claude"), vedaBinary: path.join(root, "absent-veda"),
+    piModels: { available: [{ provider: "synthetic", id: "model" }], aliases: {}, defaultModel: "synthetic/model" },
+  };
+  fs.mkdirSync(residencyRoot, { recursive: true, mode: 0o700 });
+  put(configFile, config);
+  let stderr = "";
+  // A real separate resident process: the wire fixture runs the compiled runResidentHost path.
+  const child = spawn(process.execPath, [piFixture], {
+    cwd: root,
+    env: { ...process.env, HOME: root, PATH: process.env.PATH, PI_FABRIC_RESIDENT_CONFIG: configFile },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let childExit: ChildExit | undefined;
+  const exited = new Promise<ChildExit>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => { childExit = { code, signal }; resolve(childExit); });
+  });
+  const waitExit = (ms: number): Promise<ChildExit | undefined> => new Promise(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => { if (!settled) { settled = true; resolve(undefined); } }, ms);
+    void exited.then(value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } },
+      () => { if (!settled) { settled = true; clearTimeout(timer); resolve(undefined); } });
+  });
+  child.stderr?.on("data", chunk => { stderr += chunk; });
+  try {
+    await vi.waitFor(() => {
+      expect(fs.existsSync(ownerFile)).toBe(true);
+      const ready = json(path.join(residencyRoot, "maintenance-ready.json")) as { token?: string };
+      expect(ready.token).toBe((json(ownerFile) as { token?: string }).token);
+    }, { timeout: 20_000, interval: 20 });
+    const owner = json(ownerFile) as { pid: number; processStartTime: string; token: string; hostId: string };
+    expect(owner.pid).toBe(child.pid);
+    expect(owner.processStartTime).toMatch(/^\d+$/);
+    expect(residentProcessAlive(owner.pid, owner.processStartTime)).toBe(true);
+    // Dead root Main: stale participant with an absent PID and no live root lease.
+    writeParticipantFile(meshRoot, { key: rootParticipantKey(rootId),
+      value: { id: rootId, rootId, kind: "root", ownerHostId: rootId, ownerIdentityId: rootId,
+        mainProcess: { pid: deadPid, host: os.hostname(), startTime: "1" } },
+      version: 1, updatedAt: Date.now() - 3 * ROOT_PARTICIPANT_FRESH_MS, updatedBy: { id: rootId, name: "main", kind: "main" } });
+    // The restart config differs from the running host config, so dormancy is disabled.
+    put(configFile, { ...config, futureAuthority: { grants: ["all"] } });
+    const actorClient = new ResidentActorClient(meshRoot, rootId, 10_000);
+    const actor = await actorClient.createActor({ name: "retained", instructions: "wait", residency: "durable" });
+    await vi.waitFor(async () => {
+      const status = await actorClient.actorStatus(actor.id);
+      const all = await actorClient.actors();
+      expect(all.filter(row => row.rootId === rootId).map(row => ({ id: row.id, residency: row.residency, status: row.status })))
+        .toEqual([{ id: actor.id, residency: "durable", status: "idle" }]);
+      expect(status.status).toBe("idle");
+    }, { timeout: 10_000, interval: 20 });
+    await vi.waitFor(() => expect(stderr).toContain("resident dormancy disabled"), { timeout: 10_000, interval: 20 });
+    const actorDirectory = path.join(actorRoot, actor.id);
+    expect(fs.existsSync(actorDirectory)).toBe(true);
+    const actorTreeBefore = snapshotTree(actorRoot);
+    expect(actorTreeBefore.some(entry => entry.name === actor.id && entry.kind === "dir")).toBe(true);
+    expect(actorTreeBefore.some(entry => entry.name === "actors.json" && entry.kind === "file")).toBe(true);
+    expect(fs.existsSync(path.join(residencyRoot, "wake-request.json"))).toBe(false);
+
+    const observe = async () => {
+      const current = fs.existsSync(ownerFile) ? json(ownerFile) as { pid: number; processStartTime: string } : undefined;
+      const residentAlive = current ? residentProcessAlive(current.pid, current.processStartTime)
+        : residentProcessAlive(owner.pid, owner.processStartTime);
+      let hostLockHeld = false;
+      try { fs.closeSync(await lockFile(path.join(residencyRoot, "host.lock"), 0, true)); }
+      catch (error) { hostLockHeld = error instanceof FileLockBusy; }
+      return { residentAlive, hostLockHeld };
+    };
+    expect(await observe()).toEqual({ residentAlive: true, hostLockHeld: true });
+    const evidenceLine = "offline operator check: no Main process serves this root";
+    const retire = await (async () => {
+      try {
+        const { stdout, stderr: err } = await run(process.execPath, [path.resolve("bin/fabric-actors"), "retire-residency",
+          "--resident", residencyRoot, "--mesh-root", meshRoot, "--confirm-dead-root", rootId, "--main-stopped", "--evidence", evidenceLine],
+          { env: { HOME: root, PATH: process.env.PATH }, cwd: root, timeout: 20_000 });
+        return { code: 0, out: stdout, err };
+      } catch (error) {
+        const failure = error as { code?: number; stdout?: string; stderr?: string };
+        return { code: failure.code ?? 1, out: failure.stdout ?? "", err: failure.stderr ?? "" };
+      }
+    })();
+    const retireText = (retire.err || retire.out).trim();
+    console.log("LIVE_DEAD_MAIN_EVIDENCE", JSON.stringify({ owner: { pid: owner.pid, processStartTime: owner.processStartTime },
+      retire: { code: retire.code, text: retireText.slice(0, 500), residencyExists: fs.existsSync(residencyRoot), after: await observe() } }));
+    expect(retire.code, retireText).toBe(0);
+    const receipt = JSON.parse(retire.out) as { resident: string; action: string; dryRun: boolean; retired: boolean; archive: string; auditFile: string };
+    expect(receipt).toMatchObject({ resident: residencyRoot, action: "retire-residency", dryRun: false, retired: true });
+    expect(fs.existsSync(residencyRoot)).toBe(false);
+    expect(fs.existsSync(receipt.archive)).toBe(true);
+    expect(fs.existsSync(receipt.auditFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(receipt.auditFile, "utf8"))).toMatchObject({ mainStopped: true, rootId,
+      operatorAttestation: evidenceLine, plan: { rename: { from: residencyRoot, to: receipt.archive }, delete: [] } });
+    const exit = await waitExit(10_000);
+    expect(exit, `resident process did not exit; exit=${JSON.stringify(childExit)} stderr=${stderr}`).toBeDefined();
+    expect(exit).toMatchObject({ code: 0, signal: null });
+    expect(residentProcessAlive(owner.pid, owner.processStartTime)).toBe(false);
+    expect(processStartTime(owner.pid)).not.toBe(owner.processStartTime);
+    const archivedLock = path.join(receipt.archive, "host.lock");
+    expect(fs.existsSync(archivedLock)).toBe(true);
+    const archivedLockFd = await lockFile(archivedLock, 0, true);
+    fs.closeSync(archivedLockFd);
+    const archivedActorRoot = path.join(receipt.archive, path.relative(residencyRoot, actorRoot));
+    const actorTreeAfter = snapshotTree(archivedActorRoot);
+    // Closing the host rewrites its registry/admission records in place (atomic replace); no path is
+    // dropped, and every moved directory keeps its original inode as the whole tree changes path.
+    expect(actorTreeAfter.map(entry => `${entry.kind}:${entry.name}`))
+      .toEqual(actorTreeBefore.map(entry => `${entry.kind}:${entry.name}`));
+    for (const entry of actorTreeBefore.filter(item => item.kind === "dir")) {
+      expect(actorTreeAfter.find(item => item.name === entry.name)?.ino, entry.name).toBe(entry.ino);
+    }
+    const hostRewrittenOnClose = new Set(["actors.json", path.join(sessionId, "admission.json")]);
+    for (const entry of actorTreeBefore.filter(item => item.kind === "file" && !hostRewrittenOnClose.has(item.name))) {
+      expect(actorTreeAfter.find(item => item.name === entry.name), entry.name).toEqual(entry);
+    }
+    expect(fs.existsSync(path.join(receipt.archive, "wake-request.json"))).toBe(false);
+    expect(fs.existsSync(actorRoot)).toBe(false);
+    expect(fs.existsSync(path.join(receipt.archive, "owner.json"))).toBe(false);
+    const archivedRegistry = json(path.join(archivedActorRoot, "actors.json")) as {
+      actors: Array<{ id: string; rootId: string; name: string; residency: string; status: string }>;
+    };
+    expect(archivedRegistry.actors.filter(row => row.rootId === rootId))
+      .toMatchObject([{ id: actor.id, name: "retained", residency: "durable", status: "idle" }]);
+    console.log("RESIDENT_RETIRE_PROOF", JSON.stringify({ residentPid: owner.pid,
+      ownerGone: !residentProcessAlive(owner.pid, owner.processStartTime), exit, hostLockFree: true,
+      archive: receipt.archive, auditFile: receipt.auditFile, actorEntriesMoved: actorTreeAfter.length }));
+  } finally {
+    child.stdin?.end();
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGTERM"); } catch { /* exited */ }
+      if (!await waitExit(10_000)) {
+        try { child.kill("SIGKILL"); } catch { /* exited */ }
+        await waitExit(5_000);
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

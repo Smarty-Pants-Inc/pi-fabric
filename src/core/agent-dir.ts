@@ -160,18 +160,21 @@ const flushDeferredDiagnosticsOnExit = (): void => {
   const held = takeDeferredTerminalDiagnostics();
   if (divertDiagnostics()) {
     for (const row of held) {
-      if (row.kind === "log") log(row.level, row.source, row.args);
-      else if (row.kind === "consoleWarn") log("warning", row.source, row.args);
-      else log("warning", row.source, [row.text]);
+      const level = row.kind === "log" ? row.level : "warning";
+      try { enqueue(level, row.source, row.kind === "log" || row.kind === "consoleWarn" ? format(...row.args) : row.text); } catch {}
     }
+    // An exit listener added during this emission would not run: write the private log synchronously now.
+    for (const row of pending) {
+      try { appendDiagnosticSync(row.id ?? `process-${process.pid}`, row.line, row.bytes); } catch {}
+    }
+    pending = [];
+    pendingBytes = 0;
     return;
   }
+  // Synchronous writes: an exiting process may not drain an asynchronous stderr stream.
   for (const row of held) {
-    if (row.kind === "log") {
-      if (row.level === "warning") console.warn(...row.args);
-      else console.error(...row.args);
-    } else if (row.kind === "consoleWarn") console.warn(...row.args);
-    else process.stderr.write(row.text);
+    const text = row.kind === "log" || row.kind === "consoleWarn" ? `${format(...row.args)}\n` : row.text;
+    try { fs.writeSync(2, text); } catch {}
   }
 };
 process.prependListener("exit", flushDeferredDiagnosticsOnExit);

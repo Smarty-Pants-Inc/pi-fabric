@@ -258,6 +258,22 @@ describe("principal diagnostics across process.exit", () => {
     expect(result.stderr).toContain("HELD-EXIT-MARKER");
   }, 60000);
 
+  it.each(["exit", "throw"] as const)("a principal's held diagnostics reach its private log exactly once when it ends (%s) before session_start", mode => {
+    const home = fs.mkdtempSync(path.join(root, `deferred-principal-${mode}-`));
+    const agentDir = path.join(home, "agent");
+    const result = spawnSync(process.execPath, [deferredExitDriver], {
+      cwd: home, encoding: "utf8", timeout: 30000,
+      env: { PATH: process.env.PATH, HOME: home, TMPDIR: home, PI_CODING_AGENT_DIR: agentDir,
+        PI_FABRIC_MESH_ROOT: path.join(home, "mesh"), SMARTY_ROLE: "org-agent", DEFERRED_EXIT_MODE: mode },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr || result.stdout).toBe(1);
+    expect(result.stderr).not.toContain("HELD-EXIT-MARKER");
+    const file = path.join(agentDir, "fabric", "diagnostics", `process-${result.pid}.jsonl`);
+    expect(fs.existsSync(file), `missing ${file}`).toBe(true);
+    expect(fs.readFileSync(file, "utf8").split("HELD-EXIT-MARKER").length - 1).toBe(1);
+  }, 60000);
+
   it("a TUI Main's warning goes to the private log, never onto the terminal it does not repaint", () => {
     const result = run("tui-warning", { SMARTY_ROLE: "project-agent" });
     expect(result.status).toBe(0);

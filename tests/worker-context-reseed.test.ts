@@ -5,12 +5,45 @@ import { afterEach, expect, it, vi } from "vitest";
 import { buildSessionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { readPiSessionHeader } from "../src/core/pi-session-header.js";
 import { reseedActorSession, summarizeActorState } from "../src/worker/context-reseed.js";
+import { ActorManager } from "../src/actors/manager.js";
+import { AgentManager } from "../src/agents/manager.js";
+import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
+import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 
 const roots: string[] = [];
-afterEach(() => {
+const managers: Array<{ close(): Promise<void> }> = [];
+afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(managers.splice(0).map(manager => manager.close()));
   roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true }));
 });
+const waitFor = async (predicate: () => boolean, timeoutMs = process.env.CI ? 10_000 : 3_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for actor state");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+};
+const managerHost = () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "actor-reseed-manager-"));
+  roots.push(root);
+  const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
+  const agents = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+    workerPath: path.resolve("tests/fixtures/session-worker.mjs"),
+    runRoot: path.join(root, "runs"),
+  });
+  managers.push(agents);
+  const identity: MeshIdentity = { id: "session:test", name: "main", kind: "main", sessionId: "test" };
+  const actorRoot = path.join(root, "actors");
+  const open = () => {
+    const actors = new ActorManager("test", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, agents, () => {}, {
+      actorRoot, persistent: true,
+    });
+    managers.push(actors);
+    return actors;
+  };
+  return { root, actorRoot, open };
+};
 const setup = (recent = "Recent decision: preserve pending review /tmp/report.md", rootChars = 1_200_000) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "actor-reseed-")); roots.push(cwd);
   const file = path.join(cwd, "session.jsonl");
@@ -41,6 +74,8 @@ it("publishes a complete fresh registered header and bounded recent state while 
   const original = fs.statSync(s.file);
   const rename = fs.renameSync;
   const open = fs.openSync;
+  const link = fs.linkSync;
+  let candidatePath: string | undefined;
   let publishedExclusively = false;
   const witness = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
     expect(String(from)).toBe(s.file);
@@ -51,8 +86,9 @@ it("publishes a complete fresh registered header and bounded recent state while 
     rename(from, to);
   });
   const openWitness = vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
-    if (String(file) === s.file && flags === "wx") {
-      publishedExclusively = true;
+    if (flags === "wx" && String(file).startsWith(`${s.file}.`)) {
+      candidatePath = String(file);
+      expect(candidatePath.endsWith(".context-reseed.tmp")).toBe(true);
       expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
       const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
       const backupStat = fs.statSync(path.join(s.cwd, backup));
@@ -60,10 +96,22 @@ it("publishes a complete fresh registered header and bounded recent state while 
     }
     return open(file, flags, mode);
   });
+  const linkWitness = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+    if (String(to) === s.file) {
+      expect(String(from)).toBe(candidatePath);
+      expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
+      publishedExclusively = true;
+    }
+    return link(from, to);
+  });
   const result = reseedActorSession(s.file, s.cwd, recovery);
   expect(witness).toHaveBeenCalledOnce();
   expect(openWitness).toHaveBeenCalled();
+  expect(linkWitness.mock.calls.filter(call => String(call[1]) === s.file)).toHaveLength(1);
   expect(publishedExclusively).toBe(true);
+  expect(candidatePath).toBeDefined();
+  expect(fs.lstatSync(candidatePath!, { throwIfNoEntry: false })).toBeUndefined();
+  expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".quarantine") || name.endsWith(".tmp"))).toBe(false);
   expect(result.oldSessionId).toBe("registered-old");
   expect(result.sessionId).not.toBe(result.oldSessionId);
   expect(readPiSessionHeader(s.file)?.id).toBe(result.sessionId);
@@ -115,6 +163,48 @@ it("recovers an interrupted reseed from the backup and publishes the new live tr
   expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
 });
 
+it("recovers an interrupted context reseed through the real manager restart path", async () => {
+  const host = managerHost();
+  const actors = host.open();
+  const actor = await actors.create({ name: "reseed-restart", instructions: "Work.", residency: "durable", transport: "process" });
+  await actors.ask(actor.id, "ORIGINAL_HISTORY_SENTINEL");
+  await waitFor(() => actors.inFlightCount() === 0);
+  const original = fs.readFileSync(actor.sessionFile!, "utf8");
+  const originalStat = fs.statSync(actor.sessionFile!);
+  expect(original).toContain("ORIGINAL_HISTORY_SENTINEL");
+  const rename = fs.renameSync;
+  const interrupt = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    rename(from, to);
+    if (String(from) === actor.sessionFile && String(to).endsWith(".context-reseed.bak")) {
+      throw new Error("process died after rename");
+    }
+  });
+  try {
+    expect(() => reseedActorSession(actor.sessionFile!, host.root, recovery)).toThrow("process died after rename");
+  } finally { interrupt.mockRestore(); }
+  expect(fs.existsSync(actor.sessionFile!)).toBe(false);
+  const backups = fs.readdirSync(path.dirname(actor.sessionFile!)).filter(name => name.endsWith(".context-reseed.bak"));
+  expect(backups).toHaveLength(1);
+  const backupPath = path.join(path.dirname(actor.sessionFile!), backups[0]!);
+  expect(fs.readFileSync(backupPath, "utf8")).toBe(original);
+  expect({ dev: fs.statSync(backupPath).dev, ino: fs.statSync(backupPath).ino })
+    .toEqual({ dev: originalStat.dev, ino: originalStat.ino });
+
+  await actors.close();
+  const restarted = host.open();
+  await restarted.ask(actor.id, "ACTIVATION_AFTER_RESTART");
+  await waitFor(() => restarted.inFlightCount() === 0);
+  expect(fs.readFileSync(backupPath, "utf8")).toBe(original);
+  expect({ dev: fs.statSync(backupPath).dev, ino: fs.statSync(backupPath).ino })
+    .toEqual({ dev: originalStat.dev, ino: originalStat.ino });
+  expect(fs.existsSync(actor.sessionFile!)).toBe(true);
+  const live = SessionManager.open(actor.sessionFile!);
+  const branch = JSON.stringify(live.getBranch());
+  expect(branch).toContain("fabric-context-reseed");
+  expect(branch).toContain("ORIGINAL_HISTORY_SENTINEL");
+  expect(live.getSessionId()).not.toBe("registered-old");
+});
+
 it("bounds summaries to the selected window budget even with huge messages and no room for state", () => {
   const s = setup();
   reseedActorSession(s.file, s.cwd, { ...recovery, summary: "goal " + "y".repeat(1_200_000), summaryTokens: 256 });
@@ -142,8 +232,8 @@ const withWin32 = (action: (handles: Map<number, { file: string; flags: unknown 
       throw Object.assign(new Error("Windows cannot flush a read-only handle"), { code: "EPERM" });
     }
     const isArchive = handle.file.endsWith(".context-reseed.bak");
-    const isLive = handle.file.endsWith("session.jsonl");
-    if (failAt && ((failAt === "archive" && isArchive) || (failAt === "candidate" && isLive))) {
+    const isCandidate = handle.file.endsWith(".context-reseed.tmp");
+    if (failAt && ((failAt === "archive" && isArchive) || (failAt === "candidate" && isCandidate))) {
       throw Object.assign(new Error("disk flush failed"), { code: "EIO" });
     }
     if (isArchive) expect(handle.flags).toBe("r+");
@@ -204,15 +294,53 @@ it.each(["archive", "candidate"])("forced-win32 does not suppress a real %s dura
   withWin32(() => {
     const rename = vi.spyOn(fs, "renameSync");
     expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow("disk flush failed");
-    expect(rename).toHaveBeenCalledOnce();
     const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
     const backupPath = path.join(s.cwd, backup);
     expect(fs.readFileSync(backupPath, "utf8")).toBe(s.before);
     expect({ dev: fs.statSync(backupPath).dev, ino: fs.statSync(backupPath).ino })
       .toEqual({ dev: original.dev, ino: original.ino });
     expect(fs.lstatSync(s.file, { throwIfNoEntry: false })).toBeUndefined();
+    const quarantines = fs.readdirSync(s.cwd).filter(name => name.endsWith(".context-reseed.quarantine"));
+    if (stage === "archive") {
+      expect(rename).toHaveBeenCalledOnce();
+      expect(quarantines).toEqual([]);
+    } else {
+      // A failed candidate was not yet the live journal: it is renamed aside, never unlinked.
+      expect(rename).toHaveBeenCalledTimes(2);
+      expect(quarantines).toHaveLength(1);
+      const quarantined = path.join(s.cwd, quarantines[0]!);
+      expect(fs.readFileSync(quarantined, "utf8")).toContain("fabric-context-reseed");
+      expect(readPiSessionHeader(quarantined)?.id).toBeTruthy();
+    }
     expect(fs.readdirSync(s.cwd).some(name => name.endsWith(".tmp"))).toBe(false);
   }, stage as "archive" | "candidate");
+});
+
+it("refuses to replace a concurrently published live journal and quarantines its candidate", () => {
+  const s = setup();
+  const original = fs.statSync(s.file);
+  const link = fs.linkSync;
+  const concurrent = JSON.stringify({
+    type: "session", version: 3, id: "concurrent-live", timestamp: new Date().toISOString(), cwd: s.cwd,
+  }) + "\n";
+  const refusal = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+    if (String(to) === s.file && !fs.lstatSync(s.file, { throwIfNoEntry: false })) {
+      fs.writeFileSync(s.file, concurrent, { mode: 0o600 });
+    }
+    return link(from, to);
+  });
+  try {
+    expect(() => reseedActorSession(s.file, s.cwd, recovery)).toThrow(/EEXIST/);
+  } finally { refusal.mockRestore(); }
+  expect(fs.readFileSync(s.file, "utf8")).toBe(concurrent);
+  const quarantines = fs.readdirSync(s.cwd).filter(name => name.endsWith(".context-reseed.quarantine"));
+  expect(quarantines).toHaveLength(1);
+  const quarantined = fs.readFileSync(path.join(s.cwd, quarantines[0]!), "utf8");
+  expect(quarantined).toContain("fabric-context-reseed");
+  const backup = fs.readdirSync(s.cwd).find(name => name.endsWith(".context-reseed.bak"))!;
+  expect(fs.readFileSync(path.join(s.cwd, backup), "utf8")).toBe(s.before);
+  expect({ dev: fs.statSync(path.join(s.cwd, backup)).dev, ino: fs.statSync(path.join(s.cwd, backup)).ino })
+    .toEqual({ dev: original.dev, ino: original.ino });
 });
 
 it("forced-win32 bounds huge summaries and can publish without room for historical state", () => {

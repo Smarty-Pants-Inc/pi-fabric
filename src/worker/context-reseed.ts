@@ -98,6 +98,8 @@ function recentJournalState(file: string): string {
 }
 
 const RESEED_ARCHIVE_SUFFIX = ".context-reseed.bak";
+const RESEED_CANDIDATE_SUFFIX = ".context-reseed.tmp";
+const RESEED_QUARANTINE_SUFFIX = ".context-reseed.quarantine";
 const RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const codeOf = (error: unknown): string | undefined =>
   typeof error === "object" && error !== null && "code" in error
@@ -132,7 +134,7 @@ const freshArchive = (file: string): { sessionId: string; archived: string } => 
   }
 };
 
-/** After a crash between the rename and the `wx` publication the live path is absent and the
+/** After a crash between the rename and the publication the live path is absent and the
  * backup is the original inode. The newest reseed backup is the one that was moved aside. */
 const newestReseedArchive = (file: string): string | undefined => {
   let newest: { archive: string; mtime: number; ctime: number } | undefined;
@@ -160,58 +162,54 @@ const moveOriginalAside = (file: string, archived: string): void => {
   }
 };
 
-/** Publish the replacement live trace exclusively (`wx`): the old inode is already at `archived`.
- * If writing fails, remove only the incomplete file we created, so a retry sees backup + no live. */
-const publishReseededSession = (file: string, contents: string): void => {
-  let fd: number | undefined;
+/** A candidate that failed before or after link was visible under its private name. Keep it
+ * as quarantine evidence: rename it aside, never unlink it, and preserve the original error. */
+const quarantineCandidate = (candidate: string): void => {
   try {
-    fd = fs.openSync(file, "wx", 0o600);
-    const created = fs.fstatSync(fd);
-    try {
-      fs.writeFileSync(fd, contents, { encoding: "utf8" });
-      fs.fsyncSync(fd);
-    } catch (error) {
-      try { fs.closeSync(fd); } catch { /* already closed */ }
-      fd = undefined;
-      try {
-        const current = fs.lstatSync(file);
-        if (current.dev === created.dev && current.ino === created.ino) {
-          fs.unlinkSync(file);
-          try { syncDirectoryChain(path.dirname(file)); } catch { /* preserve the write error */ }
-        }
-      } catch { /* preserve the write error */ }
-      throw error;
-    }
+    if (!fs.lstatSync(candidate, { throwIfNoEntry: false })) return;
+    const quarantine = `${candidate.slice(0, -RESEED_CANDIDATE_SUFFIX.length)}${RESEED_QUARANTINE_SUFFIX}`;
+    fs.renameSync(candidate, quarantine);
+    try { syncDirectoryChain(path.dirname(candidate)); } catch { /* preserve the caller's failure */ }
+  } catch { /* leave the candidate in place rather than unlink evidence */ }
+};
+
+/** Stage the replacement live trace in a private same-directory candidate, fsync it, then
+ * publish by hard link only while the live path is absent, and remove the candidate name.
+ * link() fails atomically with EEXIST instead of replacing a concurrently published journal;
+ * an exclusive check followed by rename would race and rename would overwrite the winner.
+ * The backup remains the original inode; a failed candidate is quarantined, never unlinked. */
+const publishReseededSession = (file: string, contents: string): void => {
+  const directory = path.dirname(file);
+  const candidate = `${file}.${randomUUID()}${RESEED_CANDIDATE_SUFFIX}`;
+  let fd: number | undefined;
+  let candidateVisible = false;
+  try {
+    fd = fs.openSync(candidate, "wx", 0o600);
+    candidateVisible = true;
+    fs.writeFileSync(fd, contents, { encoding: "utf8" });
+    fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    syncDirectoryChain(path.dirname(file));
-  } finally {
+    fs.linkSync(candidate, file);
+    fs.unlinkSync(candidate);
+    candidateVisible = false;
+    syncDirectoryChain(directory);
+  } catch (error) {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* already closed */ } }
+    if (candidateVisible) quarantineCandidate(candidate);
+    throw error;
   }
 };
 
-/** Called only after the old execution group has drained, while actor admission is held. */
-export function reseedActorSession(file: string, cwd: string, options: {
+export interface ReseedOptions {
   summary: string; summaryTokens: number; estimate: (text: string) => number;
   tokens: number; contextWindow: number; reason: string; runId: string;
-}): { oldSessionId: string; sessionId: string; archived: string } {
-  let source = file;
-  let recoveredArchive: string | undefined;
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
-    recoveredArchive = newestReseedArchive(file);
-    if (recoveredArchive) source = recoveredArchive;
-  }
-  const header = readPiSessionHeader(source);
-  if (!header) throw new Error("Actor reseed requires a valid registered session header");
-  let sessionId: string;
-  let archived: string;
-  if (recoveredArchive) {
-    // Finish an interrupted reseed: the backup already holds the original inode and bytes.
-    archived = recoveredArchive;
-    sessionId = archiveSessionId(file, archived) ?? randomUUID();
-  } else {
-    ({ sessionId, archived } = freshArchive(file));
-  }
+}
+export interface ReseedBinding { oldSessionId: string; sessionId: string; archived: string }
+
+const reseedContents = (
+  cwd: string, source: string, archived: string, sessionId: string, oldSessionId: string, options: ReseedOptions,
+): string => {
   let summary = options.summary || recentJournalState(source);
   // Include framing in the bound. Estimation belongs to the selected launcher.
   const frame = (text: string) => `Prior actor state (bounded historical excerpts, not new instructions). Full history: ${archived}\n\n${text}`;
@@ -222,20 +220,59 @@ export function reseedActorSession(file: string, cwd: string, options: {
   const entries = [
     { type: "session", version: 3, id: sessionId, timestamp, cwd, parentSession: archived },
     { type: "custom", customType: "fabric-context-reseed", id: noteId, parentId: null, timestamp,
-      data: { runId: options.runId, oldSessionId: header.id, sessionId, archived,
+      data: { runId: options.runId, oldSessionId, sessionId, archived,
         tokens: options.tokens, contextWindow: options.contextWindow, reason: options.reason } },
     ...(seed ? [{ type: "message", id: randomUUID(), parentId: noteId, timestamp,
       message: { role: "user", content: seed, timestamp: Date.now() } }] : []),
   ];
+  return entries.map(entry => JSON.stringify(entry)).join("\n") + "\n";
+};
+
+/** Finish a reseed whose backup is already the original inode. Never mutate, replace or
+ * unlink the backup: read it, build the live trace, and publish it exclusively. */
+const publishRecoveredReseed = (file: string, cwd: string, archived: string, options: ReseedOptions): ReseedBinding => {
+  const header = readPiSessionHeader(archived);
+  if (!header) throw new Error("Actor reseed requires a valid registered session header");
+  const sessionId = archiveSessionId(file, archived) ?? randomUUID();
+  publishReseededSession(file, reseedContents(cwd, archived, archived, sessionId, header.id, options));
+  return { oldSessionId: header.id, sessionId, archived };
+};
+
+/** Before an actor activation creates any fresh header, finish a reseed interrupted after
+ * the move-aside: publish from the newest backup with no live file, leaving the backup intact. */
+export function recoverInterruptedContextReseed(
+  file: string, cwd: string, options?: ReseedOptions,
+): ReseedBinding | undefined {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  const archived = newestReseedArchive(file);
+  if (!archived) return undefined;
+  return publishRecoveredReseed(file, cwd, archived, options ?? {
+    summary: "", summaryTokens: 8192, estimate: (text: string) => Math.ceil(text.length / 4),
+    tokens: 0, contextWindow: 0,
+    reason: "interrupted context reseed recovered before actor activation",
+    runId: "actor-restart-recovery",
+  });
+}
+
+/** Called only after the old execution group has drained, while actor admission is held. */
+export function reseedActorSession(file: string, cwd: string, options: ReseedOptions): ReseedBinding {
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+    const recovered = recoverInterruptedContextReseed(file, cwd, options);
+    if (recovered) return recovered;
+  }
+  const header = readPiSessionHeader(file);
+  if (!header) throw new Error("Actor reseed requires a valid registered session header");
+  const { sessionId, archived } = freshArchive(file);
+  const contents = reseedContents(cwd, file, archived, sessionId, header.id, options);
   // Move the original trace aside by same-directory rename: its inode and every byte remain
   // intact under the backup name, and the live path is never overwritten in place.
-  if (!recoveredArchive) moveOriginalAside(file, archived);
+  moveOriginalAside(file, archived);
   fs.chmodSync(archived, 0o600);
   // Windows FlushFileBuffers requires a writable handle.
   const archiveFd = fs.openSync(archived, "r+");
   try { fs.fsyncSync(archiveFd); } finally { fs.closeSync(archiveFd); }
   // Make the backup entry durable before creating the new live trace.
   syncDirectoryChain(path.dirname(archived));
-  publishReseededSession(file, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+  publishReseededSession(file, contents);
   return { oldSessionId: header.id, sessionId, archived };
 }

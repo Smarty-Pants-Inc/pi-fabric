@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { actorRoleStamp, normalizeFabricActorActivationIdentity } from "./activation-identity.js";
 import fs from "node:fs";
 import { readPiSessionHeader } from "../core/pi-session-header.js";
+import { recoverInterruptedContextReseed } from "../worker/context-reseed.js";
 import { ActorMeshMonitor } from "./mesh-monitor.js";
 import { coalescedMeshHistoryCaptured, mergeCoalescedMeshEvents, restoreCoalescedMeshEvents, type CoalescedMeshEvent } from "./coalesced-events.js";
 import { ActorSessionResetCancelledError } from "./session-reset-error.js";
@@ -3367,7 +3368,7 @@ export class ActorManager {
     return readPiSessionHeader(file) !== undefined;
   }
 
-  #ensurePiSession(actor: ManagedActor): void {
+  #ensurePiSession(actor: ManagedActor, recoverContextReseed = false): void {
     if (actor.runner !== "pi") return;
     let archived: string | undefined;
     try {
@@ -3377,6 +3378,11 @@ export class ActorManager {
         const orphan = `${actor.sessionFile}.${stamp}.${randomUUID()}.orphan-noheader.bak`;
         fs.renameSync(actor.sessionFile, orphan);
         archived = orphan;
+      } else if (recoverContextReseed &&
+          recoverInterruptedContextReseed(actor.sessionFile, this.agents.cwd) !== undefined) {
+        // The interrupted reseed's backup was the original trace and is now published at the
+        // registered live path. Never create a fresh unrelated header that would lose history.
+        return;
       }
       writeJsonAtomic(actor.sessionFile, {
         type: "session", version: 3, id: randomUUID(),
@@ -6685,9 +6691,10 @@ export class ActorManager {
             thinking: routeDecision.mode === "live" ? routeDecision.effort : routeDecision.pin.effort }
             : await this.#prepare(actor, "binding", () => this.#resolvedRunBinding(actor, binding));
           // Admission is held, but no child writer has launched yet. Repair/create
-          // the native session before handing its path to the process.
+          // the native session before handing its path to the process; finish an
+          // interrupted context reseed before creating any fresh header.
           this.#assertSlotCurrent(actor);
-          this.#ensurePiSession(actor);
+          this.#ensurePiSession(actor, true);
           // smarty-dev#3238: what the session held at launch, read only if this run overflows.
           const sessionBytesBefore = this.#sessionBytes(actor.sessionFile);
           if (actor.preparing) actor.preparing.phase = "launch";

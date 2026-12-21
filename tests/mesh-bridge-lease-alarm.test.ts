@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { buildSync } from "esbuild";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi, type TestContext } from "vitest";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { BRIDGE_STALL_ALARM_TOPIC, bridgeStallReasonPath, isBridgedTopic, StoreBridgeSide } from "../src/mesh/bridge.js";
 import { BRIDGE_LEASE_ALARM_AFTER_MS } from "../src/topology/bridge-alarms.js";
@@ -21,17 +21,19 @@ const hostKey = `topology/hosts/${createHash("sha256").update(remoteId).digest("
 const cleanup: Array<() => Promise<void>> = [];
 const scopedCleanup = new AsyncLocalStorage<Array<() => Promise<void>>>();
 const pushCleanup = (close: () => Promise<void>): void => { (scopedCleanup.getStore() ?? cleanup).push(close); };
-async function scopedRun<T>(fn: () => Promise<T>): Promise<T> {
-  return scopedCleanup.run([], async () => {
-    try { return await fn(); } finally {
-      for (const close of scopedCleanup.getStore()!.splice(0).reverse()) await close();
-    }
-  });
+// A concurrent case's cleanup is registered with its own onTestFinished before setup, so it runs with
+// teardown scope (a trace-bearing fixture tree is kept), never as a live `finally` in the test body.
+type OnFinished = (close: () => Promise<void>) => void;
+function scopedRun<T>(onFinished: OnFinished, fn: () => Promise<T>): Promise<T> {
+  const closes: Array<() => Promise<void>> = [];
+  onFinished(async () => { for (const close of closes.splice(0).reverse()) await close(); });
+  return scopedCleanup.run(closes, fn);
 }
 const concurrentTest = (name: string, fn: () => Promise<void>, timeout?: number) =>
-  it.concurrent(name, () => scopedRun(fn), timeout);
+  it.concurrent(name, ({ onTestFinished }) => scopedRun(onTestFinished, fn), timeout);
 const concurrentEach = <T,>(cases: readonly T[]) => (name: string, fn: (arg: T) => Promise<void>, timeout?: number) =>
-  it.concurrent.each([...cases])(name, (arg: T) => scopedRun(() => fn(arg)), timeout);
+  it.concurrent.for([...cases] as T[])(name, timeout === undefined ? {} : { timeout }, (arg: T, context: TestContext) =>
+    scopedRun(context.onTestFinished, () => fn(arg)));
 beforeAll(() => { vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id); });
 afterAll(() => { vi.unstubAllEnvs(); });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -399,6 +401,7 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     await rejectEvidence("foreign-owner", lease => { lease.identityId = owner.id; });
     await terminate(f.bridge); await rejectEvidence("dead-process", () => {});
   }, 180_000);
+  // Keep reason: a wedged direction hidden by a slow-but-moving peer direction.
   concurrentEach(["toRemote", "toLocal"] as const)("restarts a wedged %s while the opposite cursor is pending and advancing", async direction => {
     const stallAfterMs = 4_000;
     const opposite = direction === "toRemote" ? "toLocal" : "toRemote";
@@ -583,7 +586,6 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     expect(f.stallAlarms()).toHaveLength(1);
   }, 30_000);
 
-  // Keep reason: smarty-dev#15695, a wedged direction hidden by a slow-but-moving peer direction.
   it("does not stall either idle direction over multiple directional stall windows", async () => {
     const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 100, stallAfterMs: 5_000, directionStallAfterMs: 100 });
     await changed(f.hubRoot, () => f.sample());

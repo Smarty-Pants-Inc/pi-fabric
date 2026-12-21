@@ -45,9 +45,10 @@ process.exit(0);
 `;
 
 const DEFERRED_EXIT_DRIVER = `
-import { deferDiagnosticsUntilTerminalOwned, logDiagnostic } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
+import { deferDiagnosticsUntilTerminalOwned, diagnostics } from ${JSON.stringify(path.resolve("src/core/diagnostics.ts"))};
 deferDiagnosticsUntilTerminalOwned();
-logDiagnostic("tests/deferred-exit", "HELD-EXIT-MARKER");
+// A terminal-bound warning (logDiagnostic is log-only and never reaches stderr).
+diagnostics.warn("tests/deferred-exit", "HELD-EXIT-MARKER");
 if (process.env.DEFERRED_EXIT_MODE === "throw") throw new Error("HELD-EXIT-THROW");
 process.exit(1);
 `;

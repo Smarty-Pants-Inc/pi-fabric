@@ -1,4 +1,5 @@
 // Linux process/boot trust boundary; existing hosted-only guards remain untouched.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -6,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { buildSync } from "esbuild";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { BRIDGE_STALL_ALARM_TOPIC, bridgeStallReasonPath, isBridgedTopic, StoreBridgeSide } from "../src/mesh/bridge.js";
 import { BRIDGE_LEASE_ALARM_AFTER_MS } from "../src/topology/bridge-alarms.js";
@@ -18,7 +19,22 @@ const owner: MeshIdentity = { id: "session:11111111-1111-4111-8111-111111111111"
 const remoteId = "session:22222222-2222-4222-8222-222222222222";
 const hostKey = `topology/hosts/${createHash("sha256").update(remoteId).digest("hex")}`;
 const cleanup: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.unstubAllEnvs(); });
+const scopedCleanup = new AsyncLocalStorage<Array<() => Promise<void>>>();
+const pushCleanup = (close: () => Promise<void>): void => { (scopedCleanup.getStore() ?? cleanup).push(close); };
+async function scopedRun<T>(fn: () => Promise<T>): Promise<T> {
+  return scopedCleanup.run([], async () => {
+    try { return await fn(); } finally {
+      for (const close of scopedCleanup.getStore()!.splice(0).reverse()) await close();
+    }
+  });
+}
+const concurrentTest = (name: string, fn: () => Promise<void>, timeout?: number) =>
+  it.concurrent(name, () => scopedRun(fn), timeout);
+const concurrentEach = <T,>(cases: readonly T[]) => (name: string, fn: (arg: T) => Promise<void>, timeout?: number) =>
+  it.concurrent.each([...cases])(name, (arg: T) => scopedRun(() => fn(arg)), timeout);
+beforeAll(() => { vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id); });
+afterAll(() => { vi.unstubAllEnvs(); });
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = performance.now() + timeoutMs;
   while (!check() && performance.now() < deadline) await sleep(5);
@@ -248,7 +264,7 @@ async function fixture(populated: boolean, watchdog: Record<string, unknown> = {
     child.stdout!.on("error", error => { transportErrors.push(`${name}.stdout: ${error.message}`); });
   }
   bridge.stdout!.pipe(agent.stdin!); agent.stdout!.pipe(bridge.stdin!);
-  cleanup.push(async () => {
+  pushCleanup(async () => {
     const failures: unknown[] = [];
     try {
       if (childAlive(agent)) {
@@ -278,8 +294,44 @@ async function fixture(populated: boolean, watchdog: Record<string, unknown> = {
 }
 // Keep reason: real process liveness/cross-host provenance; unit mocks cannot establish idle renewal.
 describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via the committed owner sweep", () => {
-  it("renews 80s idle, alarms once on buffered transport, recovers in place, rejects foreign/dead evidence", async () => {
-    vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id);
+  it("groups current roots by physical link, so a fresh root suppresses only its own link's alarm", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-lease-groups-"));
+    const mesh = new MeshStore(root, 64 * 1024, 100);
+    pushCleanup(async () => { mesh.closeState(); fs.rmSync(root, { recursive: true, force: true }); });
+    const now = Date.now();
+    const presence = (suffix: string) => {
+      const id = `session:33333333-3333-4333-8333-33333333333${suffix}`;
+      const identity: MeshIdentity = { id, name: "remote", kind: "main" };
+      return { record: { format: 1 as const, id, rootId: id, identity, startedAt: now, updatedAt: now,
+        expiresAt: now + 600_000, incarnationToken: `native-${suffix}` }, observedAt: now, expiresAt: now + 600_000 };
+    };
+    const a = presence("1"), b = presence("2"), c = presence("3");
+    await new StoreBridgeSide(mesh, "healthy", Date.now, true).mirror({ hosts: [a, b], participants: [] });
+    await new StoreBridgeSide(mesh, "stalled", Date.now, true).mirror({ hosts: [c], participants: [] });
+    for (const host of [a, c]) {
+      const lease = readHostLease(root, host.record.id)!;
+      lease.mirror!.observedAt = now - 45_001;
+      lease.expiresAt = now - 30_001;
+      writeHostLease(root, lease);
+    }
+    // #18579: this runs on every committed owner heartbeat, not only the 15-minute GC.
+    // Retained file-only hosts must not turn the alarm check into a whole-directory scan.
+    const orphanFiles = new Set<string>();
+    for (let n = 0; n < 64; n++) {
+      const id = `orphan:${n}`; orphanFiles.add(hostLeasePath(root, id));
+      writeHostLease(root, { id, rootId: id, identityId: id, updatedAt: 1, expiresAt: 2 });
+    }
+    const listings = vi.spyOn(fs, "readdirSync"), stats = vi.spyOn(fs, "statSync");
+    try {
+      await rootPresenceAlarms(mesh, owner, owner.id, [], 900_000, Date.now());
+      expect(listings.mock.calls.filter(([file]) => String(file) === path.join(root, "host-leases"))).toEqual([]);
+      expect(stats.mock.calls.filter(([file]) => orphanFiles.has(String(file)))).toEqual([]);
+    } finally { listings.mockRestore(); stats.mockRestore(); }
+    const alarms = mesh.read({ topic: "ops.owner", after: 0, limit: 100 });
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0]).toMatchObject({ kind: "bridge.lease.alarm", data: { link: "stalled" } });
+  });
+  concurrentTest("renews 80s idle, alarms once on buffered transport, recovers in place, rejects foreign/dead evidence", async () => {
     expect(BRIDGE_LEASE_ALARM_AFTER_MS).toBe(45_000); expect(BRIDGE_LEASE_ALARM_AFTER_MS).toBe(3 * MIRROR_FRESH_MS);
     const f = await fixture(true);
     const initial = await changed(f.hubRoot, () => f.sample());
@@ -347,114 +399,7 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     await rejectEvidence("foreign-owner", lease => { lease.identityId = owner.id; });
     await terminate(f.bridge); await rejectEvidence("dead-process", () => {});
   }, 180_000);
-  it("groups current roots by physical link, so a fresh root suppresses only its own link's alarm", async () => {
-    vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id);
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-lease-groups-"));
-    const mesh = new MeshStore(root, 64 * 1024, 100);
-    cleanup.push(async () => { mesh.closeState(); fs.rmSync(root, { recursive: true, force: true }); });
-    const now = Date.now();
-    const presence = (suffix: string) => {
-      const id = `session:33333333-3333-4333-8333-33333333333${suffix}`;
-      const identity: MeshIdentity = { id, name: "remote", kind: "main" };
-      return { record: { format: 1 as const, id, rootId: id, identity, startedAt: now, updatedAt: now,
-        expiresAt: now + 600_000, incarnationToken: `native-${suffix}` }, observedAt: now, expiresAt: now + 600_000 };
-    };
-    const a = presence("1"), b = presence("2"), c = presence("3");
-    await new StoreBridgeSide(mesh, "healthy", Date.now, true).mirror({ hosts: [a, b], participants: [] });
-    await new StoreBridgeSide(mesh, "stalled", Date.now, true).mirror({ hosts: [c], participants: [] });
-    for (const host of [a, c]) {
-      const lease = readHostLease(root, host.record.id)!;
-      lease.mirror!.observedAt = now - 45_001;
-      lease.expiresAt = now - 30_001;
-      writeHostLease(root, lease);
-    }
-    // #18579: this runs on every committed owner heartbeat, not only the 15-minute GC.
-    // Retained file-only hosts must not turn the alarm check into a whole-directory scan.
-    const orphanFiles = new Set<string>();
-    for (let n = 0; n < 64; n++) {
-      const id = `orphan:${n}`; orphanFiles.add(hostLeasePath(root, id));
-      writeHostLease(root, { id, rootId: id, identityId: id, updatedAt: 1, expiresAt: 2 });
-    }
-    const listings = vi.spyOn(fs, "readdirSync"), stats = vi.spyOn(fs, "statSync");
-    try {
-      await rootPresenceAlarms(mesh, owner, owner.id, [], 900_000, Date.now());
-      expect(listings.mock.calls.filter(([file]) => String(file) === path.join(root, "host-leases"))).toEqual([]);
-      expect(stats.mock.calls.filter(([file]) => orphanFiles.has(String(file)))).toEqual([]);
-    } finally { listings.mockRestore(); stats.mockRestore(); }
-    const alarms = mesh.read({ topic: "ops.owner", after: 0, limit: 100 });
-    expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toMatchObject({ kind: "bridge.lease.alarm", data: { link: "stalled" } });
-  });
-  it("keeps an idle healthy link alive with repeated notifications and no alarm", async () => {
-    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 60, stallAfterMs: 150, directionStallAfterMs: 150 });
-    await changed(f.hubRoot, () => f.sample());
-    await waitFor(() => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length >= 4);
-    expect(f.stallAlarms()).toEqual([]);
-    expect(f.bridge.exitCode).toBeNull();
-    expect(f.agent.exitCode).toBeNull();
-  }, 10_000);
-
-  it("stops watchdog pings and publishes one v1 alarm/reason when the real remote process is frozen", async () => {
-    const f = await fixture(true, { intervalMs: 25, probeTimeoutMs: 30, stallAfterMs: 120, directionStallAfterMs: 900 });
-    await changed(f.hubRoot, () => f.sample());
-    await waitFor(() => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length >= 3);
-    expect(f.stallAlarms()).toEqual([]);
-    expect(f.bridge.exitCode).toBeNull();
-    f.agent.kill("SIGSTOP");
-    const message = await f.bridgeMessages.wait("stall-alarm");
-    const notificationsAtAlarm = f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
-    await sleep(120);
-    const notificationsAfterAlarm = f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
-    expect(notificationsAtAlarm).toBeGreaterThanOrEqual(3);
-    expect(notificationsAfterAlarm).toBe(notificationsAtAlarm);
-    expect(f.bridge.exitCode).toBeNull();
-    expect(f.stallAlarms()).toHaveLength(1);
-    const alarm = f.stallAlarms()[0]!;
-    expect(alarm).toMatchObject({ topic: BRIDGE_STALL_ALARM_TOPIC, kind: "bridge-stall", to: owner.id,
-      data: { v: 1, host: "hub", peer: "far", direction: "both" } });
-    expect((alarm.data as Record<string, unknown>).reason).toEqual(expect.stringMatching(/^no successful round trip for \d+ ms$/));
-    const data = alarm.data as Record<string, unknown>;
-    expect(Object.keys(data).sort()).toEqual(["at", "direction", "host", "lastOkToLocal", "lastOkToRemote", "peer", "reason", "stallId", "v"]);
-    expect(data.at).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
-    expect(data.lastOkToLocal).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
-    expect(data.lastOkToRemote).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
-    expect(data.stallId).toEqual(expect.stringMatching(/^\d+$/));
-    expect(message.alarm).toMatchObject(data);
-    const reasonPath = bridgeStallReasonPath(path.join(f.root, "cursor.json"));
-    const reason = fs.readFileSync(reasonPath, "utf8");
-    expect(reason).toMatch(/^mesh-bridge: stall v1 host=.* peer=far direction=both at=.* lastOkToRemote=.* lastOkToLocal=.* stallId=\d+ reason=no successful round trip for \d+ ms restartCount=unknown\n$/);
-    expect(f.stallAlarms()).toHaveLength(1);
-  }, 10_000);
-
-  it("exits non-zero with one directional alarm when inbound events stall but outbound delivery still works", async () => {
-    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 100, stallAfterMs: 1_500,
-      directionStallAfterMs: 150, inboundTailStall: true });
-    await changed(f.hubRoot, () => f.sample());
-    const publishedAfter = f.agentMessages.receipts.length;
-    f.agent.send({ op: "publish", event: { topic: "ops.owner", kind: "pr.wake",
-      from: { id: remoteId, name: "remote", kind: "main" }, to: owner.id, data: { path: "inbound" } } });
-    await f.agentMessages.wait("published", publishedAfter);
-    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound" } });
-    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event => (event.data as { path?: string } | undefined)?.path === "outbound"));
-    await f.bridgeMessages.wait("stall-alarm");
-    await waitFor(() => f.bridge.exitCode !== null, 3_000);
-    expect(f.bridge.exitCode).toBe(1);
-    expect(f.bridge.signalCode).toBeNull();
-    await waitFor(() => f.agent.exitCode !== null, 3_000);
-    expect(f.agent.exitCode).toBe(0);
-    expect(f.diagnostics()).not.toMatch(/EPIPE/);
-    expect(f.stallAlarms()).toHaveLength(1);
-    const alarm = f.stallAlarms()[0]!;
-    expect(alarm).toMatchObject({ kind: "bridge-stall", to: owner.id,
-      data: { v: 1, peer: "far", direction: "toLocal" } });
-    expect((alarm.data as Record<string, unknown>).reason).toEqual(expect.stringMatching(/no toLocal event receipt/));
-    const reason = fs.readFileSync(bridgeStallReasonPath(path.join(f.root, "cursor.json")), "utf8");
-    expect(reason).toMatch(/^mesh-bridge: stall v1 host=.* peer=far direction=toLocal at=.* lastOkToRemote=.* lastOkToLocal=.* stallId=\d+ reason=no toLocal event receipt .* while toRemote remains current restartCount=unknown\n$/);
-    expect(f.stallAlarms()).toHaveLength(1);
-  }, 30_000);
-
-  // Keep reason: smarty-dev#15695, a wedged direction hidden by a slow-but-moving peer direction.
-  it.each(["toRemote", "toLocal"] as const)("restarts a wedged %s while the opposite cursor is pending and advancing", async direction => {
+  concurrentEach(["toRemote", "toLocal"] as const)("restarts a wedged %s while the opposite cursor is pending and advancing", async direction => {
     const stallAfterMs = 4_000;
     const opposite = direction === "toRemote" ? "toLocal" : "toRemote";
     const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 1_000, stallAfterMs: 30_000,
@@ -481,7 +426,7 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     expect(f.diagnostics()).not.toMatch(/EPIPE/);
   }, 40_000);
 
-  it.each(["toRemote", "toLocal"] as const)("does not restart a behind-but-advancing %s over multiple stall windows", async direction => {
+  concurrentEach(["toRemote", "toLocal"] as const)("does not restart a behind-but-advancing %s over multiple stall windows", async direction => {
     const stallAfterMs = 4_000;
     const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 1_000, stallAfterMs: 30_000,
       directionStallAfterMs: stallAfterMs, [`${direction}TailDelayMs`]: 1_000, backlogDirections: [direction] });
@@ -497,64 +442,7 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     f.healthy();
   }, 40_000);
 
-  it("does not stall either idle direction over multiple directional stall windows", async () => {
-    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 100, stallAfterMs: 5_000, directionStallAfterMs: 100 });
-    await changed(f.hubRoot, () => f.sample());
-    await f.bridgeMessages.wait("watchdog");
-    await sleep(350);
-    expect(f.stallAlarms()).toEqual([]);
-    expect(f.mesh.latestSequence()).toBe(0);
-    expect(f.farMesh.latestSequence()).toBe(0);
-    f.healthy();
-  }, 10_000);
-
-  it("detects a directional stall without reporting callbacks and ignores wall-clock jumps", async () => {
-    const f = await fixture(true, { callbacks: false, intervalMs: 20, probeTimeoutMs: 100,
-      stallAfterMs: 1_500, directionStallAfterMs: 500, inboundTailStall: true });
-    await changed(f.hubRoot, () => f.sample());
-    const publishedAfter = f.agentMessages.receipts.length;
-    f.agent.send({ op: "publish", event: { topic: "ops.owner", kind: "pr.wake",
-      from: { id: remoteId, name: "remote", kind: "main" }, to: owner.id, data: { path: "inbound-no-callbacks" } } });
-    await f.agentMessages.wait("published", publishedAfter);
-    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound-no-callbacks" } });
-    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event =>
-      (event.data as { path?: string } | undefined)?.path === "outbound-no-callbacks"));
-
-    // A forward wall-clock jump cannot make the direction appear stalled early.
-    f.bridge.send({ op: "wall-clock-offset", offsetMs: 600_000 });
-    await sleep(120);
-    expect(f.bridge.exitCode).toBeNull();
-    // A backward jump cannot mask the elapsed monotonic stall deadline.
-    f.bridge.send({ op: "wall-clock-offset", offsetMs: -600_000 });
-    await waitFor(() => f.bridge.exitCode !== null, 3_000);
-    expect(f.bridge.exitCode).toBe(1);
-    expect(f.bridge.signalCode).toBeNull();
-    expect(f.bridgeMessages.receipts.filter(item => item.kind === "watchdog" || item.kind === "stall-alarm")).toEqual([]);
-    await waitFor(() => f.agent.exitCode !== null, 3_000);
-    expect(f.agent.exitCode).toBe(0);
-    expect(f.diagnostics()).not.toMatch(/EPIPE/);
-  }, 10_000);
-
-  it("does not treat a quiet but healthy direction as a stall while outbound events are acknowledged", async () => {
-    // This is a directional-idleness check, not a sub-60 ms cross-process RTT budget.
-    // Keep the short directional window, but allow real IPC/store work to settle.
-    const directionStallAfterMs = 150;
-    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 1_000, stallAfterMs: 5_000, directionStallAfterMs });
-    await changed(f.hubRoot, () => f.sample());
-    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound" } });
-    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event => (event.data as { path?: string } | undefined)?.path === "outbound"));
-    const watchdogs = () => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
-    await waitFor(() => watchdogs() >= 3, 5_000);
-    const before = watchdogs();
-    await sleep(directionStallAfterMs * 2 + 50);
-    await waitFor(() => watchdogs() > before, 5_000);
-    expect(f.stallAlarms()).toEqual([]);
-    expect(f.bridge.exitCode).toBeNull();
-    expect(f.agent.exitCode).toBeNull();
-  }, 20_000);
-
-  it("alarms on a 65-second source-cursor backlog without stalling or withholding the watchdog", async () => {
-    vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id);
+  concurrentTest("alarms on a 65-second source-cursor backlog without stalling or withholding the watchdog", async () => {
     // Delivery age is the subject, not a 500 ms real-process RTT budget. Missing
     // one probe during the 65 s hold must not itself manufacture a liveness outage.
     const f = await fixture(true, { intervalMs: 1_000, probeTimeoutMs: 2_000, stallAfterMs: 10_000,
@@ -627,6 +515,131 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     expect(old.sequence).toBe(1);
   }, 100_000);
 
+  it("keeps an idle healthy link alive with repeated notifications and no alarm", async () => {
+    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 60, stallAfterMs: 150, directionStallAfterMs: 150 });
+    await changed(f.hubRoot, () => f.sample());
+    await waitFor(() => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length >= 4);
+    expect(f.stallAlarms()).toEqual([]);
+    expect(f.bridge.exitCode).toBeNull();
+    expect(f.agent.exitCode).toBeNull();
+  }, 10_000);
+
+  it("stops watchdog pings and publishes one v1 alarm/reason when the real remote process is frozen", async () => {
+    const f = await fixture(true, { intervalMs: 25, probeTimeoutMs: 30, stallAfterMs: 120, directionStallAfterMs: 900 });
+    await changed(f.hubRoot, () => f.sample());
+    await waitFor(() => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length >= 3);
+    expect(f.stallAlarms()).toEqual([]);
+    expect(f.bridge.exitCode).toBeNull();
+    f.agent.kill("SIGSTOP");
+    const message = await f.bridgeMessages.wait("stall-alarm");
+    const notificationsAtAlarm = f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
+    await sleep(120);
+    const notificationsAfterAlarm = f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
+    expect(notificationsAtAlarm).toBeGreaterThanOrEqual(3);
+    expect(notificationsAfterAlarm).toBe(notificationsAtAlarm);
+    expect(f.bridge.exitCode).toBeNull();
+    expect(f.stallAlarms()).toHaveLength(1);
+    const alarm = f.stallAlarms()[0]!;
+    expect(alarm).toMatchObject({ topic: BRIDGE_STALL_ALARM_TOPIC, kind: "bridge-stall", to: owner.id,
+      data: { v: 1, host: "hub", peer: "far", direction: "both" } });
+    expect((alarm.data as Record<string, unknown>).reason).toEqual(expect.stringMatching(/^no successful round trip for \d+ ms$/));
+    const data = alarm.data as Record<string, unknown>;
+    expect(Object.keys(data).sort()).toEqual(["at", "direction", "host", "lastOkToLocal", "lastOkToRemote", "peer", "reason", "stallId", "v"]);
+    expect(data.at).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
+    expect(data.lastOkToLocal).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
+    expect(data.lastOkToRemote).toEqual(expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/));
+    expect(data.stallId).toEqual(expect.stringMatching(/^\d+$/));
+    expect(message.alarm).toMatchObject(data);
+    const reasonPath = bridgeStallReasonPath(path.join(f.root, "cursor.json"));
+    const reason = fs.readFileSync(reasonPath, "utf8");
+    expect(reason).toMatch(/^mesh-bridge: stall v1 host=.* peer=far direction=both at=.* lastOkToRemote=.* lastOkToLocal=.* stallId=\d+ reason=no successful round trip for \d+ ms restartCount=unknown\n$/);
+    expect(f.stallAlarms()).toHaveLength(1);
+  }, 10_000);
+
+  it("exits non-zero with one directional alarm when inbound events stall but outbound delivery still works", async () => {
+    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 100, stallAfterMs: 1_500,
+      directionStallAfterMs: 150, inboundTailStall: true });
+    await changed(f.hubRoot, () => f.sample());
+    const publishedAfter = f.agentMessages.receipts.length;
+    f.agent.send({ op: "publish", event: { topic: "ops.owner", kind: "pr.wake",
+      from: { id: remoteId, name: "remote", kind: "main" }, to: owner.id, data: { path: "inbound" } } });
+    await f.agentMessages.wait("published", publishedAfter);
+    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound" } });
+    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event => (event.data as { path?: string } | undefined)?.path === "outbound"));
+    await f.bridgeMessages.wait("stall-alarm");
+    await waitFor(() => f.bridge.exitCode !== null, 3_000);
+    expect(f.bridge.exitCode).toBe(1);
+    expect(f.bridge.signalCode).toBeNull();
+    await waitFor(() => f.agent.exitCode !== null, 3_000);
+    expect(f.agent.exitCode).toBe(0);
+    expect(f.diagnostics()).not.toMatch(/EPIPE/);
+    expect(f.stallAlarms()).toHaveLength(1);
+    const alarm = f.stallAlarms()[0]!;
+    expect(alarm).toMatchObject({ kind: "bridge-stall", to: owner.id,
+      data: { v: 1, peer: "far", direction: "toLocal" } });
+    expect((alarm.data as Record<string, unknown>).reason).toEqual(expect.stringMatching(/no toLocal event receipt/));
+    const reason = fs.readFileSync(bridgeStallReasonPath(path.join(f.root, "cursor.json")), "utf8");
+    expect(reason).toMatch(/^mesh-bridge: stall v1 host=.* peer=far direction=toLocal at=.* lastOkToRemote=.* lastOkToLocal=.* stallId=\d+ reason=no toLocal event receipt .* while toRemote remains current restartCount=unknown\n$/);
+    expect(f.stallAlarms()).toHaveLength(1);
+  }, 30_000);
+
+  // Keep reason: smarty-dev#15695, a wedged direction hidden by a slow-but-moving peer direction.
+  it("does not stall either idle direction over multiple directional stall windows", async () => {
+    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 100, stallAfterMs: 5_000, directionStallAfterMs: 100 });
+    await changed(f.hubRoot, () => f.sample());
+    await f.bridgeMessages.wait("watchdog");
+    await sleep(350);
+    expect(f.stallAlarms()).toEqual([]);
+    expect(f.mesh.latestSequence()).toBe(0);
+    expect(f.farMesh.latestSequence()).toBe(0);
+    f.healthy();
+  }, 10_000);
+
+  it("detects a directional stall without reporting callbacks and ignores wall-clock jumps", async () => {
+    const f = await fixture(true, { callbacks: false, intervalMs: 20, probeTimeoutMs: 100,
+      stallAfterMs: 1_500, directionStallAfterMs: 500, inboundTailStall: true });
+    await changed(f.hubRoot, () => f.sample());
+    const publishedAfter = f.agentMessages.receipts.length;
+    f.agent.send({ op: "publish", event: { topic: "ops.owner", kind: "pr.wake",
+      from: { id: remoteId, name: "remote", kind: "main" }, to: owner.id, data: { path: "inbound-no-callbacks" } } });
+    await f.agentMessages.wait("published", publishedAfter);
+    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound-no-callbacks" } });
+    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event =>
+      (event.data as { path?: string } | undefined)?.path === "outbound-no-callbacks"));
+
+    // A forward wall-clock jump cannot make the direction appear stalled early.
+    f.bridge.send({ op: "wall-clock-offset", offsetMs: 600_000 });
+    await sleep(120);
+    expect(f.bridge.exitCode).toBeNull();
+    // A backward jump cannot mask the elapsed monotonic stall deadline.
+    f.bridge.send({ op: "wall-clock-offset", offsetMs: -600_000 });
+    await waitFor(() => f.bridge.exitCode !== null, 3_000);
+    expect(f.bridge.exitCode).toBe(1);
+    expect(f.bridge.signalCode).toBeNull();
+    expect(f.bridgeMessages.receipts.filter(item => item.kind === "watchdog" || item.kind === "stall-alarm")).toEqual([]);
+    await waitFor(() => f.agent.exitCode !== null, 3_000);
+    expect(f.agent.exitCode).toBe(0);
+    expect(f.diagnostics()).not.toMatch(/EPIPE/);
+  }, 10_000);
+
+  it("does not treat a quiet but healthy direction as a stall while outbound events are acknowledged", async () => {
+    // This is a directional-idleness check, not a sub-60 ms cross-process RTT budget.
+    // Keep the short directional window, but allow real IPC/store work to settle.
+    const directionStallAfterMs = 150;
+    const f = await fixture(true, { intervalMs: 20, probeTimeoutMs: 1_000, stallAfterMs: 5_000, directionStallAfterMs });
+    await changed(f.hubRoot, () => f.sample());
+    await f.mesh.publish({ topic: "ops.owner", kind: "pr.wake", from: owner, to: remoteId, data: { path: "outbound" } });
+    await waitFor(() => f.farMesh.read({ topic: "ops.owner", after: 0 }).some(event => (event.data as { path?: string } | undefined)?.path === "outbound"));
+    const watchdogs = () => f.bridgeMessages.receipts.filter(item => item.kind === "watchdog").length;
+    await waitFor(() => watchdogs() >= 3, 5_000);
+    const before = watchdogs();
+    await sleep(directionStallAfterMs * 2 + 50);
+    await waitFor(() => watchdogs() > before, 5_000);
+    expect(f.stallAlarms()).toEqual([]);
+    expect(f.bridge.exitCode).toBeNull();
+    expect(f.agent.exitCode).toBeNull();
+  }, 20_000);
+
   it("carries bridge alarms only to a canonical session, never a factory/broadcast address", () => {
     expect(isBridgedTopic({ topic: BRIDGE_STALL_ALARM_TOPIC, kind: "bridge-stall", to: owner.id })).toBe(true);
     expect(isBridgedTopic({ topic: BRIDGE_STALL_ALARM_TOPIC, kind: "other", to: owner.id })).toBe(false);
@@ -641,7 +654,6 @@ describe.skipIf(process.platform !== "linux")("mirrored lease bridge alarms via 
     }
   });
   it("keeps an empty running link lease-free and exempt across repeated future sweeps", async () => {
-    vi.stubEnv("PI_FABRIC_MESH_ALARM_TO", owner.id);
     const f = await fixture(false);
     await changed(f.root, () => fs.existsSync(path.join(f.root, "cursor.json")) ? true : undefined);
     for (const offset of [0, 45_001, 90_002, 135_003]) await f.sweep(Date.now() + offset);

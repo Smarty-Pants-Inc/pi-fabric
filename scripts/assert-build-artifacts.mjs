@@ -10,6 +10,7 @@ const dist = join(root, "dist");
 const stable = [
   "index.js",
   "extension-bootstrap.js",
+  "library.js",
   "memory.js",
   "mesh.js",
   "mcp.js",
@@ -299,14 +300,12 @@ if ([...validator.matchAll(staticImport)].length || /\bimport\s*\(/.test(validat
 // Measure the entry Pi actually loads, including every shared static chunk.
 const startupFiles = staticClosure(ownExtensions.map(file => resolve(root, file)));
 const startupBytes = [...startupFiles].reduce((sum, file) => sum + Buffer.byteLength(readFileSync(file)), 0);
-// 45 files: src/topology/participant-files.ts is eager (the directory and the dashboard) and also
-// imported by the lazy mesh bridge, so it is a shared chunk instead of part of index.js; the bytes
-// are the same (smarty-dev#2004).
-// Still 45 after the upstream 0.110.1 merge (smarty-dev#5776): the entry is upstream's
-// extension-bootstrap.js, and the prewalk model picker loads on first use instead of eagerly.
-// Re-baselined 2026-10-12: main + 8 KiB after #982's eager entry; smarty-dev#10373 (lazy bootstrap entry) takes it back down.
-const STARTUP_BUDGET_BYTES = 1232 * 1024;
-const STARTUP_BUDGET_FILES = 53;
+// Pi loads the package extension entry and its static chunks. The public library
+// re-exports live in the separate library entry, so the audit and entropy barrels
+// are not part of startup. Keep these limits at the measured graph size and never
+// raise them.
+const STARTUP_BUDGET_BYTES = 1016 * 1024;
+const STARTUP_BUDGET_FILES = 45;
 if (startupBytes > STARTUP_BUDGET_BYTES || startupFiles.size > STARTUP_BUDGET_FILES) {
   throw new Error(`Startup static graph grew beyond its budget: ${startupBytes} bytes in ${startupFiles.size} files`);
 }

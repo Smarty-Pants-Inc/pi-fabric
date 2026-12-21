@@ -1302,6 +1302,12 @@ export class ActorManager {
       sessionId,
       this.#persistent && meshConfig.enabled ? this.#actorRoot : undefined,
     );
+    // Timing options first: loading persisted actors can arm presence and preparation retries.
+    this.#presenceRetryMs = options.presenceRetryMs ?? PRESENCE_RETRY_MS;
+    this.#meshOutageAlarmMs = options.meshOutageAlarmMs;
+    this.#preparationTimeoutMs = Math.max(1, options.preparationTimeoutMs ?? ACTOR_PREPARATION_TIMEOUT_MS);
+    this.#preparationRetryMs = Math.max(1, options.preparationRetryMs ?? 5_000);
+    this.#removalRetryMs = options.removalRetryMs ?? REMOVAL_RETRY_MS;
     this.#withOwnershipRead(() => {
       if (this.#persistent && meshConfig.enabled) this.#loadActors();
       this.#registryFingerprint = this.#registry.fingerprint();
@@ -1377,11 +1383,6 @@ export class ActorManager {
     });
     this.#meshMonitor.start();
     this.#scheduleNatsEventsSync();
-    this.#presenceRetryMs = options.presenceRetryMs ?? PRESENCE_RETRY_MS;
-    this.#meshOutageAlarmMs = options.meshOutageAlarmMs;
-    this.#preparationTimeoutMs = Math.max(1, options.preparationTimeoutMs ?? ACTOR_PREPARATION_TIMEOUT_MS);
-    this.#preparationRetryMs = Math.max(1, options.preparationRetryMs ?? 5_000);
-    this.#removalRetryMs = options.removalRetryMs ?? REMOVAL_RETRY_MS;
     // Presence entries this runtime wrote for actors it no longer knows (a remove whose
     // delete never landed) are orphans: reap them once at start.
     this.#orphanPresenceTimer = setTimeout(() => {

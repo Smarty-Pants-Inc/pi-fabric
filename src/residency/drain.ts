@@ -23,6 +23,26 @@ export interface ResidentDrainIntent {
   /** Explicit graceful host shutdown after checkpoint; omitted/false keeps the reversible drain. */
   exit?: boolean;
 }
+/** Operator resume of a terminal needs-operator hold on the same live resident generation. */
+export interface ResidentDrainResumeIntent {
+  caller: ResidentActorCaller;
+  /** Correlated drain operation ID whose durable receipt is terminal needs-operator with admission still held. */
+  drainId: string;
+  expected: {
+    releaseRoot: string;
+    configDigest: string;
+    owner: ResidentDrainReceipt["owner"];
+    launcher: ResidentLauncherIdentity;
+  };
+}
+/** Prior terminal cause retained in a resumed receipt; never printed on stdout. */
+export interface ResidentDrainResumedFrom {
+  phase: "refused" | "held" | "checkpointed" | "exited" | "target-ready" | "serving" | "rolled-back" | "needs-operator" | "resumed";
+  outcome: "held" | "checkpointed" | "exited" | "containment-unavailable" | "resumed" | "refused" | "needs-operator";
+  code: string;
+  reason: string;
+  at: number;
+}
 export interface ResidentDrainReceipt {
   abi: typeof RESIDENT_DRAIN_ABI;
   id: string;
@@ -32,7 +52,7 @@ export interface ResidentDrainReceipt {
   previous: ResidentLaunchSpec;
   target: ResidentLaunchSpec;
   main: ResidentMainGeneration;
-  phase: "refused" | "held" | "checkpointed" | "exited" | "target-ready" | "serving" | "rolled-back" | "needs-operator";
+  phase: "refused" | "held" | "checkpointed" | "exited" | "target-ready" | "serving" | "rolled-back" | "needs-operator" | "resumed";
   outcome: "held" | "checkpointed" | "exited" | "containment-unavailable" | "resumed" | "refused" | "needs-operator";
   code: string;
   reason: string;
@@ -42,6 +62,7 @@ export interface ResidentDrainReceipt {
   /** Terminal means this operation will never transfer custody or start B. */
   terminal?: boolean;
   resumedAt?: number;
+  resumedFrom?: ResidentDrainResumedFrom;
   checkpoint?: unknown;
   checkpointReadback?: boolean;
   quiet?: unknown;
@@ -74,8 +95,13 @@ export function readResidentDrainReceipt(root: string, id: string, expected?: Re
   if (!receipt) return undefined;
   if (receipt.abi !== RESIDENT_DRAIN_ABI || receipt.id !== id || !Number.isFinite(receipt.at) ||
       !Number.isFinite(receipt.deadlineAt) || typeof receipt.admissionHeld !== "boolean" ||
-      !["refused", "held", "checkpointed", "exited", "target-ready", "serving", "rolled-back", "needs-operator"].includes(receipt.phase) ||
+      !["refused", "held", "checkpointed", "exited", "target-ready", "serving", "rolled-back", "needs-operator", "resumed"].includes(receipt.phase) ||
       !["held", "checkpointed", "exited", "containment-unavailable", "resumed", "refused", "needs-operator"].includes(receipt.outcome) ||
+      (receipt.resumedFrom !== undefined && (!receipt.resumedFrom || typeof receipt.resumedFrom !== "object" ||
+        !["refused", "held", "checkpointed", "exited", "target-ready", "serving", "rolled-back", "needs-operator", "resumed"].includes(receipt.resumedFrom.phase) ||
+        !["held", "checkpointed", "exited", "containment-unavailable", "resumed", "refused", "needs-operator"].includes(receipt.resumedFrom.outcome) ||
+        typeof receipt.resumedFrom.code !== "string" || typeof receipt.resumedFrom.reason !== "string" ||
+        !Number.isFinite(receipt.resumedFrom.at))) ||
       (expected && (receipt.rootId !== expected.rootId || receipt.deadlineAt !== expected.deadlineAt ||
         !sameDrainOwner(receipt.owner, expected.owner) || !sameDrainLauncher(receipt.launcher, expected.launcher) ||
         JSON.stringify(receipt.previous) !== JSON.stringify(expected.previous) ||

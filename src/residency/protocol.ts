@@ -4,7 +4,7 @@ import type { FabricParticipantInfo } from "../topology/types.js";
 import type { FabricPrincipal, FabricWakeCause } from "../fabric-provenance.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { ResidentReleaseIntent, ResidentLauncherIdentity } from "./handover.js";
-import type { ResidentDrainIntent, ResidentDrainReceipt } from "./drain.js";
+import type { ResidentDrainIntent, ResidentDrainReceipt, ResidentDrainResumeIntent } from "./drain.js";
 import type { AttemptLaunchReceipt } from "./attempt-containment-contract.js";
 import { recordResidentOutcome, registerCancellationEffect } from "../async-settlement.js";
 import { readFileRetrying } from "../core/atomic-write.js";
@@ -652,6 +652,8 @@ type LegacyResidentCommand =
   | (ResidentReleaseIntent & { format: typeof RESIDENT_ACTOR_COMMAND_FORMAT; operation: "releaseChange";
       requestId: string; rootId: string; createdAt: number })
   | (ResidentDrainIntent & { format: typeof RESIDENT_ACTOR_COMMAND_FORMAT; operation: "releaseDrain";
+      requestId: string; rootId: string; createdAt: number })
+  | (ResidentDrainResumeIntent & { format: typeof RESIDENT_ACTOR_COMMAND_FORMAT; operation: "resumeDrain";
       requestId: string; rootId: string; createdAt: number });
 
 type ExpiringResidentCommand<T> = T extends unknown ? Omit<T, "format"> & { format: typeof RESIDENT_EXPIRING_COMMAND_FORMAT } : never;
@@ -667,7 +669,7 @@ export const residentCommandForOwner = (command: ResidentCommand, owner: Residen
 const LEGACY_RESIDENT_COMMANDS = ["spawn", "foreground", "cleanup", "createActor", "removeActor"] as const;
 export const RESIDENT_COMMANDS = [
   "spawnBound", "foreground", "cleanup", "createActor", "removeActor", "actors", "actorStatus", "slotStatus", "setInstructions", "setModel",
-  "setThinking", "setTools", "setTopics", "setEvents", "setBatching", "setActivationFilter", "resetSession", "stop", "releaseChange", "releaseDrain", "operatorActor",
+  "setThinking", "setTools", "setTopics", "setEvents", "setBatching", "setActivationFilter", "resetSession", "stop", "releaseChange", "releaseDrain", "resumeDrain", "operatorActor",
   "requeueArchived",
 ] as const satisfies readonly ResidentCommand["operation"][];
 

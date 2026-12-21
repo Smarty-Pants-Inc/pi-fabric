@@ -132,6 +132,17 @@ function registerPutHook(leaseKey: string, hook: PutHook): () => void {
   return () => { if (putHooks.get(leaseKey) === hook) putHooks.delete(leaseKey); };
 }
 
+/** Record every successful real put of the given presence keys, as the old prototype spy did for all puts. */
+function observePuts(keys: string[], writes: string[]): () => void {
+  const unregister = keys.map(observed => registerPutHook(observed,
+    async (store, entryKey, ownerToken, value, ifRevision, signal, raw) => {
+      const revision = await raw.call(store, entryKey, ownerToken, value, ifRevision, signal);
+      writes.push(entryKey);
+      return revision;
+    }));
+  return () => { for (const off of unregister) off(); };
+}
+
 /** Shared dispatch keeps the real prototype methods; unlike vi.spyOn it survives restoreMocks
  * between concurrent cases, and routes each case by its unique lease key or participant id. */
 function installLeaseFixtureHooks(): () => void {
@@ -344,12 +355,15 @@ process.on("SIGTERM", () => process.exit(0));
         writes.push(entryKey);
         return revision;
       });
+      const unobservePresence = observePuts([rootKey, childKey], writes);
       let closing: Promise<void> | undefined;
       try {
         await directory.start();
         const initialExpiry = armLeaseGone(transport.kv("leases"), leaseKey);
         await initialExpiry.ready;
         await initialExpiry.gone;
+        // The presence observers must have seen both initial publications, or the no-write checks below prove nothing.
+        expect(writes).toEqual(expect.arrayContaining([rootKey, childKey]));
         writes.length = 0;
         releaseRenew();
         await vi.waitFor(() => {
@@ -381,7 +395,7 @@ process.on("SIGTERM", () => process.exit(0));
         releaseRenew(); releaseStop();
         await (closing ?? directory.close()).catch(() => undefined);
         await transport.close().catch(() => undefined);
-        unregisterRenew(); unregisterConfirm(); unregisterPut();
+        unregisterRenew(); unregisterConfirm(); unregisterPut(); unobservePresence();
         fs.rmSync(root, { recursive: true, force: true });
       }
     }, 110_000);
@@ -435,6 +449,7 @@ process.on("SIGTERM", () => process.exit(0));
       writes.push(entryKey);
       return revision;
     });
+    const unobservePresence = observePuts([rootKey, childKey], writes);
     const a = await transportFor("machine-a", id), b = await transportFor("machine-b", "recheck-observer");
     const stateDir = path.join(root, "transport-a"); fs.mkdirSync(stateDir, { mode: 0o700 });
     const directory = new ParticipantDirectory(a.mesh, { enabled: true, transport: a.transport, transportStateDir: stateDir,
@@ -471,6 +486,8 @@ process.on("SIGTERM", () => process.exit(0));
       expect(await b.transport.kv("leases").get(leaseKey)).toBeUndefined();
       await vi.waitFor(() => expect(observer.resolve(childId)?.live).toBe(false), { timeout: 5_000 });
       if (foreignOwner && !secondExpiry) await registerForeignOwner();
+      // The presence observers must have seen both initial publications, or the no-write checks below prove nothing.
+      expect(writes).toEqual(expect.arrayContaining([rootKey, childKey]));
       writes.length = 0;
       releaseRenew(); // Only release the stalled heartbeat; no explicit resume/reacquire call.
       await vi.waitFor(async () => expect(await a.transport.kv("leases").get(leaseKey)).toBeDefined(), { timeout: 8_000 });
@@ -542,7 +559,7 @@ process.on("SIGTERM", () => process.exit(0));
       await directory.close().catch(() => undefined);
       await observer.close().catch(() => undefined);
       await Promise.allSettled([a.transport.close(), b.transport.close()]);
-      unregisterRenew(); unregisterConfirm(); unregisterPut();
+      unregisterRenew(); unregisterConfirm(); unregisterPut(); unobservePresence();
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 90_000);

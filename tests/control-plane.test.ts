@@ -93,6 +93,54 @@ describe("origin control idempotency keys", () => {
   });
 });
 
+describe("file control reader drain", () => {
+  it("lets a setImmediate callback run between pages and delivers this host's command exactly once", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-file-reader-yield-")); roots.push(root);
+    const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 1_000);
+    const hostId = "host:reader", sender = identity("host:sender");
+    for (let index = 0; index < 1_000; index++) {
+      await mesh.publish({ topic: "agent.work", kind: "progress", from: sender, to: "host:other", data: { index } });
+    }
+    const command = await mesh.publish({ topic: "fabric.control.command", kind: "steer", from: sender, to: hostId,
+      data: { version: 1, commandId: "cmd:deliver-once", targetId: "agent:same", operation: "steer", replyTo: "host:sender", message: "deliver once" } });
+    const reader = new FileControlReader(mesh, hostId);
+    const delivered: number[] = [];
+    let returned = false, immediateRanBeforeReturn = false;
+    setImmediate(() => { if (!returned) immediateRanBeforeReturn = true; });
+    const complete = await reader.drain(event => { delivered.push(event.sequence); }, () => false);
+    returned = true;
+
+    expect(complete).toBe(true);
+    expect(immediateRanBeforeReturn).toBe(true);
+    expect(delivered).toEqual([command.sequence]);
+    expect(reader.lastSequence).toBe(command.sequence);
+    await reader.drain(event => { delivered.push(event.sequence); }, () => false);
+    expect(delivered).toEqual([command.sequence]);
+  });
+
+  it("rechecks paused after a page yield and delivers the waiting command once on resume", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-file-reader-pause-")); roots.push(root);
+    const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 1_000);
+    const hostId = "host:reader", sender = identity("host:sender");
+    for (let index = 0; index < 100; index++) {
+      await mesh.publish({ topic: "agent.work", kind: "progress", from: sender, to: "host:other", data: { index } });
+    }
+    const command = await mesh.publish({ topic: "fabric.control.command", kind: "steer", from: sender, to: hostId,
+      data: { version: 1, commandId: "cmd:after-resume", targetId: "agent:same", operation: "steer", replyTo: "host:sender", message: "resume" } });
+    const reader = new FileControlReader(mesh, hostId);
+    const delivered: number[] = [];
+    let pause = false;
+    setImmediate(() => { pause = true; });
+
+    expect(await reader.drain(event => { delivered.push(event.sequence); }, () => pause)).toBe(false);
+    expect(delivered).toEqual([]);
+    pause = false;
+    expect(await reader.drain(event => { delivered.push(event.sequence); }, () => pause)).toBe(true);
+    expect(delivered).toEqual([command.sequence]);
+    expect(reader.lastSequence).toBe(command.sequence);
+  });
+});
+
 // Keep reason: #9751 is a recorded receipt-HOL failure and an outcome/ACK custody boundary.
 // Exercise the real reader, local outcome store and ACK verifier, not an implementation queue.
 describe("saved steer/followUp ACK obligations (#9751)", () => {
@@ -774,6 +822,8 @@ describe("saved steer/followUp ACK obligations (#9751)", () => {
     f.owner.start(receive);
     try {
       await vi.advanceTimersByTimeAsync(0);
+      // Fake timers advance only timeouts; the reader yields a real setImmediate between pages.
+      await new Promise<void>(resolve => setImmediate(resolve));
       expect(f.saved("same-page:100")).toMatchObject({ acceptance: { accepted: true } });
       expect(blocked.calls()).toBe(1);
       expect(f.acks()).toEqual([]);

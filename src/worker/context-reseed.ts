@@ -150,6 +150,28 @@ const newestReseedArchive = (file: string): string | undefined => {
   return newest?.archive;
 };
 
+/** A reset or a malformed-trace repair also moves the live trace aside (`<file>.<stamp>.bak`,
+ * `.orphan-noheader.bak`) before it writes a fresh header. If that backup is newer than the
+ * reseed backup, the live path is absent because of the reset, not the reseed: recovering
+ * would bring back the conversation the reset ended. Recover only when the reseed backup is
+ * the newest backup of any kind. */
+const newestBackupIsReseed = (file: string, reseed: string): boolean => {
+  const directory = path.dirname(file);
+  const prefix = `${path.basename(file)}.`;
+  let held: fs.Stats;
+  try { held = fs.lstatSync(reseed); } catch { return false; }
+  for (const name of fs.readdirSync(directory)) {
+    if (!name.startsWith(prefix) || !name.endsWith(".bak")) continue;
+    const other = path.join(directory, name);
+    if (other === reseed) continue;
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(other); } catch { continue; }
+    if (!stat.isFile()) continue;
+    if (stat.mtimeMs > held.mtimeMs || (stat.mtimeMs === held.mtimeMs && stat.ctimeMs > held.ctimeMs)) return false;
+  }
+  return true;
+};
+
 /** Same-directory rename of the original trace; retry only transient Windows sharing failures. */
 const moveOriginalAside = (file: string, archived: string): void => {
   for (let attempt = 1; ; attempt++) {
@@ -245,7 +267,7 @@ export function recoverInterruptedContextReseed(
 ): ReseedBinding | undefined {
   if (fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
   const archived = newestReseedArchive(file);
-  if (!archived) return undefined;
+  if (!archived || !newestBackupIsReseed(file, archived)) return undefined;
   return publishRecoveredReseed(file, cwd, archived, options ?? {
     summary: "", summaryTokens: 8192, estimate: (text: string) => Math.ceil(text.length / 4),
     tokens: 0, contextWindow: 0,

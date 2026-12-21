@@ -205,6 +205,30 @@ it("recovers an interrupted context reseed through the real manager restart path
   expect(live.getSessionId()).not.toBe("registered-old");
 });
 
+it("does not bring back a reseeded conversation after a reset that stopped before its fresh header", async () => {
+  const host = managerHost();
+  const actors = host.open();
+  const actor = await actors.create({ name: "reseed-then-reset", instructions: "Work.", residency: "durable", transport: "process" });
+  await actors.ask(actor.id, "ORIGINAL_HISTORY_SENTINEL");
+  await waitFor(() => actors.inFlightCount() === 0);
+  reseedActorSession(actor.sessionFile!, host.root, recovery);
+  await actors.ask(actor.id, "AFTER_RESEED_SENTINEL");
+  await waitFor(() => actors.inFlightCount() === 0);
+  await actors.close();
+  // A requested or size reset moves the live trace to <file>.<stamp>.bak, then writes a fresh
+  // header. Stop between the two: the live path is absent and the reset backup is the newest.
+  const stamp = new Date().toISOString().replace(/[-:.]/g, "");
+  fs.renameSync(actor.sessionFile!, `${actor.sessionFile!}.${stamp}.bak`);
+  const restarted = host.open();
+  await restarted.ask(actor.id, "ACTIVATION_AFTER_RESET");
+  await waitFor(() => restarted.inFlightCount() === 0);
+  const branch = JSON.stringify(SessionManager.open(actor.sessionFile!).getBranch());
+  expect(branch).not.toContain("ORIGINAL_HISTORY_SENTINEL");
+  expect(branch).not.toContain("fabric-context-reseed");
+  expect(branch).toContain("ACTIVATION_AFTER_RESET");
+  await restarted.close();
+});
+
 it("bounds summaries to the selected window budget even with huge messages and no room for state", () => {
   const s = setup();
   reseedActorSession(s.file, s.cwd, { ...recovery, summary: "goal " + "y".repeat(1_200_000), summaryTokens: 256 });

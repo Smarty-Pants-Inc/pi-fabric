@@ -38,7 +38,7 @@ appear in the file mesh as mirror records with `remoteHost: <link>`.
 
 | Asset | Why it matters |
 |---|---|
-| A principal's org seat (the session org.json binds to Paul, Kate, Marisela) | Messages to it are messages to a principal. smarty-dev's org_asks.py, paul_queue.py, smarty-org-target and smarty-send all trust `orgInstance.fabricSession` as that principal's sender id. |
+| A principal's org seat (the session org.json binds to the product owner and other principals) | Messages to it are messages to a principal. smarty-dev's org_asks.py, paul_queue.py, smarty-org-target and smarty-send all trust `orgInstance.fabricSession` as that principal's sender id. |
 | Command authority over a Main | steer and ask drive a lead's turns; a forged steer is an agent acting under someone else's name. |
 | ACKs and ask answers | An ask answer is the target's output; delivered to the wrong requester it is a data leak. |
 | Message bodies in the ledger | The ledger keeps command bodies (for same-bytes resend) and ACK data. |
@@ -58,7 +58,7 @@ appear in the file mesh as mirror records with `remoteHost: <link>`.
   `pathBRuntime`): publish `fabric.in.*.*.*.*.ryzen1-bridge`, KV writes under
   `$KV.fabric_presence.ryzen1-bridge.>` and `$KV.fabric_leases.ryzen1-bridge.>`, its own inbox
   `FABRIC_IN_ryzen1-bridge`. It never publishes with another machine as the source and never writes
-  another machine's KV keys. Any need beyond that template goes to Paul first.
+  another machine's KV keys. Any need beyond that template goes to the product owner first.
 - **Message bodies are never trusted for identity.** A `from`, `data`, `text` or body field is at most a
   lookup key.
 

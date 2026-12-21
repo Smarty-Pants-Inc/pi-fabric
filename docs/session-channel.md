@@ -52,7 +52,7 @@ The in-memory replay cache is keyed by `(caller id, operation, request id)`. Con
 
 ## Alpha trust boundary
 
-Alpha uses a shared org user for the session channel (Paul, 10-20). The runtime role publishes and subscribes on `fabric.svc.<org>.>` and has response permission for up to 16 concurrent in-flight replies per connection. NATS 2.14.7 reports this as `responses: { max: 16, ttl: 120000000000 }` (the server's default 120-second TTL). This is org-scoped, not session-isolated: same-org runtime callers with those grants can read service requests and race to reply. That is an accepted alpha trust assumption; do not treat the channel as authorization between agents in one org.
+Alpha uses a shared org user for the session channel (the product owner, 10-20). The runtime role publishes and subscribes on `fabric.svc.<org>.>` and has response permission for up to 16 concurrent in-flight replies per connection. NATS 2.14.7 reports this as `responses: { max: 16, ttl: 120000000000 }` (the server's default 120-second TTL). This is org-scoped, not session-isolated: same-org runtime callers with those grants can read service requests and race to reply. That is an accepted alpha trust assumption; do not treat the channel as authorization between agents in one org.
 
 ## Discovering advertised services
 

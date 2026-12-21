@@ -72,7 +72,7 @@ describe("nats-link roots reader", () => {
   it("lists live roots by the routing rule, with the key's machine, and never writes", async () => {
     const kv = fixture();
     kv.put("sandbox1", KATE, "inc-k");
-    // Paul's v1 root, mirrored into KV by the link under the bridge machine.
+    // The product owner's v1 root, mirrored into KV by the link under the bridge machine.
     kv.put("ryzen1-bridge", PAUL, "inc-p");
     // A record whose lease names another incarnation is not live.
     kv.put("sandbox1", TWIN, "inc-new", "inc-old");

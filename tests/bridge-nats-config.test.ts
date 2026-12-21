@@ -43,7 +43,7 @@ const NATS = {
   operatorMachine: "fabric-ops",
 };
 const FILE = [
-  { kind: "root", id: PAUL, principal: "Paul", send: ["followUp"], receive: ["followUp", "cancel"], note: "Paul's org seat" },
+  { kind: "root", id: PAUL, principal: "Sam", send: ["followUp"], receive: ["followUp", "cancel"], note: "Sam's org seat" },
   { kind: "actor", rootId: PAUL, name: "review-astra", id: ASTRA, send: ["followUp", "steer"] },
 ];
 const NATS_ALLOW = [
@@ -186,7 +186,7 @@ describe.skipIf(process.platform === "win32")("nats-link config (Linux/macOS onl
     refused(sample({ allow: { nats: [{ kind: "actor", rootId: LEAD, name: "helper", machine: "sandbox1", receive: ["followUp"] }] } }), "allow.nats[0].receive");
     refused(withEntry("nats", 1, { send: ["followUp", "followUp"] }), "allow.nats[0].send");
     refused(withEntry("nats", 1, { send: ["tell"] }), "allow.nats[0].send");
-    refused(withEntry("file", 1, { principal: "Paul" }), "allow.file[0]");
+    refused(withEntry("file", 1, { principal: "Sam" }), "allow.file[0]");
     refused(withEntry("nats", 0, { id: KATE.toUpperCase() }), "allow.nats[0].id");
     refused(withEntry("file", 1, { id: "review-astra" }), "allow.file[0].id");
     refused(withEntry("file", 1, { rootId: "bridge:v2" }), "allow.file[0].rootId");

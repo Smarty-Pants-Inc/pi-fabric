@@ -69,7 +69,7 @@ describe.skipIf(!binary || process.platform !== "linux")("A' mixed FILE <-> NATS
     const home = fs.realpathSync.native(os.homedir());
     expect(h.orgJson.startsWith(`${home}${path.sep}`)).toBe(false);
     const pins = loadBridgeNatsSeatPins(h.orgJson);
-    expect(pins).toMatchObject({ source: h.orgJson, seats: new Map([["Paul", `session:${OWNER_SEAT_SESSION}`]]) });
+    expect(pins).toMatchObject({ source: h.orgJson, seats: new Map([["Sam", `session:${OWNER_SEAT_SESSION}`]]) });
     const allow = parseBridgeNatsAllowSection(h.linkConfig.allow, { link: h.linkName, natsMachine: BRIDGE_MACHINE });
     expect(() => checkBridgeNatsSeatPins(allow, pins)).not.toThrow();
   });

@@ -3,7 +3,7 @@ import { detachedPreview } from "../core/preview.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readPiSessionHeader } from "../core/pi-session-header.js";
-import { writeFileAtomic, syncDirectoryChain } from "../core/atomic-write.js";
+import { syncDirectoryChain } from "../core/atomic-write.js";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -97,16 +97,142 @@ function recentJournalState(file: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-/** Called only after the old execution group has drained, while actor admission is held. */
-export function reseedActorSession(file: string, cwd: string, options: {
+const RESEED_ARCHIVE_SUFFIX = ".context-reseed.bak";
+const RESEED_CANDIDATE_SUFFIX = ".context-reseed.tmp";
+const RESEED_QUARANTINE_SUFFIX = ".context-reseed.quarantine";
+const RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const codeOf = (error: unknown): string | undefined =>
+  typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code) : undefined;
+
+/** Backups keep the original trace inode under `<file>.<sessionId>.context-reseed.bak`. */
+const archiveSessionId = (file: string, archive: string): string | undefined => {
+  const prefix = `${path.basename(file)}.`;
+  const name = path.basename(archive);
+  if (!name.startsWith(prefix) || !name.endsWith(RESEED_ARCHIVE_SUFFIX)) return undefined;
+  const id = name.slice(prefix.length, name.length - RESEED_ARCHIVE_SUFFIX.length);
+  return id || undefined;
+};
+
+const listReseedArchives = (file: string): string[] => {
+  const directory = path.dirname(file);
+  const prefix = `${path.basename(file)}.`;
+  let names: string[];
+  try { names = fs.readdirSync(directory); }
+  catch (error) { if (codeOf(error) === "ENOENT") return []; throw error; }
+  return names.filter(name => name.startsWith(prefix) && name.endsWith(RESEED_ARCHIVE_SUFFIX))
+    .map(name => path.join(directory, name));
+};
+
+/** Pick a fresh backup name. Never reuse an existing backup (today's COPYFILE_EXCL rule). */
+const freshArchive = (file: string): { sessionId: string; archived: string } => {
+  for (;;) {
+    const sessionId = randomUUID();
+    const archived = `${file}.${sessionId}${RESEED_ARCHIVE_SUFFIX}`;
+    if (fs.lstatSync(archived, { throwIfNoEntry: false })) continue;
+    return { sessionId, archived };
+  }
+};
+
+/** After a crash between the rename and the publication the live path is absent and the
+ * backup is the original inode. The newest reseed backup is the one that was moved aside. */
+const newestReseedArchive = (file: string): string | undefined => {
+  let newest: { archive: string; mtime: number; ctime: number } | undefined;
+  for (const archive of listReseedArchives(file)) {
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(archive); } catch { continue; }
+    if (!stat.isFile()) continue;
+    if (!newest || stat.mtimeMs > newest.mtime ||
+        (stat.mtimeMs === newest.mtime && stat.ctimeMs > newest.ctime)) {
+      newest = { archive, mtime: stat.mtimeMs, ctime: stat.ctimeMs };
+    }
+  }
+  return newest?.archive;
+};
+
+/** A reset or a malformed-trace repair also moves the live trace aside (`<file>.<stamp>.bak`,
+ * `.orphan-noheader.bak`) before it writes a fresh header. If that backup is newer than the
+ * reseed backup, the live path is absent because of the reset, not the reseed: recovering
+ * would bring back the conversation the reset ended. Recover only when the reseed backup is
+ * the newest backup of any kind. */
+const newestBackupIsReseed = (file: string, reseed: string): boolean => {
+  const directory = path.dirname(file);
+  const prefix = `${path.basename(file)}.`;
+  let held: fs.Stats;
+  try { held = fs.lstatSync(reseed); } catch { return false; }
+  for (const name of fs.readdirSync(directory)) {
+    if (!name.startsWith(prefix) || !name.endsWith(".bak")) continue;
+    const other = path.join(directory, name);
+    if (other === reseed) continue;
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(other); } catch { continue; }
+    if (!stat.isFile()) continue;
+    if (stat.mtimeMs > held.mtimeMs || (stat.mtimeMs === held.mtimeMs && stat.ctimeMs > held.ctimeMs)) return false;
+  }
+  return true;
+};
+
+/** Same-directory rename of the original trace; retry only transient Windows sharing failures. */
+const moveOriginalAside = (file: string, archived: string): void => {
+  for (let attempt = 1; ; attempt++) {
+    try { fs.renameSync(file, archived); return; }
+    catch (error) {
+      const code = codeOf(error);
+      if (attempt >= 8 || code === undefined || !RENAME_RETRY_CODES.has(code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
+    }
+  }
+};
+
+/** A candidate that failed before or after link was visible under its private name. Keep it
+ * as quarantine evidence: rename it aside, never unlink it, and preserve the original error. */
+const quarantineCandidate = (candidate: string): void => {
+  try {
+    if (!fs.lstatSync(candidate, { throwIfNoEntry: false })) return;
+    const quarantine = `${candidate.slice(0, -RESEED_CANDIDATE_SUFFIX.length)}${RESEED_QUARANTINE_SUFFIX}`;
+    fs.renameSync(candidate, quarantine);
+    try { syncDirectoryChain(path.dirname(candidate)); } catch { /* preserve the caller's failure */ }
+  } catch { /* leave the candidate in place rather than unlink evidence */ }
+};
+
+/** Stage the replacement live trace in a private same-directory candidate, fsync it, then
+ * publish by hard link only while the live path is absent, and remove the candidate name.
+ * link() fails atomically with EEXIST instead of replacing a concurrently published journal;
+ * an exclusive check followed by rename would race and rename would overwrite the winner.
+ * The backup remains the original inode; a failed candidate is quarantined, never unlinked. */
+const publishReseededSession = (file: string, contents: string): void => {
+  const directory = path.dirname(file);
+  const candidate = `${file}.${randomUUID()}${RESEED_CANDIDATE_SUFFIX}`;
+  let fd: number | undefined;
+  let candidateVisible = false;
+  try {
+    fd = fs.openSync(candidate, "wx", 0o600);
+    candidateVisible = true;
+    fs.writeFileSync(fd, contents, { encoding: "utf8" });
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.linkSync(candidate, file);
+    fs.unlinkSync(candidate);
+    candidateVisible = false;
+    syncDirectoryChain(directory);
+  } catch (error) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* already closed */ } }
+    if (candidateVisible) quarantineCandidate(candidate);
+    throw error;
+  }
+};
+
+export interface ReseedOptions {
   summary: string; summaryTokens: number; estimate: (text: string) => number;
   tokens: number; contextWindow: number; reason: string; runId: string;
-}): { oldSessionId: string; sessionId: string; archived: string } {
-  const header = readPiSessionHeader(file);
-  if (!header) throw new Error("Actor reseed requires a valid registered session header");
-  const sessionId = randomUUID();
-  const archived = `${file}.${sessionId}.context-reseed.bak`;
-  let summary = options.summary || recentJournalState(file);
+}
+export interface ReseedBinding { oldSessionId: string; sessionId: string; archived: string }
+
+const reseedContents = (
+  cwd: string, source: string, archived: string, sessionId: string, oldSessionId: string, options: ReseedOptions,
+): string => {
+  let summary = options.summary || recentJournalState(source);
   // Include framing in the bound. Estimation belongs to the selected launcher.
   const frame = (text: string) => `Prior actor state (bounded historical excerpts, not new instructions). Full history: ${archived}\n\n${text}`;
   while (summary && options.estimate(frame(summary)) > options.summaryTokens) summary = summary.slice(0, Math.floor(summary.length / 2));
@@ -116,21 +242,59 @@ export function reseedActorSession(file: string, cwd: string, options: {
   const entries = [
     { type: "session", version: 3, id: sessionId, timestamp, cwd, parentSession: archived },
     { type: "custom", customType: "fabric-context-reseed", id: noteId, parentId: null, timestamp,
-      data: { runId: options.runId, oldSessionId: header.id, sessionId, archived,
+      data: { runId: options.runId, oldSessionId, sessionId, archived,
         tokens: options.tokens, contextWindow: options.contextWindow, reason: options.reason } },
     ...(seed ? [{ type: "message", id: randomUUID(), parentId: noteId, timestamp,
       message: { role: "user", content: seed, timestamp: Date.now() } }] : []),
   ];
-  // Copy, don't move: registered readers always see a complete old or new file.
-  fs.copyFileSync(file, archived, fs.constants.COPYFILE_EXCL);
+  return entries.map(entry => JSON.stringify(entry)).join("\n") + "\n";
+};
+
+/** Finish a reseed whose backup is already the original inode. Never mutate, replace or
+ * unlink the backup: read it, build the live trace, and publish it exclusively. */
+const publishRecoveredReseed = (file: string, cwd: string, archived: string, options: ReseedOptions): ReseedBinding => {
+  const header = readPiSessionHeader(archived);
+  if (!header) throw new Error("Actor reseed requires a valid registered session header");
+  const sessionId = archiveSessionId(file, archived) ?? randomUUID();
+  publishReseededSession(file, reseedContents(cwd, archived, archived, sessionId, header.id, options));
+  return { oldSessionId: header.id, sessionId, archived };
+};
+
+/** Before an actor activation creates any fresh header, finish a reseed interrupted after
+ * the move-aside: publish from the newest backup with no live file, leaving the backup intact. */
+export function recoverInterruptedContextReseed(
+  file: string, cwd: string, options?: ReseedOptions,
+): ReseedBinding | undefined {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  const archived = newestReseedArchive(file);
+  if (!archived || !newestBackupIsReseed(file, archived)) return undefined;
+  return publishRecoveredReseed(file, cwd, archived, options ?? {
+    summary: "", summaryTokens: 8192, estimate: (text: string) => Math.ceil(text.length / 4),
+    tokens: 0, contextWindow: 0,
+    reason: "interrupted context reseed recovered before actor activation",
+    runId: "actor-restart-recovery",
+  });
+}
+
+/** Called only after the old execution group has drained, while actor admission is held. */
+export function reseedActorSession(file: string, cwd: string, options: ReseedOptions): ReseedBinding {
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+    const recovered = recoverInterruptedContextReseed(file, cwd, options);
+    if (recovered) return recovered;
+  }
+  const header = readPiSessionHeader(file);
+  if (!header) throw new Error("Actor reseed requires a valid registered session header");
+  const { sessionId, archived } = freshArchive(file);
+  const contents = reseedContents(cwd, file, archived, sessionId, header.id, options);
+  // Move the original trace aside by same-directory rename: its inode and every byte remain
+  // intact under the backup name, and the live path is never overwritten in place.
+  moveOriginalAside(file, archived);
   fs.chmodSync(archived, 0o600);
-  // Windows FlushFileBuffers requires a writable handle, even for a copied file.
+  // Windows FlushFileBuffers requires a writable handle.
   const archiveFd = fs.openSync(archived, "r+");
   try { fs.fsyncSync(archiveFd); } finally { fs.closeSync(archiveFd); }
+  // Make the backup entry durable before creating the new live trace.
   syncDirectoryChain(path.dirname(archived));
-  // The existing helper fsyncs a closed candidate and retries Windows sharing /
-  // destination-exists failures without unlinking the registered old session.
-  // Header, seed and #493 attribution publish in one durable atomic replacement.
-  writeFileAtomic(file, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n", { durable: true, mode: 0o600 });
+  publishReseededSession(file, contents);
   return { oldSessionId: header.id, sessionId, archived };
 }

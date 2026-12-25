@@ -544,7 +544,7 @@ describe.skipIf(!binary || process.platform !== "linux")("owner CLI with a real 
     let broker: PathBHarness | undefined, inspector: Awaited<ReturnType<typeof openNatsConnection>> | undefined;
     const owner = main(root, sessionId);
     try {
-      broker = await createPathBHarness({ binary: binary!, tls: {}, org: "tristar" });
+      broker = await createPathBHarness({ binary: binary!, tls: {}, org: "example-org" });
       for (const [name, value] of Object.entries(broker.adminEnv(broker.users.bootstrap))) vi.stubEnv(name, value);
       expect(await runTransportAdmin(["provision", "--ca-file", broker.tls!.caFile, "--machines", PATH_B_MACHINES.join(",")])).toBe(0);
       for (const [name, value] of Object.entries(PATH_B_POLICY_ENV)) vi.stubEnv(name, value);
@@ -560,7 +560,7 @@ describe.skipIf(!binary || process.platform !== "linux")("owner CLI with a real 
       const brokerPresence = beforeP.get(pkey)!, brokerLease = beforeL.get(hkey)!;
       expect(brokerPresence).toBeDefined(); expect(brokerLease).toBeDefined();
       const args = ["--session", id, "--creds", broker.users.machineA.credsPath, "--ca", broker.tls!.caFile,
-        "--servers", `tls://localhost:${new URL(broker.serverUrl).port}`, "--machine", MACHINE, "--org", "tristar",
+        "--servers", `tls://localhost:${new URL(broker.serverUrl).port}`, "--machine", MACHINE, "--org", "example-org",
         "--path-b-machines", PATH_B_MACHINES.join(","), "--timeout-ms", "5000", "--no-mesh"];
       const consumerCounts = async () => ({
         presence: (await inspector!.manager.streams.info(`KV_${PRESENCE_BUCKET}`)).state.consumer_count,

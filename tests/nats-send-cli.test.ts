@@ -146,7 +146,7 @@ describe("pi-fabric nats send input", () => {
 
 beforeAll(async () => {
   if (!binary) return;
-  broker = await createPathBHarness({ binary, tls: {}, org: "tristar" });
+  broker = await createPathBHarness({ binary, tls: {}, org: "example-org" });
   await provision(broker);
 }, 30_000);
 
@@ -240,7 +240,7 @@ brokerSuite("pi-fabric nats send over a real authenticated broker", () => {
             "--to", senderId, "--kind", "followUp", "--text", "unrelated sender message",
             "--creds", fixture.users.machineA.credsPath, "--ca", fixture.tls!.caFile,
             "--servers", `tls://localhost:${port}`, "--machine", "machine-a",
-            "--org", "tristar", "--path-b-machines", "machine-a,machine-b",
+            "--org", "example-org", "--path-b-machines", "machine-a,machine-b",
             "--name", `unrelated ${sessionId}`, "--idempotency-key", `unrelated-${sessionId}`, "--timeout-ms", "5000",
           ], unrelatedEnv);
           expect(unrelated.signal).toBeNull();
@@ -267,7 +267,7 @@ brokerSuite("pi-fabric nats send over a real authenticated broker", () => {
         "--to", rootId, "--kind", kind, ...textArgs,
         "--creds", fixture.users.machineA.credsPath, "--ca", fixture.tls!.caFile,
         "--servers", `tls://localhost:${port}`, "--machine", "machine-a",
-        "--org", "tristar", "--path-b-machines", "machine-a,machine-b",
+        "--org", "example-org", "--path-b-machines", "machine-a,machine-b",
         "--name", cliName, "--idempotency-key", `nats-send-${kind}-${sessionId}`, "--timeout-ms", "15000",
         ...(awaitReplySeconds === undefined ? [] : ["--await-reply-seconds", String(awaitReplySeconds)]),
       ];

@@ -477,7 +477,7 @@ chart (nats-io/k8s) and NACK (nats-io/nack), same config shape and creds split. 
   `NATS — account identity key (org smarty-pants)`, `NATS — agent signing key (org smarty-pants)`,
   `NATS — principal signing key (org smarty-pants)`, `NATS — maintainer signing key (org smarty-pants)`,
   `NATS — break-glass signing key (org smarty-pants)` (10.1),
-  `NATS — principal user paul-m5 (org smarty-pants)`. Later, vault Playful Development: the same five account items
+  the principal's NATS user. Later, a second vault: the same five account items
   for `org playful`. Profiles (Ryzen 1 only): `nats-mint-smarty-pants`, `nats-maint-smarty-pants`, `nats-admin`,
   `nats-breakglass-smarty-pants` (no cache).
 - **Security pass `nats-auth-7504-security`**, by a reviewer who is not the designer or the challenger, before any

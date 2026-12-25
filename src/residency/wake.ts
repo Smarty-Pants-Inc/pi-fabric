@@ -6,7 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { MeshEvent, MeshStore } from "../mesh/store.js";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import { residencyLaunchEnvironment } from "./launch-environment.js";
-import { MeshArchive, MESH_ARCHIVE_CONFIG } from "../mesh/archive.js";
+import { ensureDefaultMeshArchive, MeshArchive } from "../mesh/archive.js";
 import { lockFile } from "./file-lock.js";
 import type { ResidentHostConfig, ResidentHostOwner } from "./protocol.js";
 import type { FabricActorInfo } from "../actors/types.js";
@@ -17,17 +17,7 @@ export { readWakeJson, residentOwnerLive, residentOwnerSleeping, ResidentWakeCon
 
 /** Sleep needs archive retention even on a mesh that previously used only a bounded live log. */
 export async function ensureResidentWakeArchive(mesh: Pick<MeshStore, "root" | "exclusive">): Promise<void> {
-  await mesh.exclusive(() => {
-    const existing = MeshArchive.fromRoot(mesh.root);
-    if (existing) {
-      if (!fs.statSync(existing.dir).isDirectory()) throw new Error("Resident wake archive is unavailable");
-      return; // Never replace an operator-selected archive.
-    }
-    const dir = path.join(mesh.root, "wake-archive");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Resident wake archive is not a directory");
-    writeJsonAtomic(path.join(mesh.root, MESH_ARCHIVE_CONFIG), { version: 1, dir }, { durable: true });
-  });
+  await mesh.exclusive(() => { ensureDefaultMeshArchive(mesh.root); });
 }
 
 /** Routing metadata, not a second inbox: deliveries remain in the mesh archive. */

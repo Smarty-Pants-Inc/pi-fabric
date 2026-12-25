@@ -416,9 +416,13 @@ existing best-effort cancellation, never a lookup replay. Only an authenticated 
 
 The live `events.jsonl` already compacts after a publish takes it past 64 MiB, retaining up to
 16 MiB of complete recent lines and incrementing `generation`. This is not an age-based sweep:
-without a new publish an oversized legacy file remains unchanged. Stores with `event-archive.json`
-also keep append-only per-topic/day archives; those have no total size or retention bound here.
-Slow bridges can reconcile removed live events only when that archive is enabled. A proposed
+without a new publish an oversized legacy file remains unchanged. Before compacting the live log,
+the store makes sure every event it would remove is in the mesh archive. If no `event-archive.json`
+is set, it enables the default `wake-archive` directory inside the mesh root and archives the live
+log first. If the archive cannot be checked to cover every removed event, the rewrite is skipped
+and the live log stays whole. Stores with `event-archive.json` also keep append-only per-topic/day
+archives; those have no total size or retention bound here. Slow bridges can reconcile removed
+live events only when that archive is enabled. A proposed
 future archive bound (not implemented) is a minimum acknowledged sequence across registered bridge
 cursors, plus an outage/retention safety margin: delete only sealed segments entirely below that
 floor, and never reset event sequences or log generations. Age/size deletion alone would break

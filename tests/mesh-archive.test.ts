@@ -35,6 +35,19 @@ const setup = (options: { archive?: boolean; maxEventLogBytes?: number; retained
 };
 const today = () => new Date().toISOString().slice(0, 10).replaceAll("-", "/");
 const seal = (dir: string, day: string) => JSON.parse(fs.readFileSync(path.join(dir, day, "SEAL.json"), "utf8"));
+const archiveTopicLines = (dir: string): string[] => {
+  if (!fs.existsSync(dir)) return [];
+  const found: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".jsonl")) found.push(...fs.readFileSync(full, "utf8").split("\n").filter(Boolean));
+    }
+  };
+  walk(dir);
+  return found;
+};
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -224,6 +237,52 @@ describe("mesh event archive", () => {
     expect(lines(file(today(), "ops.owner"))).toHaveLength(6);
     expect(store.read({ after: 0, topic: longTopic("bc") }).map((event) => event.text)).toEqual(["long"]);
     expect(store.read({ after: 0, topic: "ops.owner" }).map((event) => event.sequence)).toEqual([2, 3, 4, 5, 6, 7]);
+  });
+
+  it("keeps every event dropped by live compaction byte-for-byte in the archive, including control topics", async () => {
+    const { store, root, dir, live } = setup({ maxEventLogBytes: 5_000, retainedEventLogBytes: 600 });
+    const topics = ["fabric.control.command", "fabric.control.ack", "ops.owner"];
+    const seen = new Map<number, string>();
+    const published: MeshEvent[] = [];
+    for (let index = 0; index < 12; index++) {
+      published.push(await store.publish({ topic: topics[index < 2 ? index : 2]!, from, text: `event ${index} ${"x".repeat(900)}` }));
+      for (const line of live()) seen.set((JSON.parse(line) as MeshEvent).sequence, line);
+    }
+    const liveSequences = new Set(live().map((line) => (JSON.parse(line) as MeshEvent).sequence));
+    const dropped = [...seen.keys()].filter((sequence) => !liveSequences.has(sequence)).sort((left, right) => left - right);
+    expect(dropped).toContain(1);
+    expect(dropped).toContain(2);
+    expect(dropped.length).toBeGreaterThanOrEqual(2);
+    expect(MeshArchive.fromRoot(root)).toBeDefined();
+    const archived = archiveTopicLines(dir);
+    for (const sequence of dropped) {
+      expect(archived.filter((line) => line === seen.get(sequence))).toHaveLength(1);
+      const parsed = JSON.parse(seen.get(sequence)!) as MeshEvent;
+      expect(JSON.parse(archived.find((line) => line === seen.get(sequence))!)).toMatchObject({ sequence: parsed.sequence, id: parsed.id });
+    }
+    expect(store.read({ after: 0, limit: 100 }).map((event) => event.sequence)).toEqual(published.map((event) => event.sequence));
+  });
+
+  // RED (FSR5-28): event-archive.json is optional. MeshArchive.fromRoot returns undefined
+  // without it, and #compactEventLog still rewrites events.jsonl to its retained tail.
+  it("RED: live compaction without event-archive.json drops events that are not in any archive", async () => {
+    const { store, root, dir, live } = setup({ archive: false, maxEventLogBytes: 5_000, retainedEventLogBytes: 600 });
+    expect(MeshArchive.fromRoot(root)).toBeUndefined();
+    const topics = ["fabric.control.command", "fabric.control.ack", "ops.owner"];
+    const seen = new Map<number, string>();
+    const published: MeshEvent[] = [];
+    for (let index = 0; index < 12; index++) {
+      published.push(await store.publish({ topic: topics[index < 2 ? index : 2]!, from, text: `event ${index} ${"x".repeat(900)}` }));
+      for (const line of live()) seen.set((JSON.parse(line) as MeshEvent).sequence, line);
+    }
+    const liveSequences = new Set(live().map((line) => (JSON.parse(line) as MeshEvent).sequence));
+    const dropped = [...seen.keys()].filter((sequence) => !liveSequences.has(sequence)).sort((left, right) => left - right);
+    expect(dropped.length).toBeGreaterThanOrEqual(2);
+    const archive = MeshArchive.fromRoot(root);
+    expect(archive).toBeDefined();
+    const archived = archiveTopicLines(archive?.dir ?? dir);
+    const missing = dropped.filter((sequence) => !archived.includes(seen.get(sequence)!));
+    expect(missing).toEqual([]);
   });
 
   it("finishes a short write before the event counts as archived (review F1)", async () => {

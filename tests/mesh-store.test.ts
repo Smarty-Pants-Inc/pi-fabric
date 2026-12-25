@@ -1143,7 +1143,8 @@ describe("MeshStore", () => {
     await store.publish({ topic: "t", from: identity, text: "first" });
     expect(store.oldestSequence()).toBe(1);
     for (let index = 0; index < 30; index++) await store.publish({ topic: "t", from: identity, text: `event-${index}` });
-    expect(store.oldestSequence()).toBe(store.read({ after: 0, limit: 100 })[0]!.sequence);
+    const liveFirst = JSON.parse(fs.readFileSync(path.join(meshRoot, "events.jsonl"), "utf8").split("\n")[0]!) as { sequence: number };
+    expect(store.oldestSequence()).toBe(liveFirst.sequence);
     expect(store.oldestSequence()).toBeGreaterThan(1);                     // rotated
   });
 

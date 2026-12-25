@@ -264,13 +264,19 @@ describe("durable mesh dedupe receipt retention", () => {
         const append = fs.appendFileSync.bind(fs);
         let notify!: () => void;
         const appended = new Promise<void>(resolve => { notify = resolve; });
+        let replacementIntent: { eventId: string; reservedSequence: number } | undefined;
         vi.spyOn(fs, "appendFileSync").mockImplementation((file, data, options) => {
           append(file, data, options);
-          if (file === path.join(store.root, "events.jsonl")) notify();
+          if (file === path.join(store.root, "events.jsonl")) {
+            // The archive-coupled path clears its intent under the same lock hold as the append,
+            // before this await resumes; capture the live intent at the append boundary.
+            replacementIntent = JSON.parse(fs.readFileSync(receipt(store, "slow-finalizer", ".pending.json"), "utf8"));
+            notify();
+          }
         });
         replacement = store.publish(packet("slow-finalizer"));
         await appended;
-        const intent = JSON.parse(fs.readFileSync(receipt(store, "slow-finalizer", ".pending.json"), "utf8"));
+        const intent = replacementIntent!;
         expect(intent.eventId).not.toBe(original.id);
         expect(intent.reservedSequence).toBeGreaterThan(original.sequence);
       }

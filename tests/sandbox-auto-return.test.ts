@@ -198,7 +198,7 @@ describe("sandbox child auto-return", () => {
 describeRealNats("sandbox auto-return over a real authenticated NATS broker", () => {
   it("receives the bound task and returns its result through real NATS control", async () => {
     if (!natsBinary) throw new Error("NATS fixture is unavailable");
-    const fixture = await createPathBHarness({ binary: natsBinary, tls: {}, org: "tristar" });
+    const fixture = await createPathBHarness({ binary: natsBinary, tls: {}, org: "example-org" });
     let parentTransport: FabricTransport | undefined;
     let childTransport: FabricTransport | undefined;
     let parentDirectory: ParticipantDirectory | undefined;

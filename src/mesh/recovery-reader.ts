@@ -84,11 +84,22 @@ interface Source {
   // Only the oldest-live probe has a bounded window. Data streams have no archive line cap.
   limit?: number;
 }
+interface FileGuard { dev: number; ino: number; mtimeMs: number; size?: number }
+interface DayGuard {
+  directory: FileGuard | null;
+  seal: FileGuard | null;
+  aborted: FileGuard | null;
+  sources: string[];
+}
 interface Day {
   streams: Source[];
   heap: Source[];
   pending?: Source | undefined;
   aborted?: Record<string, string> | undefined;
+  directory: string;
+  guard: DayGuard;
+  headless: Source[];
+  headlessCursor: number;
 }
 interface Stage {
   after: number;
@@ -115,6 +126,7 @@ const SEAL_HINT_PARSE_MAX_BYTES = 1024 * 1024;
 /** One call's work clock. Resolved helper promises do not reset the active-work quantum. */
 class Work {
   readonly used = new Set<Source>();
+  readonly validated = new Map<Source, fs.Stats | undefined>();
   readonly cost: RecoveryReadCost = {
     events: 0, eventBytes: 0, maxSliceMs: 0,
     archiveReadBytes: 0, archiveReadCalls: 0, archiveParseAttempts: 0,
@@ -210,17 +222,40 @@ export class RecoveryReader {
         return { ids: [], through: after, done: true, cost: work.cost };
       }
       if (this.#slot?.through !== after || this.#slot.stage.horizon > horizon) this.#slot = undefined;
-      if (!this.#slot) this.#slot = { through: after, stage: await work.wait(() => this.#openStage(after, horizon, work)) };
-      else {
+      if (this.#slot) {
         // Cached heads and unread chunks are accelerators, not authority after replacement.
+        // An unchanged day costs one O(1) seal+directory guard per page; per-use checks below
+        // validate each consumed source once. A changed guard proves the previously admitted
+        // sources still meet their identity/size floors (failing closed on replacement,
+        // removal or truncation) before fresh discovery picks up legitimate appends/additions.
         const stage = this.#slot.stage;
-        for (const source of stage.day?.streams ?? (stage.live ? [stage.live] : [])) {
-          await work.wait(() => this.#validate(source, work));
-          // Sources missing at discovery may have no identity/native stat to yield on.
-          const pause = work.checkpoint(1);
-          if (pause) await work.wait(() => pause);
+        if (stage.day) {
+          const day = stage.day;
+          const guard = await work.wait(() => this.#captureDayGuard(day.directory, work));
+          if (!this.#sameDayGuard(day.guard, guard)) {
+            // A directory mtime changes for advisory metadata (digest sidecars) too. Only a
+            // changed source entry set, seal, or abort map invalidates the cached day.
+            const sources = await work.wait(() => this.#sourceNames(day.directory, work));
+            if (this.#sameSourceNames(day.guard.sources, sources) &&
+                this.#sameFileGuard(day.guard.seal, guard.seal) &&
+                this.#sameFileGuard(day.guard.aborted, guard.aborted)) {
+              day.guard = { ...guard, sources };
+            } else {
+              for (const source of day.streams) {
+                await work.wait(() => this.#validate(source, work));
+                const pause = work.checkpoint(1);
+                if (pause) await work.wait(() => pause);
+              }
+              this.#slot = undefined;
+            }
+          }
+        } else if (stage.live) {
+          // The live source's per-page identity/generation check is unchanged.
+          const live = stage.live;
+          await work.wait(() => this.#validate(live, work));
         }
       }
+      if (!this.#slot) this.#slot = { through: after, stage: await work.wait(() => this.#openStage(after, horizon, work)) };
       const ids: string[] = [];
       let through = after;
       while (work.cost.events < PAGE_POSITIONS) {
@@ -240,8 +275,15 @@ export class RecoveryReader {
           this.#slot.stage = await work.wait(() => this.#openStage(stage.horizon, horizon, work));
         }
       }
-      // Include just-finished days and all sources whose cached heads/EOF were used this call.
-      for (const source of work.used) await work.wait(() => this.#validate(source, work));
+      // Every archive source consumed this call was validated before its cached head/chunk/EOF
+      // use. The oldest-live probe and live log still get a fresh identity/generation check
+      // before publishing a page: a compaction after their read must not certify coverage.
+      work.check();
+      for (const source of [...work.used]) {
+        if (source.kind === "probe" || source.kind === "live") {
+          await work.wait(() => this.#validate(source, work));
+        }
+      }
       work.check();
       for (const source of work.used) {
         if (source.kind === "live" && source.identity && source.generation !== undefined) {
@@ -346,9 +388,53 @@ export class RecoveryReader {
     if (stat.size < Math.max(source.requiredEnd, source.stopped ? 0 : Math.max(source.physical, source.observedEnd))) throw changed();
   }
 
+  async #guardStat(file: string, work: Work): Promise<fs.Stats | undefined> {
+    try {
+      return await work.io(() => {
+        work.cost.sourceValidationCalls++;
+        return fs.promises.stat(file);
+      });
+    } catch (error) {
+      work.check();
+      if (codeOf(error) === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  #fileGuard(stat: fs.Stats | undefined, withSize: boolean): FileGuard | null {
+    return stat ? { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ...(withSize ? { size: stat.size } : {}) } : null;
+  }
+
+  async #captureDayGuard(directory: string, work: Work): Promise<DayGuard> {
+    const directoryStat = await work.wait(() => this.#guardStat(directory, work));
+    const sealStat = await work.wait(() => this.#guardStat(path.join(directory, "SEAL.json"), work));
+    const abortedStat = await work.wait(() => this.#guardStat(path.join(directory, "ABORTED.json"), work));
+    return { directory: this.#fileGuard(directoryStat, false), seal: this.#fileGuard(sealStat, true),
+      aborted: this.#fileGuard(abortedStat, true), sources: [] };
+  }
+
+  #sameFileGuard(left: FileGuard | null, right: FileGuard | null): boolean {
+    return left === right || (left !== null && right !== null && left.dev === right.dev &&
+      left.ino === right.ino && left.mtimeMs === right.mtimeMs && left.size === right.size);
+  }
+
+  #sameDayGuard(left: DayGuard, right: DayGuard): boolean {
+    return this.#sameFileGuard(left.directory, right.directory) &&
+      this.#sameFileGuard(left.seal, right.seal) && this.#sameFileGuard(left.aborted, right.aborted);
+  }
+
+  #sameSourceNames(left: string[], right: string[]): boolean {
+    return left.length === right.length && left.every((name, index) => name === right[index]);
+  }
+
+  async #sourceNames(directory: string, work: Work): Promise<string[]> {
+    const names = await work.wait(() => this.#names(directory, work));
+    return names.filter(name => name.endsWith(".jsonl")).sort();
+  }
+
   async #validate(source: Source, work: Work): Promise<fs.Stats | undefined> {
     work.check();
-    if (!source.identity) return;
+    if (!source.identity) { work.validated.set(source, undefined); return; }
     work.used.add(source);
     const stat = await work.io(() => {
       work.cost.sourceValidationCalls++;
@@ -356,7 +442,17 @@ export class RecoveryReader {
     });
     this.#assertStat(source, stat);
     if (source.generation !== undefined && this.#generation(work) !== source.generation) throw changed();
+    work.validated.set(source, stat);
     return stat;
+  }
+
+  async #validateOnce(source: Source, work: Work): Promise<fs.Stats | undefined> {
+    work.check();
+    if (work.validated.has(source)) {
+      const cached = work.validated.get(source);
+      if (cached !== undefined || !source.identity) return cached;
+    }
+    return this.#validate(source, work);
   }
 
   async #refill(source: Source, work: Work): Promise<boolean> {
@@ -396,10 +492,11 @@ export class RecoveryReader {
       }
       let end = Math.min(stat.size, source.limit ?? Infinity);
       if (source.physical >= end) {
-        const current = await work.wait(() => this.#validate(source, work));
-        end = Math.min(current!.size, source.limit ?? Infinity);
+        const current = await work.wait(() => this.#validateOnce(source, work));
+        const currentSize = current?.size ?? stat.size;
+        end = Math.min(Math.max(stat.size, currentSize), source.limit ?? Infinity);
         if (source.physical >= end) return false;
-        source.observedEnd = Math.max(source.observedEnd, current!.size);
+        source.observedEnd = Math.max(source.observedEnd, currentSize);
       }
       const bytes = Buffer.allocUnsafe(Math.min(source.quantum, end - source.physical));
       const result = await work.io(() => {
@@ -608,6 +705,7 @@ export class RecoveryReader {
   async #enterDay(stage: Stage, work: Work): Promise<Day | undefined> {
     while (stage.nextDay < stage.days.length) {
       const directory = path.join(stage.archive!, stage.days[stage.nextDay++]!);
+      const guard = await work.wait(() => this.#captureDayGuard(directory, work));
       const aborted = await work.wait(() => this.#readJson<Record<string, string>>(path.join(directory, "ABORTED.json"), work));
       const seal = await work.wait(() => this.#readJson<{ files?: Record<string, { lastSequence: number }> | null }>(
         path.join(directory, "SEAL.json"), work, SEAL_HINT_PARSE_MAX_BYTES));
@@ -625,19 +723,22 @@ export class RecoveryReader {
         if (maximum <= stage.after) continue;
       }
       const names: string[] = [];
-      for (const name of await work.wait(() => this.#names(directory, work))) {
+      const discovered = await work.wait(() => this.#names(directory, work));
+      for (const name of discovered) {
         const sealedFile = seal?.files?.[name];
         if (name.endsWith(".jsonl") && !(sealedFile && sealedFile.lastSequence <= stage.after)) names.push(name);
         const pause = work.checkpoint(1);
         if (pause) await work.wait(() => pause);
       }
+      guard.sources = discovered.filter(name => name.endsWith(".jsonl")).sort();
       const quantum = Math.max(16 * 1024, Math.min(CHUNK_MAX, Math.floor(8 * 1024 * 1024 / Math.max(1, names.length))));
-      const day: Day = { streams: [], heap: [], aborted };
+      const day: Day = { streams: [], heap: [], aborted, directory, guard, headless: [], headlessCursor: 0 };
       for (const [order, name] of names.entries()) {
         const source = this.#source(path.join(directory, name), "archive", quantum, order);
         day.streams.push(source);
         source.head = await work.wait(() => this.#head(source, stage, work, aborted));
         if (source.head) this.#push(day.heap, source);
+        else day.headless.push(source);
       }
       return day;
     }
@@ -663,6 +764,10 @@ export class RecoveryReader {
         const day = stage.day;
         if (day.pending) {
           const source = day.pending;
+          // About to consume a cached unread chunk/EOF of this source: validate it once per page.
+          if (!work.validated.has(source)) {
+            return this.#resumeNext(this.#validateOnce(source, work), () => undefined, stage, work);
+          }
           const pending = this.#head(source, stage, work, day.aborted);
           if (pending instanceof Promise) return this.#resumeNext(pending, value => {
             source.head = value;
@@ -673,7 +778,23 @@ export class RecoveryReader {
           if (source.head) this.#push(day.heap, source);
           day.pending = undefined;
         }
-        if (!day.heap.length) { stage.day = undefined; continue; }
+        if (!day.heap.length) {
+          // One checkpointed linear exhaustion pass over sources admitted without a head
+          // (empty, all-aborted or behind the cursor) before the day is certified complete.
+          while (day.headlessCursor < day.headless.length &&
+            work.validated.has(day.headless[day.headlessCursor]!)) day.headlessCursor++;
+          if (day.headlessCursor < day.headless.length) {
+            const headless = day.headless[day.headlessCursor]!;
+            day.headlessCursor++;
+            return this.#resumeNext(this.#validateOnce(headless, work), () => undefined, stage, work);
+          }
+          stage.day = undefined; continue;
+        }
+        const nextSource = day.heap[0]!;
+        // About to consume a cached head: validate its current path/inode/generation first.
+        if (!work.validated.has(nextSource)) {
+          return this.#resumeNext(this.#validateOnce(nextSource, work), () => undefined, stage, work);
+        }
         const source = this.#pop(day.heap);
         head = source.head!;
         source.head = undefined;

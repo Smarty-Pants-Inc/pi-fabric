@@ -17,13 +17,13 @@ In the org's own pane (the same exact `org`/`org-agent` role signal used by `aut
 
 Other sessions keep the existing exceptions: org-labeled incoming replies (`org` or `org-agent`, optionally `@revision`) and explicitly principal-addressed carriers (`to="principal"` in the envelope or `details.to`/`details.data.to`) retain their full native rendering. These labels affect display only, never authority or routing. An originating `principal` receipt is not a destination and does not exempt ordinary chatter. If a burst mixes a principal-facing reply with chatter, the whole carrier remains full so the reply cannot be clipped. If such an inbox burst also carried an already-delivered shadow, the carrier is rendered in the same full native style with only the remaining rows; the shadow stays hidden until expanded. Principal user messages and the local assistant's replies remain native/full. No adjacent delivery entries are merged or rescheduled.
 
-`tests/incoming-messages.test.ts` includes a native `CustomMessageComponent` before/after snapshot: a two-sender follow-up burst becomes one line and expands back to the exact original rendering. Tests also assert byte-identical model context. This is renderer evidence, not Paul's live m5 Herdr acceptance screenshot.
+`tests/incoming-messages.test.ts` includes a native `CustomMessageComponent` before/after snapshot: a two-sender follow-up burst becomes one line and expands back to the exact original rendering. Tests also assert byte-identical model context. This is renderer evidence, not the product owner's live m5 Herdr acceptance screenshot.
 
 This is a display projection only. No input/context/message replacement handlers are registered. User content, incoming carriers, assistant replies, model thinking level, active tools, and LLM-facing bytes are untouched. Thinking visibility stays native (Ctrl+T) because installed Pi has no public thinking-display setter.
 
 ## Feed parity and the installed Pi limitation
 
-The reference is Paul's validated `feed-ref.mjs`, which uses Pi TUI components. Its principal block is **plain Text**, not Markdown: a bold yellow `YOU · <time>` label, paddingX=1/paddingY=0, background `\x1b[48;5;237m…\x1b[49m`, and one unshaded blank line above and below. Assistant text is Markdown.
+The reference is the product owner's validated `feed-ref.mjs`, which uses Pi TUI components. Its principal block is **plain Text**, not Markdown: a bold yellow `YOU · <time>` label, paddingX=1/paddingY=0, background `\x1b[48;5;237m…\x1b[49m`, and one unshaded blank line above and below. Assistant text is Markdown.
 
 The newest installed runtime on the lane is `623f57905b902feafdaeb6b5aeed9812fafcf453`. Its complete `docs/extensions.md`, `docs/tui.md`, declarations and native components were inspected:
 
@@ -33,7 +33,7 @@ The newest installed runtime on the lane is `623f57905b902feafdaeb6b5aeed9812faf
 - `ctx.ui.getToolsExpanded/setToolsExpanded` are public and supported in TUI.
 - There is no user-component renderer or thinking-display get/set pair. `setHiddenThinkingLabel` only changes a label; `setThinkingLevel` changes model behavior, so neither is a substitute.
 
-**Therefore exact YOU styling is not implemented in this extension release.** No prompt rewrites, ANSI injection through Markdown, global theme replacement, prototype mutation, duplicate transcript or second TUI are used. Full feed parity needs the small fork hook below and Paul's validation in the real org pane.
+**Therefore exact YOU styling is not implemented in this extension release.** No prompt rewrites, ANSI injection through Markdown, global theme replacement, prototype mutation, duplicate transcript or second TUI are used. Full feed parity needs the small fork hook below and the product owner's validation in the real org pane.
 
 | Feed feature | Principal view on installed Pi | Native Pi |
 | --- | --- | --- |

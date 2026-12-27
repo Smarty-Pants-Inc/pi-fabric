@@ -35,9 +35,9 @@ const BRIDGE = "ryzen1-bridge";
 const NOW = 1_800_000_000_000;
 
 const ORG_JSON = {
-  productOwner: { name: "Paul" },
+  productOwner: { name: "Sam" },
   principals: [
-    { name: "Paul", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "org (Paul)", fabricSession: PAUL_SEAT.slice(8) } },
+    { name: "Sam", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "org (Sam)", fabricSession: PAUL_SEAT.slice(8) } },
     { name: "Kate", orgInstance: { herdrAgent: "org-kate", herdrWorkspaceLabel: "org (Kate)", fabricSession: KATE_SEAT.slice(8) } },
   ],
   keeper: { pins: [{ name: "org-kate", session: KATE_ROTATION.slice(8) }, { name: "someone-else", session: STRANGER.slice(8) }] },
@@ -47,7 +47,7 @@ const PINS = readBridgeNatsSeatPins(ORG_JSON);
 const ALLOW = {
   file: [
     { kind: "root", id: LEAD, send: ["followUp", "steer"], receive: ["followUp", "steer"], principals: ["herdr:paul"] },
-    { kind: "root", id: PAUL_SEAT, principal: "Paul", send: ["followUp"], receive: ["followUp", "cancel"] },
+    { kind: "root", id: PAUL_SEAT, principal: "Sam", send: ["followUp"], receive: ["followUp", "cancel"] },
     { kind: "actor", rootId: LEAD, name: "supervisor", send: ["steer", "followUp"], receive: [] },
   ],
   nats: [
@@ -122,13 +122,13 @@ describe("parseBridgeNatsAllowSection", () => {
     ["a machine pin in the file list", { file: [{ kind: "root", id: LEAD, machine: "x" }] }, "allow.file[0].machine"],
     ["a machine pin on the bridge machine", { nats: [{ kind: "root", id: MOVED, machine: BRIDGE }] }, "allow.nats[0].machine"],
     ["a seat that may receive steer", { nats: [{ kind: "root", id: KATE_SEAT, principal: "Kate", machine: "kate-v2", receive: ["followUp", "steer"] }] }, "allow.nats[0].receive"],
-    ["a file seat that may receive ask", { file: [{ kind: "root", id: PAUL_SEAT, principal: "Paul", receive: ["ask"] }] }, "allow.file[0].receive"],
+    ["a file seat that may receive ask", { file: [{ kind: "root", id: PAUL_SEAT, principal: "Sam", receive: ["ask"] }] }, "allow.file[0].receive"],
     ["a moved lead that may receive stop", { nats: [{ kind: "root", id: MOVED, machine: "lead-v2", receive: ["followUp", "stop"] }] }, "allow.nats[0].receive"],
     ["a file root that may receive setModel", { file: [{ kind: "root", id: LEAD, receive: ["setModel"] }] }, "allow.file[0].receive"],
     ["a file actor that may receive setThinking", { file: [{ kind: "actor", rootId: LEAD, name: "s", receive: ["setThinking"] }] }, "allow.file[0].receive"],
     ["a NATS actor that may receive anything", { nats: [{ kind: "actor", rootId: MOVED, name: "r", machine: "lead-v2", receive: ["followUp"] }] }, "allow.nats[0].receive"],
     ["topics on an actor", { file: [{ kind: "actor", rootId: LEAD, name: "s", receiveTopics: ["ops.owner"] }] }, "allow.file[0].receiveTopics"],
-    ["a principal on an actor", { file: [{ kind: "actor", rootId: LEAD, name: "s", principal: "Paul" }] }, "allow.file[0]"],
+    ["a principal on an actor", { file: [{ kind: "actor", rootId: LEAD, name: "s", principal: "Sam" }] }, "allow.file[0]"],
     ["an unknown operation", { file: [{ kind: "root", id: LEAD, send: ["tell"] }] }, "allow.file[0].send"],
     ["a repeated operation", { file: [{ kind: "root", id: LEAD, send: ["followUp", "followUp"] }] }, "allow.file[0].send"],
     ["a bad topic pattern", { nats: [{ kind: "root", id: MOVED, machine: "lead-v2", receiveTopics: ["fleet.*.x"] }] }, "allow.nats[0].receiveTopics"],
@@ -286,7 +286,7 @@ describe("BridgeNatsIdentity: senders and targets come only from presence", () =
 
   it("never lets an actor record resolve to a session id (a root's, a seat's, a rotation's)", () => {
     const gate = createBridgeNatsIdentityGate(parseBridgeNatsAllowSection({
-      file: [{ kind: "root", id: PAUL_SEAT, principal: "Paul" }, { kind: "root", id: LEAD },
+      file: [{ kind: "root", id: PAUL_SEAT, principal: "Sam" }, { kind: "root", id: LEAD },
         { kind: "actor", rootId: LEAD, name: "worker", receive: ["followUp", "steer"] }],
       nats: [{ kind: "root", id: MOVED, machine: "lead-v2" },
         { kind: "actor", rootId: MOVED, name: "worker", machine: "lead-v2", send: ["followUp"], receive: [] }],
@@ -366,7 +366,7 @@ describe("BridgeNatsIdentity.allow", () => {
   it("applies the destination class table from the entry alone", () => {
     const gate = createBridgeNatsIdentityGate(parseBridgeNatsAllowSection({
       file: [{ kind: "root", id: LEAD, send: ["followUp", "steer", "ask", "cancel", "stop", "setModel", "setThinking"] },
-        { kind: "root", id: PAUL_SEAT, principal: "Paul", receive: ["followUp", "cancel"] }],
+        { kind: "root", id: PAUL_SEAT, principal: "Sam", receive: ["followUp", "cancel"] }],
       nats: [{ kind: "root", id: MOVED, machine: "lead-v2", send: ["followUp", "ask"], receive: ["followUp", "steer", "ask", "cancel"] },
         { kind: "actor", rootId: MOVED, name: "review", machine: "lead-v2" }],
     }, { link: LINK, natsMachine: BRIDGE }), { pins: PINS, clock: () => NOW });

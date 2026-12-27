@@ -92,7 +92,7 @@ it is not a complete syscall audit. Logs are lane-local and not tamper-evident:
 commands/escapes can edit their own lane, and the same Unix user owns the host.
 Audit opens pin `.pi` and reject symlinks, hard links and non-regular files.
 
-## Paul's one-glance write policy
+## The product owner's one-glance write policy
 
 [`config/landlock-roles.json`](../config/landlock-roles.json) is the **only write-grant
 list** (root-only mode/disable/escape authority is separate host policy). `default` entries apply to every role; `roles` appends reviewed additions

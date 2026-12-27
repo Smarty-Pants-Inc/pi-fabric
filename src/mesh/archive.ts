@@ -9,7 +9,7 @@ import type { IndexDirectoryBarrier } from "./receipt-namespace.js";
 import type { MarkFencePhase } from "./sqlite-holds.js";
 
 /**
- * The durable fleet log (smarty-dev#754, Paul's decision 2): every event of a mesh root as plain
+ * The durable fleet log (smarty-dev#754, the product owner's decision 2): every event of a mesh root as plain
  * append-only files, one per topic and UTC day, in the node's file tree (smarty-dev#1120):
  *
  *   <dir>/MESH.json                      the mesh root this archive belongs to

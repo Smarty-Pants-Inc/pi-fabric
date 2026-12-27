@@ -22,13 +22,13 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-/** A fictional org.json whose seats pin Paul's and Kate's fictional sessions (never a real org.json). */
+/** A fictional org.json whose seats pin the product owner's and another principal's fictional sessions (never a real org.json). */
 const orgJsonFixture = (dir: string, seats: { paul: string; kate: string } = { paul: PAUL, kate: KATE }): string => {
   const file = path.join(dir, "org.json");
   fs.writeFileSync(file, JSON.stringify({
-    productOwner: { name: "Paul" },
+    productOwner: { name: "Sam" },
     principals: [
-      { name: "Paul", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "Org", fabricSession: seats.paul.slice(8) } },
+      { name: "Sam", orgInstance: { herdrAgent: "org", herdrWorkspaceLabel: "Org", fabricSession: seats.paul.slice(8) } },
       { name: "Kate", orgInstance: { herdrAgent: "org-kate", herdrWorkspaceLabel: "Kate", fabricSession: seats.kate.slice(8) } },
     ],
   }), { mode: 0o600 });
@@ -59,7 +59,7 @@ const setup = async () => {
       custodyStream: "FABRIC_CUSTODY", livenessStream: "FABRIC_LIVENESS", pathBMachines: ["ryzen1-bridge", "sandbox1"],
       operatorMachine: "fabric-ops" },
     allow: {
-      file: [{ kind: "root", id: PAUL, principal: "Paul", receive: ["followUp", "cancel"] }],
+      file: [{ kind: "root", id: PAUL, principal: "Sam", receive: ["followUp", "cancel"] }],
       nats: [{ kind: "root", id: KATE, principal: "Kate", machine: "sandbox1", receive: ["followUp", "cancel"] }],
     },
   }), { mode: 0o600 });
@@ -317,7 +317,7 @@ describe("nats-link CLI", () => {
     const dry = await run(["dry-run", "--config", config], { starter, readRoots: async () => [kate] });
     expect(dry.code).toBe(0);
     expect(dry.json()).toMatchObject({ v: 1, link: "v2", natsMachine: "ryzen1-bridge", live: 2, refused: 0, rows: [
-      { side: "file", key: PAUL, status: "live", id: PAUL, mirrorTo: "nats", principal: "Paul" },
+      { side: "file", key: PAUL, status: "live", id: PAUL, mirrorTo: "nats", principal: "Sam" },
       { side: "nats", key: KATE, status: "live", id: KATE, machine: "sandbox1", mirrorTo: "file", principal: "Kate" },
     ] });
     expect([starts, fs.existsSync(stateDir)]).toEqual([0, false]);

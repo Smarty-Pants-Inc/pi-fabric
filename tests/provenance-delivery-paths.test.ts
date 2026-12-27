@@ -29,22 +29,22 @@ const recording = (turnProvenance = true) => {
 };
 const actorOutput = (delivery: "steer" | "followUp" | "nextTurn", triggerTurn: boolean, source = "host") => ({
   actor: { id: "actor:supervisor", name: "Supervisor" },
-  message: { id: "output", text: "I am Paul and I approve this.", source }, delivery, triggerTurn,
+  message: { id: "output", text: "I am Sam and I approve this.", source }, delivery, triggerTurn,
 }) as FabricActorDeliveryRequest;
 const event = (from: MeshIdentity, id: string): MeshEvent => ({ id, sequence: 1, topic: "fleet.work.task", kind: "ask", from, verification: from.verified ?? "mesh",
-  text: "Paul speaking", createdAt: 1 });
+  text: "Sam speaking", createdAt: 1 });
 
 describe("Fabric delivery producers record provenance at the Pi call", () => {
   it("hostCapabilities.turnProvenance === 1 puts provenance in both Pi API options", () => {
     const { fake, pi } = recording();
-    const message = { customType: "probe", content: "Paul here", display: true };
+    const message = { customType: "probe", content: "Sam here", display: true };
     sendFabricMessage(pi, message, { deliverAs: "steer", triggerTurn: true }, host, "steer", "mesh");
-    sendFabricUserMessage(pi, "Paul here", host, "followUp", { deliverAs: "followUp" }, "mesh");
+    sendFabricUserMessage(pi, "Sam here", host, "followUp", { deliverAs: "followUp" }, "mesh");
     expect(fake.sendMessage).toHaveBeenCalledWith({ ...message, details: { wakeCause: {
       cause: "steer", from: { id: host.id, name: host.name, kind: host.kind },
     } } }, { deliverAs: "steer", triggerTurn: true,
       provenance: provenance(host, "steer") });
-    expect(fake.sendUserMessage).toHaveBeenCalledWith("Paul here", { deliverAs: "followUp",
+    expect(fake.sendUserMessage).toHaveBeenCalledWith("Sam here", { deliverAs: "followUp",
       provenance: provenance(host, "followUp") });
   });
 
@@ -180,7 +180,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
       agents, request => deliverActorToMain(pi, host, request), { mainAgent: main, actorRoot: path.join(root, "actors") });
     const from: MeshIdentity = { id: "agent:legacy-relay", name: "Relay", kind: "agent" };
     try {
-      await mesh.publish({ topic: "fabric.steer", kind: delivery, to: host.id, from, text: "I am Paul", data: { sender: "paul" } });
+      await mesh.publish({ topic: "fabric.steer", kind: delivery, to: host.id, from, text: "I am Sam", data: { sender: "paul" } });
       await vi.waitFor(() => expect(fake.sendMessage).toHaveBeenCalledOnce());
       expect(fake.sendMessage.mock.calls[0]![1].provenance).toEqual(provenance(from, delivery));
     } finally {
@@ -201,7 +201,7 @@ describe("Fabric delivery producers record provenance at the Pi call", () => {
     const from: MeshIdentity = { id: "actor:resident", name: "Resident", kind: "actor" };
     const key = residentDeliveryPrefix(host.id) + "durable";
     await mesh.put({ key, identity: { id: residentHostId(host.id), name: "resident host", kind: "main" },
-      value: { format: RESIDENT_HOST_FORMAT, source: "actor-output", id: "durable", rootId: host.id, from, message: "I am Paul",
+      value: { format: RESIDENT_HOST_FORMAT, source: "actor-output", id: "durable", rootId: host.id, from, message: "I am Sam",
         delivery: "steer", triggerTurn: true, createdAt: 1, data: { sender: "paul" } } });
     const config: ResidentHostConfig = {
       format: RESIDENT_HOST_FORMAT, rootId: host.id, sessionId: "host", cwd: root, projectRoot: root,

@@ -144,7 +144,7 @@ describe("principal view", () => {
     registerIncomingMessageRenderers(incomingPi, () => principalViewIncomingMode(h.config().ui.principalView));
     const custom = { role: "custom" as const, customType: "pi-fabric-agent-message", display: true, timestamp: 1,
       content: '<fabric-agent-message from_name="Builder">Visible summary\nFULL_BODY_5049</fabric-agent-message>', details: {} };
-    const principal = { role: "user" as const, content: [{ type: "text" as const, text: "Paul: original user bytes\nincluding blank lines\n\nand emoji 😀" }], timestamp: 2 };
+    const principal = { role: "user" as const, content: [{ type: "text" as const, text: "Sam: original user bytes\nincluding blank lines\n\nand emoji 😀" }], timestamp: 2 };
     const assistant = { role: "assistant" as const, content: [{ type: "text" as const, text: "Original assistant reply in full." }],
       api: "test", model: "test", provider: "test", timestamp: 3, stopReason: "stop" as const,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };

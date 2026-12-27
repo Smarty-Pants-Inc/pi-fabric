@@ -812,7 +812,7 @@ export class MainInboxMaintenance {
         return undefined; // The named live successor (or a later recovery pass) drains.
       });
       if (!route) continue;
-      const text = route.newRoot ? `rerouted: ${route.oldRoot} -> ${route.newRoot}` : "undeliverable: root gone";
+      const text = route.newRoot ? `rerouted: ${route.oldRoot} -> ${route.newRoot}` : `undeliverable: root ${route.oldRoot} gone`;
       await this.mesh.publish({ topic: "fleet.work.inbox-receipts", kind: route.newRoot ? "rerouted" : "undeliverable",
         from: this.identity, to: item.from.id, text, dedupeKey: `inbox-disposition:${item.id}:${route.oldRoot}:${route.newRoot ?? "gone"}`,
         data: { messageId: item.id, oldRoot: route.oldRoot, newRoot: route.newRoot } });

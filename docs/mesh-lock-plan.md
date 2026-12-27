@@ -2,7 +2,7 @@
 
 FINAL, round 2, 2026-10-07. Inputs: design.md, review-luna.md, review-opus.md, upstream-mesh-changes.md, the #599 round 1 review.
 
-**Summary for Paul**
+**Summary for the product owner**
 
 1. We move shared state off the single mesh lock into one SQLite database for each mesh. Events stay in the event file.
 2. Both reviews approved with changes. We apply all of them: a safe rollback, waits that do not freeze a session, and a census of old processes before each switch.

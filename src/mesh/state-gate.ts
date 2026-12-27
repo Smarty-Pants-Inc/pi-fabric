@@ -6,7 +6,6 @@
  * Windows ACL findings are advisory unless PI_FABRIC_MESH_STATE_ACL_ENFORCE is exactly "1" at call time;
  * alpha bypasses only POSIX ancestor checks. Filesystem, state-path privacy, file-type and inode checks stay mandatory.
  */
-import { Console } from "node:console";
 import fs from "node:fs";
 import path from "node:path";
 import { diagnostics } from "../core/diagnostics.js";
@@ -385,8 +384,6 @@ const stateTargets = (root: string, db: string) => {
 type AclTargets = { role?: "root" | "directory" | "file" | "ancestor" | "creation-parent"; files: string[]; directories: string[]; requireDatabase?: boolean };
 // Read on every call: removing the setting restores advisory startup without changing any ACL.
 const windowsAclEnforced = (): boolean => process.env.PI_FABRIC_MESH_STATE_ACL_ENFORCE === "1";
-// Private stderr channel: Pi may suppress emitWarning, and application console spies must not see ACL diagnostics.
-const aclDiagnostics = new Console({ stdout: process.stderr, stderr: process.stderr });
 // Advisory findings and tooling gaps only, never proof. Do not evict and restart warnings on each busy-root poll.
 const warnedWindowsAclRoots = new Set<string>();
 const MAX_WINDOWS_ACL_WARNINGS = 64;
@@ -398,9 +395,9 @@ const windowsAclFinding = (root: string, why: string, cause?: unknown): void => 
   const key = path.resolve(root).toLowerCase();
   if (warnedWindowsAclRoots.has(key) || warnedWindowsAclRoots.size >= MAX_WINDOWS_ACL_WARNINGS) return;
   warnedWindowsAclRoots.add(key);
-  aclDiagnostics.warn(`[pi-fabric] FABRIC_MESH_STATE_ACL_ADVISORY: Fabric mesh SQLite state Windows ACL privacy finding for ${root}: ${why}. `
+  diagnostics.consoleStderr("src/mesh/state-gate.ts", `[pi-fabric] FABRIC_MESH_STATE_ACL_ADVISORY: Fabric mesh SQLite state Windows ACL privacy finding for ${root}: ${why}. `
     + "Continuing with advisory ACL checks. Set PI_FABRIC_MESH_STATE_ACL_ENFORCE=1 to enforce refusal; "
-    + "remove/unset PI_FABRIC_MESH_STATE_ACL_ENFORCE to restore warning-only startup (no ACL changes needed).");
+    + "remove/unset PI_FABRIC_MESH_STATE_ACL_ENFORCE to restore warning-only startup (no ACL changes needed).\n");
 };
 const assertWindowsAcl = (root: string, targets: AclTargets, protect: boolean): void => {
   // This advisory cache is not a trust or security proof: skip repeat ACL reads after a finding or tooling gap.

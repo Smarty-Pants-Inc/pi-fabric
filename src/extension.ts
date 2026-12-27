@@ -1,6 +1,6 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import { registerMainProviderRecovery } from "./main-provider-recovery.js";
-import { configureFabricDiagnostics, diagnostics, isPrincipalDiagnostics, logDiagnostic, notifyDiagnostic, setDiagnosticsTerminalOwned, setPrewalkStatus } from "./core/diagnostics.js";
+import { configureFabricDiagnostics, deferDiagnosticsUntilTerminalOwned, diagnostics, isPrincipalDiagnostics, logDiagnostic, notifyDiagnostic, setDiagnosticsTerminalOwned, setPrewalkStatus } from "./core/diagnostics.js";
 import { extensionContextLive } from "./session-liveness.js";
 import { registerIncomingMessageRenderers } from "./ui/incoming-messages.js";
 import { principalViewIncomingMode, registerPrincipalView } from "./ui/principal-view.js";
@@ -269,6 +269,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // A different Fabric requested explicitly with -e (a worker's parent Fabric) wins over
   // this discovered copy; registering both makes Pi refuse to start (fabric_exec conflict).
   if (!options.managedHost && yieldsToExplicitFabric(FABRIC_EXTENSION_ENTRY_PATH)) return;
+  // Tool capture is installed before session_start marks terminal ownership; hold that window's
+  // raw terminal diagnostics instead of writing them onto a pane that may be about to own stderr.
+  deferDiagnosticsUntilTerminalOwned();
   registerFabricPrincipalCapture(pi);
   // smarty-dev#6207: the Main names its sender; a Fabric worker child loads the same hook with -e.
   // First-use import of the standalone hook file (a stable package-local path, as the worker's -e),

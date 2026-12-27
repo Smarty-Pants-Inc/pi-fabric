@@ -23,7 +23,8 @@ import { readResidentLaunchAttestation } from "./launch-attestation.js";
 /** Internal checkpoint capability; absence refuses before holding admissions. */
 interface ResidentDrainActors {
   pauseForRelease(options?: { strict?: boolean }): void;
-  resumeAfterRelease(): void;
+  resumeAfterRelease(options?: { deferActivation?: boolean }): void;
+  activateAfterRelease?(): void;
   checkpointForRelease(assertHeld?: () => void): Promise<void>;
   releaseCheckpointReceipt(): unknown;
   withReleaseAdmission<T>(admit: () => T): T;
@@ -1741,7 +1742,8 @@ export class ResidentHost {
         ...(typeof command.idempotencyKey === "string" ? [`actor-create:${command.idempotencyKey}`] : [])];
     }
     if (command.operation === "spawnBound" || command.operation === "foreground" || command.operation === "cleanup" ||
-        command.operation === "releaseChange" || command.operation === "releaseDrain" || command.operation === "actors" || command.operation === "slotStatus") return undefined;
+        command.operation === "releaseChange" || command.operation === "releaseDrain" || command.operation === "resumeDrain" ||
+        command.operation === "actors" || command.operation === "slotStatus") return undefined;
     const id = String(command.id);
     try {
       const actor = this.actors.status(id);
@@ -1761,7 +1763,8 @@ export class ResidentHost {
 
   async #pollRequests(): Promise<void> {
     if (!this.#ready || this.#pollingRequests || this.#closed || this.#idleExitRequested) return;
-    if (this.#staged || this.#handover || this.#drain) { await this.#advanceRelease(); return; }
+    if (this.#staged || this.#handover) { await this.#advanceRelease(); return; }
+    if (this.#drain && !this.#drainResumeRequestOpen()) { await this.#advanceRelease(); return; }
     this.#pollingRequests = true;
     try {
       let entries: string[];
@@ -1771,14 +1774,22 @@ export class ResidentHost {
       } catch {
         return;
       }
+      // While a terminal exit hold is installed, only correlated drain control
+      // (resume or a busy refusal) may pass; all other queued controls stay untouched.
+      if (this.#drain) entries = entries.filter(entry => {
+        const operation = readJson<ResidentCommand>(path.join(this.#requestsPath, entry))?.operation;
+        return operation === "resumeDrain" || operation === "releaseDrain";
+      });
+      const terminalResumePass = this.#drain !== undefined;
       if (entries.length) this.#idleSince = undefined;
       for (const entry of entries.slice(0, 32)) {
-        if (this.#handover || this.#drain || this.#closed) break;
+        if (this.#handover || this.#closed || (this.#drain && !this.#drainResumeRequestOpen())) break;
         const source = path.join(this.#requestsPath, entry);
         const processing = path.join(this.#processingPath, entry);
         // Never overwrite an admitted exchange while its response is still pending.
         if (this.#boundaryRequests.has(processing)) continue;
         const command = readJson<ResidentCommand>(source);
+        if (this.#drain && command?.operation !== "resumeDrain" && command?.operation !== "releaseDrain") continue;
         const keys = this.#actorRequestKeys(command, entry);
         if (!keys) {
           // Release is still a GLOBAL poll barrier, including queued preparations
@@ -1788,6 +1799,7 @@ export class ResidentHost {
           }
           try { fs.renameSync(source, processing); } catch { continue; }
           await this.#processRequest(processing);
+          if (terminalResumePass && command?.operation === "resumeDrain") break;
           continue;
         }
         const previous = Promise.all(keys.map(key => this.#actorAdmissions.get(key)));
@@ -2353,7 +2365,7 @@ export class ResidentHost {
     } finally { clearTimeout(timer); checkpoint.abort(new Error("Staged checkpoint complete")); }
   }
 
-  #assertDrainChannelOwned(command: Extract<ResidentCommand, { operation: "releaseDrain" }>): void {
+  #assertDrainChannelOwned(command: Extract<ResidentCommand, { operation: "releaseDrain" | "resumeDrain" }>): void {
     const uid = process.getuid?.();
     if (process.platform !== "linux" || uid === undefined) throw new ResidentDrainRefusedError("RESIDENT_CHANNEL_UNOWNED", "Resident cannot verify same-user drain channel ownership");
     const directories = [...new Set([this.config.meshRoot, path.dirname(this.config.meshRoot), this.config.residencyRoot,
@@ -2844,7 +2856,9 @@ export class ResidentHost {
       ) {
         throw new Error("Invalid Fabric residency request");
       }
-      if (this.#closed || this.#idleExitRequested || this.#staged || this.#handover || this.#drain) throw new Error(HOST_CLOSING_RETRY);
+      if (this.#closed || this.#idleExitRequested || this.#staged || this.#handover ||
+          (this.#drain && !((command.operation === "resumeDrain" || command.operation === "releaseDrain") &&
+            this.#drainResumeRequestOpen()))) throw new Error(HOST_CLOSING_RETRY);
       assertResidentRequestNotExpired(this.config.residencyRoot, requestId, command.format);
       // Validate the runtime JSON discriminant before any actor lookup/mutation.
       if (!isResidentCommandOperation(command.operation)) {
@@ -2980,10 +2994,13 @@ export class ResidentHost {
     let routerHandedOff = false;
     try {
       await testResidentRequestDelay("before_commit");
-      if (command.operation !== "releaseDrain") this.#businessAdmissions++;
+      if (command.operation !== "releaseDrain" && command.operation !== "resumeDrain") this.#businessAdmissions++;
       const commit = (id: string): void => commitResidentRequest(this.config.residencyRoot, command, id, this.hostId);
       if (command.operation === "releaseDrain") {
         const drain = this.#prepareDrain(command);
+        response = { format: RESIDENT_HOST_FORMAT, requestId, ok: true, drain, completedAt: Date.now() };
+      } else if (command.operation === "resumeDrain") {
+        const drain = this.#prepareDrainResume(command);
         response = { format: RESIDENT_HOST_FORMAT, requestId, ok: true, drain, completedAt: Date.now() };
       } else if (command.operation === "releaseChange") {
         this.#prepareRelease(command);
@@ -3255,7 +3272,8 @@ export class ResidentHost {
       const cleanupFailure = command.operation === "cleanup" ? residentCleanupErrorFields(error) : {};
       if (command.operation === "cleanup" && cleanupFailure.cleanupStatus) diagnostics.warn("src/residency/host.ts",
         `[pi-fabric] resident cleanup ${command.id}: original retained in place; ${JSON.stringify(cleanupFailure.cleanupStatus)}; ${errorMessage(error)}`);
-      const drain = command.operation === "releaseDrain" ? this.#drainRefusal(command, error) : undefined;
+      const drain = command.operation === "releaseDrain" ? this.#drainRefusal(command, error)
+        : command.operation === "resumeDrain" ? this.#drainResumeRefusal(command, error) : undefined;
       let slotFailure = residentSlotErrorFields(error);
       if (command.operation === "createActor" && (residentCreateMayBeProtected(command) ||
           slotAdmissionFor(this.mesh).isProtected(command.request.topics ?? []))) {
@@ -3295,6 +3313,138 @@ export class ResidentHost {
       };
     }
     return response;
+  }
+
+  #drainResumeRequestOpen(): boolean {
+    const held = this.#drain;
+    return held !== undefined && !this.#closed && !held.closing && held.receipt.terminal === true &&
+      held.receipt.phase === "needs-operator" && held.receipt.outcome === "needs-operator" &&
+      held.receipt.admissionHeld === true && !this.#drainCheckpointPending && !this.#checkpointJoins.size;
+  }
+
+  #prepareDrainResume(command: Extract<ResidentCommand, { operation: "resumeDrain" }>): ResidentDrainReceipt {
+    this.#authorizeResidentSetter(command.caller);
+    this.#assertDrainChannelOwned(command);
+    const refuse = (code: string, reason: string): never => { throw new ResidentDrainRefusedError(code, reason); };
+    const held = this.#drain;
+    if (!held || !this.#drainResumeRequestOpen()) {
+      return refuse("DRAIN_RESUME_NOT_ELIGIBLE", "Resident has no active terminal needs-operator hold to resume");
+    }
+    if (held.receipt.id !== command.drainId) {
+      return refuse("DRAIN_RECEIPT_MISMATCH", "Resume target does not match the resident's active terminal drain receipt");
+    }
+    if (!command.expected || !sameDrainOwner(command.expected.owner, held.receipt.owner) ||
+        !sameDrainLauncher(command.expected.launcher, held.receipt.launcher) ||
+        command.expected.releaseRoot !== held.receipt.previous.releaseRoot ||
+        command.expected.configDigest !== held.receipt.previous.digest) {
+      return refuse("DRAIN_RECEIPT_MISMATCH", "Resume intent does not match the terminal drain receipt owner, launcher or release");
+    }
+    const launch = this.launch;
+    const owner = readHandoverJson<ResidentHostOwner>(this.#ownerPath);
+    if (!owner?.processStartTime || !owner.handover || !launch || owner.pid !== process.pid || owner.token !== this.#token ||
+        owner.hostId !== this.hostId || !sameDrainOwner(owner as ResidentDrainReceipt["owner"], held.receipt.owner) ||
+        !sameDrainOwner(command.expected.owner, held.receipt.owner) ||
+        !sameDrainLauncher(owner.handover.launcher, held.receipt.launcher) ||
+        !sameDrainLauncher(launch.launcher, held.receipt.launcher) ||
+        !sameDrainLauncher(command.expected.launcher, held.receipt.launcher) ||
+        !exactResidentProcess({ pid: owner.pid, processStartTime: owner.processStartTime }) ||
+        !exactResidentProcess(launch.launcher)) {
+      return refuse("RESIDENT_OWNER_MISMATCH", "A live resident matching the terminal receipt no longer owns this residency");
+    }
+    if (owner.releaseRoot !== held.receipt.previous.releaseRoot || launch.spec.releaseRoot !== held.receipt.previous.releaseRoot ||
+        owner.fabricExtensionPath !== launch.spec.config.fabricExtensionPath ||
+        owner.configDigest !== held.receipt.previous.digest || launch.spec.digest !== held.receipt.previous.digest) {
+      return refuse("DRAIN_RECEIPT_MISMATCH", "Loaded resident release/config no longer matches the terminal drain receipt");
+    }
+    if (!this.#drainSupported() || owner.drain?.abi !== RESIDENT_DRAIN_ABI) {
+      return refuse("DRAIN_ADMISSION_PROTOCOL_UNAVAILABLE", "Loaded resident cannot attest the admission hold boundary");
+    }
+    let durable: ResidentDrainReceipt | undefined;
+    try { durable = readResidentDrainReceipt(this.config.residencyRoot, command.drainId, held.receipt); }
+    catch { return refuse("DRAIN_RECEIPT_MISMATCH", "Durable terminal drain receipt binding changed"); }
+    if (!durable || JSON.stringify(durable) !== JSON.stringify(held.receipt)) {
+      return refuse("DRAIN_RECEIPT_MISMATCH", "Durable terminal drain receipt changed or is missing");
+    }
+    if (this.#staged || this.#handover || this.#idleExitRequested) {
+      return refuse("DRAIN_BUSY", "Another resident boundary is unsettled; retain the current hold");
+    }
+    if (handoverActive(readHandoverJson<ResidentHandoverState>(handoverPath(this.config.residencyRoot)))) {
+      return refuse("SUCCESSOR_GENERATION_PRESENT", "A resident release transaction owns the residency; do not resume the former generation");
+    }
+    const root = this.participants.get(this.config.rootId, Date.now(), { fresh: true });
+    if (root?.mainProcess?.pid === undefined || root.remoteHost !== undefined || root.stale) {
+      return refuse("RESIDENT_GENERATION_UNOWNED", "This resident generation cannot prove it still owns the root");
+    }
+    commitResidentRequest(this.config.residencyRoot, command, held.receipt.id, this.hostId);
+    const resume = (callbacks: (() => void)[], repause: () => void): void => {
+      const resumed: (() => void)[] = [];
+      try { for (const callback of callbacks) { callback(); resumed.push(callback); } }
+      catch (error) {
+        // Best-effort re-hold keeps admission closed if any gate refuses to reopen.
+        try { repause(); } catch { /* retain the original resume failure */ }
+        throw new Error(`Resident admission resume failed: ${errorMessage(error)}; ${resumed.length} gate(s) reopened`);
+      }
+    };
+    const repause = (): void => {
+      this.#drainActors().pauseForRelease({ strict: true }); this.#drainAgents().pauseForRelease(true);
+      (this.control as unknown as ResidentDrainIngress).pause(true); (this.lifecycle as unknown as ResidentDrainIngress).pause(true);
+    };
+    this.#drain = undefined;
+    try {
+      resume([() => this.actors.resumeAfterRelease({ deferActivation: true }), () => this.#drainAgents().resumeAfterRelease(),
+        () => this.control.resume(), () => this.lifecycle.resume()], repause);
+    } catch (error) {
+      this.#drain = held;
+      try { repause(); } catch { /* keep the terminal hold fence */ }
+      throw new ResidentDrainRefusedError("DRAIN_RESUME_FAILED", errorMessage(error));
+    }
+    const resumedAt = Date.now();
+    const receipt: ResidentDrainReceipt = { ...held.receipt,
+      resumedFrom: { phase: held.receipt.phase, outcome: held.receipt.outcome, code: held.receipt.code,
+        reason: held.receipt.reason, at: held.receipt.at },
+      phase: "resumed", outcome: "resumed", code: "DRAIN_RESUMED",
+      reason: "Operator resumed admission on the same live resident after a terminal needs-operator hold",
+      at: resumedAt, admissionHeld: false, terminal: true, resumedAt };
+    let published = false;
+    try { writeResidentDrainReceipt(this.config.residencyRoot, receipt); published = true; }
+    catch (error) {
+      // A post-rename durability or readback error leaves the renamed receipt on disk. Re-read to
+      // settle publication instead of refusing while disk says resumed and memory holds admission.
+      let onDisk: ResidentDrainReceipt | undefined;
+      try { onDisk = readResidentDrainReceipt(this.config.residencyRoot, command.drainId); } catch { onDisk = undefined; }
+      if (onDisk && JSON.stringify(onDisk) === JSON.stringify(receipt)) published = true;
+      else if (onDisk && JSON.stringify(onDisk) === JSON.stringify(held.receipt)) {
+        this.#drain = held;
+        try { repause(); } catch { /* keep the terminal hold fence */ }
+        throw new ResidentDrainRefusedError("DRAIN_RESUME_RECEIPT_FAILED", `Resumed admission could not publish its receipt: ${errorMessage(error)}`);
+      } else {
+        this.#drain = held;
+        try { repause(); } catch { /* keep the terminal hold fence */ }
+        throw new ResidentDrainRefusedError("DRAIN_RESUME_UNCERTAIN", `Resume receipt publication outcome is uncertain: ${errorMessage(error)}`);
+      }
+    }
+    if (!published) throw new ResidentDrainRefusedError("DRAIN_RESUME_UNCERTAIN", "Resume receipt publication could not be confirmed");
+    held.receipt = receipt;
+    this.#idleSince = Date.now();
+    try { this.#drainActors().activateAfterRelease?.(); } catch { /* admission is already restored */ }
+    try { this.#armScheduleWake(this.mesh.nextScheduleDueAt()); } catch { /* durable schedule remains upstream */ }
+    this.#scheduleIdleCheck();
+    return receipt;
+  }
+
+  #drainResumeRefusal(command: Extract<ResidentCommand, { operation: "resumeDrain" }>, error: unknown): ResidentDrainReceipt | undefined {
+    let receipt: ResidentDrainReceipt | undefined;
+    if (this.#drain?.receipt.id === command.drainId) receipt = this.#drain.receipt;
+    else {
+      try { receipt = readResidentDrainReceipt(this.config.residencyRoot, command.drainId); } catch { /* no correlated durable receipt */ }
+    }
+    if (!receipt) return undefined;
+    const refusal = structuredClone(receipt);
+    delete refusal.resumedAt;
+    const uncertain = error instanceof ResidentDrainRefusedError && error.code === "DRAIN_RESUME_UNCERTAIN";
+    return { ...refusal, phase: uncertain ? "needs-operator" : "refused", outcome: uncertain ? "needs-operator" : "refused",
+      code: error instanceof ResidentDrainRefusedError || error instanceof ResidentActorAuthorizationError ? error.code : "DRAIN_RESUME_REFUSED",
+      reason: errorMessage(error), at: Date.now(), terminal: true, admissionHeld: receipt.admissionHeld === true };
   }
 
   #drainRefusal(command: Extract<ResidentCommand, { operation: "releaseDrain" }>, error: unknown): ResidentDrainReceipt | undefined {

@@ -1106,6 +1106,7 @@ export class ActorManager {
   #closePromise: Promise<void> | undefined;
   #releasePaused = false;
   #releaseStrict = false;
+  #releaseActivationDeferred = false;
   #releaseEpoch = 0;
   #releaseAdmissionDepth = 0;
   #pendingCreates = 0;
@@ -5310,6 +5311,7 @@ export class ActorManager {
     ++this.#releaseEpoch;
     this.#releaseCheckpoint = undefined;
     this.#releasePaused = true;
+    this.#releaseActivationDeferred = false;
     this.#releaseStrict ||= options.strict === true;
     if (this.#releaseStrict) {
       // Suspend deadlines, not windows: acceptedAt, payload and delivery IDs stay intact.
@@ -5322,13 +5324,21 @@ export class ActorManager {
       this.#clearBatchTimer();
     }
   }
-  resumeAfterRelease(): void {
+  resumeAfterRelease(options: { deferActivation?: boolean } = {}): void {
     ++this.#releaseEpoch;
     this.#releaseCheckpoint = undefined;
     this.#releasePaused = this.#releaseStrict = false;
     this.#syncActorsFromRegistry();
     this.#refreshOwnership();
     this.#settledRestoreReady = true;
+    if (options.deferActivation === true) this.#releaseActivationDeferred = true;
+    else this.activateAfterRelease();
+  }
+
+  /** Complete a deferred release reopen only after its durable publication is settled. */
+  activateAfterRelease(): void {
+    if (this.#releasePaused || this.#releaseStrict) return;
+    this.#releaseActivationDeferred = false;
     this.#scheduleRestoreParked();
     this.#resumeSettledWindows();
     if (this.#initialRetentionPending) this.#startRetentionSweep();
@@ -6389,6 +6399,7 @@ export class ActorManager {
       this.#draining.has(actor.id) ||
       actor.status === "stopped" ||
       (this.#releasePaused && (this.#releaseStrict || !actor.queue.some((item) => item.resolve || item.reject))) ||
+      this.#releaseActivationDeferred ||
       this.#closing ||
       !this.#canManage(actor.id)
     ) {
@@ -6501,6 +6512,7 @@ export class ActorManager {
     try {
       while (
         actor.queue.length > 0 &&
+        !this.#releaseActivationDeferred &&
         (!this.#releasePaused || (!this.#releaseStrict && actor.queue.some((item) => item.resolve || item.reject))) &&
         actor.status !== "stopped" &&
         !this.#closing &&
@@ -6510,6 +6522,7 @@ export class ActorManager {
         const reset = this.#resetAtBoundary(actor);
         if (reset) await reset;
         if (actor.queue.length === 0 || !this.#slotCurrent(actor) || (actor.status as string) === "stopped" || this.#closing ||
+            this.#releaseActivationDeferred ||
             (this.#releasePaused && (this.#releaseStrict || !actor.queue.some(item => item.resolve || item.reject)))) break;
         if (!this.#preparationHeadReady(actor) || !this.#batchReady(actor)) break;
         // A persisted completion cannot run before its handoff receipt commits.
